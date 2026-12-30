@@ -161,14 +161,14 @@ impl Publisher for Github {
         execute(publish_command(dir, args, false, platform::which, |k| {
             std::env::var_os(k)
         })?)
-        .map_err(|_| "GitHub request failed".into())
+        .map_err(|e| format!("GitHub request failed: {e}"))
     }
     fn push(&mut self, db: &Path, args: &[&str]) -> Result<(), String> {
         execute(publish_command(db, args, true, platform::which, |k| {
             std::env::var_os(k)
         })?)
         .map(|_| ())
-        .map_err(|_| "GitHub push failed".into())
+        .map_err(|e| format!("GitHub push failed: {e}"))
     }
 }
 fn settings(root: &Path, pattern: &str) -> Result<Vec<(String, Option<String>)>, String> {
@@ -410,11 +410,12 @@ impl Remediation {
             self.head
         );
         let ahead = client.gh(&root, &["api", &endpoint, "--jq", ".ahead_by"]);
-        if !matches!(ahead,Ok(ref n) if n.trim()=="0") {
-            return Err(
-                "cannot confirm local HEAD is contained in the remote base; push or rebase first"
-                    .into(),
-            );
+        let message =
+            "cannot confirm local HEAD is contained in the remote base; push or rebase first";
+        match ahead {
+            Ok(n) if n.trim() == "0" => {}
+            Err(e) => return Err(format!("{message}: {}", bounded(&e))),
+            _ => return Err(message.into()),
         }
         let visibility = client
             .gh(

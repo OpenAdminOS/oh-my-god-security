@@ -35,7 +35,41 @@ pub(super) fn execute(cmd: std::process::Command) -> Result<String, String> {
     execute_inner(cmd, true)
 }
 
+fn command_detail(stderr: &str, mut tokens: Vec<String>) -> String {
+    let mut detail = stderr.to_owned();
+    tokens.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for token in tokens {
+        if !token.is_empty() {
+            detail = detail.replace(&token, "[redacted]");
+        }
+    }
+    super::brief::bounded(&detail)
+}
+
+#[test]
+fn command_errors_hide_tokens_before_truncation() {
+    let stderr = format!(
+        "expired fixture-long fixture password=hidden-value\n{}fixture-long",
+        "x".repeat(8150)
+    );
+    let detail = command_detail(&stderr, vec!["fixture".into(), "fixture-long".into()]);
+    assert!(
+        detail.contains("expired")
+            && !detail.contains("fixture")
+            && !detail.contains("hidden-value")
+    );
+    assert!(detail.len() <= 8192);
+}
+
 fn execute_inner(cmd: std::process::Command, check_signals: bool) -> Result<String, String> {
+    let tokens: Vec<_> = cmd
+        .get_envs()
+        .filter_map(|(key, value)| {
+            (key == "GH_TOKEN" || key == "GITHUB_TOKEN")
+                .then_some(value?)
+                .map(|s| s.to_string_lossy().into_owned())
+        })
+        .collect();
     let r = supervise::run_inner(
         cmd,
         &supervise::Limits {
@@ -61,7 +95,16 @@ fn execute_inner(cmd: std::process::Command, check_signals: bool) -> Result<Stri
         || !r.capture_complete
         || r.stdout_bytes.len() as u64 != r.stream_bytes[0]
     {
-        let detail = super::brief::bounded(r.output.strip_prefix(&r.stdout).unwrap_or(&r.output));
+        let stderr = r.output.strip_prefix(&r.stdout).unwrap_or_default();
+        let detail = if !tokens.is_empty()
+            && (!r.capture_complete
+                || r.stream_bytes != r.retained_stream_bytes
+                || r.decoded_capture_bytes > r.output.len() as u64)
+        {
+            "incomplete command output".into()
+        } else {
+            command_detail(stderr, tokens)
+        };
         let hint = if detail.contains("dubious ownership") {
             " Isolated Git ignores global safe.directory. Check repository ownership."
         } else {

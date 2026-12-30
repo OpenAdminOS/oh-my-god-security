@@ -838,6 +838,9 @@ fn remote_must_contain_local_head() {
             )
             .unwrap_err();
         assert!(e.contains("push or rebase"));
+        if ahead == "unknown" {
+            assert!(e.contains("not found"), "{e}");
+        }
     }
 }
 
