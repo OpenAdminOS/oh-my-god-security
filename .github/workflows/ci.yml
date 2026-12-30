@@ -262,6 +262,9 @@ jobs:
       - name: Build unsigned desktop bundles
         working-directory: desktop
         run: npx tauri build --no-sign -- --locked
+      - name: Check embedded AppImage runtime
+        if: runner.os == 'Linux'
+        run: python3 packaging/verify_runtime.py desktop/src-tauri/target/release/bundle/appimage/*.AppImage
       - name: Exercise browser and native webviews
         if: runner.os == 'Linux'
         working-directory: desktop

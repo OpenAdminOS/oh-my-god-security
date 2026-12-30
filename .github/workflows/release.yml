@@ -539,6 +539,7 @@ jobs:
           set -euo pipefail
           npx tauri build --bundles appimage,deb -- --locked
           mkdir ../dist
+          python3 ../packaging/verify_runtime.py src-tauri/target/release/bundle/appimage/*.AppImage
           cp src-tauri/target/release/bundle/appimage/*.AppImage ../dist/OMGS-Desktop-linux-x64.AppImage
           cp src-tauri/target/release/bundle/deb/*.deb ../dist/OMGS-Desktop-linux-x64.deb
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
