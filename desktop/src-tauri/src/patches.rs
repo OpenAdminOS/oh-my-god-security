@@ -429,16 +429,14 @@ fn base(job: &Job, r: &Request, root: &Path) -> Result<(String, String)> {
     let reference = format!("refs/heads/{name}");
     let tip = listing
         .lines()
-        .find_map(|l| {
-            let (sha, v) = l.split_once('\t')?;
-            (v == reference || (v == "HEAD" && !sha.starts_with("ref:"))).then_some(sha)
+        .find_map(|line| line.strip_suffix(&format!("\t{reference}")))
+        .or_else(|| {
+            listing
+                .lines()
+                .filter(|l| !l.starts_with("ref:"))
+                .find_map(|l| l.strip_suffix("\tHEAD"))
         })
         .ok_or(UNPUSHED)?;
-    // HEAD can precede the requested current branch in the advertised refs.
-    let tip = listing
-        .lines()
-        .find_map(|l| l.strip_suffix(&format!("\t{reference}")))
-        .unwrap_or(tip);
     Ok((name, tip.to_owned()))
 }
 pub fn draft_base(job: &Job, r: &Request) -> Result<Value> {
@@ -814,6 +812,12 @@ mod tests {
         r.base = "paper".into();
         r.tip = j.git(&r.target, &["rev-parse", "HEAD"]).unwrap();
         assert_eq!(draft_base(&j, &r).unwrap()["base"], "paper");
+        j.git(&r.target, &["checkout", "-b", "topic"]).unwrap();
+        j.git(&r.target, &["push", "origin", "HEAD:refs/heads/topic"])
+            .unwrap();
+        assert_eq!(draft_base(&j, &r).unwrap()["base"], "topic");
+        assert!(execute(&j, &r).unwrap_err().contains("base changed"));
+        r.base = "topic".into();
         j.git(&r.target, &["commit", "--allow-empty", "-m", "private"])
             .unwrap();
         assert_eq!(execute(&j, &r).unwrap_err(), UNPUSHED);
@@ -822,6 +826,7 @@ mod tests {
             "1"
         );
         j.git(&r.target, &["checkout", "--detach", &r.tip]).unwrap();
+        r.base = "paper".into();
         execute(&j, &r).unwrap();
         assert_eq!(
             j.git(

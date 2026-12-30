@@ -434,7 +434,7 @@ async function approve(rows, pr) {
             remote.base +
             ' (' +
             remote.tip.slice(0, 8) +
-            '). Your checkout stays unchanged.'
+            '). Your checkout stays unchanged at ' + input.target + '.'
         : 'Change these files in ' + input.target + '. Nothing will be committed or pushed.',
     ),
   )

@@ -178,7 +178,7 @@ main {
 }
 .content {
   max-width: 1080px;
-  padding: 36px 46px 64px;
+  padding: 24px 46px 64px;
   margin: auto;
 }
 .welcome {
@@ -296,7 +296,7 @@ details ul {
   margin: 0 0 10px;
 }
 .overview {
-  margin: 24px 0 64px;
+  margin: 16px 0 64px;
 }
 .bar {
   height: 12px;
@@ -347,8 +347,8 @@ details ul {
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 10px;
-  padding: 16px 21px;
-  margin: 20px 0 26px;
+  padding: 12px 21px;
+  margin: 20px 0 18px;
 }
 .next ol {
   padding: 0;
@@ -361,7 +361,7 @@ details ul {
   display: flex;
   align-items: center;
   gap: 14px;
-  padding: 5px 0;
+  padding: 2px 0;
 }
 .next li:before {
   content: counter(step);
@@ -375,7 +375,7 @@ details ul {
   margin-left: auto;
 }
 .group {
-  margin: 18px 0;
+  margin: 12px 0;
 }
 .group .line {
   padding-bottom: 10px;

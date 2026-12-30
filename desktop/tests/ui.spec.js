@@ -161,6 +161,7 @@ test('report, detail, approvals and export', async ({ page }) => {
   await page.getByLabel('Report folder').fill('/Reports/May')
   await click(page, 'Load report')
   await expect(page.getByText('2 confirmed problems, 1 needs your answer')).toBeVisible()
+  await expect(page.getByText('Confirm archive retention', {exact:true})).toBeInViewport()
   await shot(page, 'dashboard-light')
   await open(page)
   await expect(page.locator('.diff .add')).toContainText('publicFields')
