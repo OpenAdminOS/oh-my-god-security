@@ -232,10 +232,10 @@ pub fn sensors(text: &str) -> Result<crate::sensors::SensorsReport, String> {
                     .and_then(|v| v.as_object())
                     .ok_or("OSV hit lacks package identity; regenerate sensor artifacts")?;
                 for key in ["name", "version", "ecosystem"] {
-                    if !package
+                    if package
                         .get(key)
                         .and_then(|v| v.as_str())
-                        .is_some_and(|s| !s.trim().is_empty())
+                        .is_none_or(|s| s.trim().is_empty())
                     {
                         return Err(
                             "OSV hit lacks package identity; regenerate sensor artifacts".into(),
