@@ -224,9 +224,18 @@ owner-private artifact policy; it is never copied into the workspace.
 
 ## Optional local sensors
 
-`audit init` and `check` look for installed sensors on PATH (PATH plus native
-PATHEXT extensions on Windows). They read source and dependency files as data,
-never run target builds, tests or package scripts, and install nothing.
+`audit init` and `check` look first in `<OMGS data dir>/scanners/` for
+`gitleaks`, `semgrep`, `trufflehog` and `osv-scanner` (add `.exe` on Windows).
+The operator supplies and verifies these executables. OMGS installs nothing.
+Use an owner-private directory and regular, single-link files owned by the
+current user. On Unix use mode 0700 for the directory and executables.
+Group or world write access and set-ID bits on executables are refused.
+
+An absent entry permits a PATH lookup with native PATHEXT extensions on
+Windows. An unsafe directory or invalid entry produces a gap and blocks
+PATH substitution. `omgs doctor` reports the selected path, its source and
+missing local prerequisites without launching any scanner. Sensor inputs
+are data only. Sensors never run target builds, tests or package scripts.
 `audit init --no-sensors` skips them.
 
 All sensor scanners run inside the same SHA-256 pinned Microsoft MXC executors

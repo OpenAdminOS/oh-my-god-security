@@ -1529,6 +1529,33 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn doctor_sensors() {
+    let mut on_path = Vec::new();
+    for scanner in omgs::sensors::SCANNERS {
+        let name = scanner.name();
+        let state = match scanner.resolve() {
+            Ok(Some(installed)) => {
+                if installed.source == "PATH" {
+                    on_path.push(name);
+                }
+                format!("{} ({})", installed.path.display(), installed.source)
+            }
+            Ok(None) => "not installed".into(),
+            Err(reason) => reason.into(),
+        };
+        omgs::out::line(&format!("sensor {name}: {state}"));
+        if let Some(missing) = scanner.missing_prerequisite() {
+            omgs::out::line(&format!("  missing: {missing}"));
+        }
+    }
+    let summary = if on_path.is_empty() {
+        "none".into()
+    } else {
+        on_path.join(", ")
+    };
+    omgs::out::line(&format!("sensors on PATH: {summary}"));
+}
+
 /// What this machine can and cannot do for OMGS. Executes no target code;
 /// `--live` runs one fixed command inside MXC to show a denial is enforced.
 fn cmd_doctor_inner(args: &[String], remaining: &mut Vec<String>) -> Result<(), String> {
@@ -1544,48 +1571,49 @@ fn cmd_doctor_inner(args: &[String], remaining: &mut Vec<String>) -> Result<(), 
     if os == "windows" {
         omgs::out::line(&format!("note: {}", omgs::sandbox::windows_build_report()));
     }
-    let ready = match omgs::sandbox::locate_executor() {
-        Ok(l) => {
+    let status = omgs::sandbox::backend::status();
+    let code = match &status.availability {
+        Ok(_) => "ready",
+        Err(e) => e.code.as_str(),
+    };
+    omgs::out::line(&format!(
+        "supported sandbox backend: {} {}, availability={code}",
+        status.id, status.version
+    ));
+    let ready = match status.availability {
+        Ok(ready) => {
             omgs::out::line(&format!(
                 "sandbox: MXC {} executor {} ({}), SHA-256 matches the pin",
-                omgs::sandbox::MXC_VERSION,
-                l.path.display(),
-                l.executor.containment
+                status.version,
+                omgs::platform::escape_controls(&ready.located.path.display().to_string()),
+                ready.located.executor.containment
             ));
-            if os == "windows" {
-                match omgs::sandbox::windows_policy(omgs::sandbox::windows_probe(&l.path)) {
-                    Ok((_, _, notes, gaps)) => {
-                        for note in notes {
-                            omgs::out::line(&format!(
-                                "note: {}",
-                                omgs::platform::escape_controls(&note)
-                            ));
-                        }
-                        for gap in gaps {
-                            omgs::out::line(&format!(
-                                "  not enforced: {}",
-                                omgs::platform::escape_controls(&gap)
-                            ));
-                        }
-                    }
-                    Err(reason) => {
-                        omgs::out::line(&format!(
-                            "sandbox: not ready. {}",
-                            omgs::platform::escape_controls(&reason)
-                        ));
-                        return Err(if has(args, "--live") {
-                            "__EXIT3__"
-                        } else {
-                            "__EXIT1__"
-                        }
-                        .into());
-                    }
-                }
+            for note in ready.notes {
+                omgs::out::line(&format!("note: {}", omgs::platform::escape_controls(&note)));
+            }
+            for gap in ready.gaps {
+                omgs::out::line(&format!(
+                    "  not enforced: {}",
+                    omgs::platform::escape_controls(&gap)
+                ));
             }
             true
         }
         Err(e) => {
-            omgs::out::line(&format!("sandbox: not ready. {e}"));
+            omgs::out::line(&format!(
+                "sandbox: not ready. {}",
+                omgs::platform::escape_controls(&e.reason)
+            ));
+            omgs::out::line(&format!("hint: {}", e.hint));
+            if e.code == omgs::sandbox::backend::Code::PolicyRefused {
+                doctor_sensors();
+                return Err(if has(args, "--live") {
+                    "__EXIT3__"
+                } else {
+                    "__EXIT1__"
+                }
+                .into());
+            }
             false
         }
     };
@@ -1632,15 +1660,7 @@ fn cmd_doctor_inner(args: &[String], remaining: &mut Vec<String>) -> Result<(), 
             tools.join(", ")
         }
     ));
-    let sensors = found(&["gitleaks", "semgrep", "trufflehog", "osv-scanner"]);
-    omgs::out::line(&format!(
-        "sensors on PATH: {}",
-        if sensors.is_empty() {
-            "none".into()
-        } else {
-            sensors.join(", ")
-        }
-    ));
+    doctor_sensors();
     if os == "linux"
         && std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
             .map(|v| v.trim() == "1")
@@ -3347,16 +3367,13 @@ fn cmd_setup(args: &[String]) -> Result<(), String> {
 fn cmd_check(args: &[String]) -> Result<(), String> {
     let target_raw = flag(args, "--target").ok_or("check requires --target <repo>")?;
     let target = std::fs::canonicalize(&target_raw).map_err(|e| e.to_string())?;
-    for tool in ["gitleaks", "trufflehog", "osv-scanner", "semgrep"] {
-        let present = omgs::platform::which(tool).is_some();
-        omgs::out::line(&format!(
-            "sensor {tool}: {}",
-            if present {
-                "available"
-            } else {
-                "not installed"
-            }
-        ));
+    for scanner in omgs::sensors::SCANNERS {
+        let state = match scanner.resolve() {
+            Ok(Some(_)) => "available",
+            Ok(None) => "not installed",
+            Err(reason) => reason,
+        };
+        omgs::out::line(&format!("sensor {}: {state}", scanner.name()));
     }
     let mut files = Vec::new();
     walk(&target, 0, &mut files);

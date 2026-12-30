@@ -1,3 +1,5 @@
+mod registry;
+pub use registry::{Installation, Scanner, SCANNERS};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -100,8 +102,6 @@ pub fn deduplicate_hits(hits: &mut Vec<SensorHit>) {
     *hits = unique;
 }
 
-use crate::platform::which;
-
 /// Run deterministic sensor tools against source text. Sensors never execute
 /// target code. Raw scanner output can contain matched secret values, so only
 /// rule, file, line and opaque occurrence identities are retained; the raw report is deleted.
@@ -126,8 +126,8 @@ pub fn run_sensors(target: &Path, artifacts: &Path) -> SensorsReport {
             .push("sensor occurrence randomness unavailable".into());
         return report;
     };
-    for tool in ["gitleaks", "semgrep", "trufflehog", "osv-scanner"] {
-        run_offline(tool, target, artifacts, &mut report, &mut identities);
+    for scanner in SCANNERS {
+        run_offline(scanner, target, artifacts, &mut report, &mut identities);
     }
     deduplicate_hits(&mut report.hits);
     report
@@ -389,6 +389,11 @@ fn osv_hits(output: &str, target: &Path) -> Result<Vec<SensorHit>, ()> {
     Ok(hits)
 }
 
+fn semgrep_config() -> Option<std::path::PathBuf> {
+    let path = std::fs::canonicalize(std::env::var_os("OMGS_SEMGREP_CONFIG")?).ok()?;
+    (path.is_file() || path.is_dir()).then_some(path)
+}
+
 fn osv_database() -> Option<std::path::PathBuf> {
     let root = std::env::var_os("OMGS_OSV_DB")
         .map(std::path::PathBuf::from)
@@ -422,16 +427,21 @@ fn sensor_limits() -> crate::supervise::Limits {
 pub(crate) const SEMGREP_MAX_TARGET_BYTES: usize = 1_000_000;
 
 fn run_offline(
-    tool: &str,
+    scanner: Scanner,
     target: &Path,
     artifacts: &Path,
     report: &mut SensorsReport,
     identities: &mut OccurrenceCoordinator,
 ) {
-    let Some(executable) = which(tool) else {
-        report.tools_unavailable.push(tool.into());
-        report.gaps.push(format!("{tool}: not present on PATH"));
-        return;
+    let tool = scanner.name();
+    let executable = match scanner.resolve() {
+        Ok(Some(installation)) => installation.path,
+        unavailable => {
+            report.tools_unavailable.push(tool.into());
+            let reason = unavailable.err().unwrap_or("not present on PATH");
+            report.gaps.push(format!("{tool}: {reason}"));
+            return;
+        }
     };
     let mut readonly = Vec::new();
     let mut env = Vec::new();
@@ -466,9 +476,7 @@ fn run_offline(
             .to_vec()
         }
         "semgrep" => {
-            let config =
-                std::env::var_os("OMGS_SEMGREP_CONFIG").and_then(|p| std::fs::canonicalize(p).ok());
-            let Some(config) = config else {
+            let Some(config) = semgrep_config() else {
                 report.tools_unavailable.push(tool.into());
                 report.gaps.push(
                     "semgrep: local rules required; registry fetching is disabled inside MXC"

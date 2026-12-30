@@ -4,6 +4,7 @@
 //! Target code never runs anywhere else: without a verified executor OMGS
 //! refuses and the finding stays at the tier it already earned.
 
+pub mod backend;
 mod preflight;
 mod sensors;
 pub use preflight::{windows_build_report, windows_policy, windows_probe};
@@ -134,33 +135,45 @@ pub struct Located {
 /// and accept it only when its SHA-256 matches the pin. A mismatch is never
 /// skipped over silently: it is named in the error.
 pub fn locate_executor() -> Result<Located, String> {
-    let executor = this_executor()?;
-    if cfg!(target_os = "macos") {
-        require_macos_version(macos_major())?;
-    }
+    locate_pinned().map_err(|e| e.reason)
+}
+
+fn locate_pinned() -> Result<Located, backend::Unavailable> {
+    use backend::Code;
+    let host = this_executor();
+    let major = if cfg!(target_os = "macos") && host.is_ok() {
+        macos_major()
+    } else {
+        None
+    };
+    let executor = backend::admit_host(host, major)?;
     let check = |path: &Path| match sha256::digest_file(path) {
         Ok(d) if d == executor.sha256 => Ok(()),
-        Ok(d) => Err(format!(
+        Ok(d) => Err(Code::DigestMismatch.refusal(format!(
             "{} has SHA-256 {d}, expected {} for MXC {MXC_VERSION}",
             platform::describe_path(path),
             executor.sha256
-        )),
-        Err(e) => Err(format!("{} unreadable: {e}", platform::describe_path(path))),
+        ))),
+        Err(e) => {
+            let code = if e.kind() == std::io::ErrorKind::NotFound {
+                Code::ExecutorMissing
+            } else {
+                Code::ExecutorUnreadable
+            };
+            Err(code.refusal(format!("{} unreadable: {e}", platform::describe_path(path))))
+        }
     };
-    // An explicit OMGS_MXC_EXEC is authoritative: if it is wrong, say so
-    // rather than quietly using some other executor. It is made absolute so
-    // the file that runs is the one hashed here, not a PATH search result.
+    // An explicit override is authoritative. Hash and run the absolute path.
     if let Some(p) = std::env::var_os("OMGS_MXC_EXEC").filter(|v| !v.is_empty()) {
+        let unusable =
+            |reason| format!("OMGS_MXC_EXEC is set but unusable, refusing to run: {reason}");
         let path = std::path::absolute(PathBuf::from(p))
-            .map_err(|e| format!("OMGS_MXC_EXEC is set but unusable, refusing to run: {e}"))?;
-        return check(&path)
-            .map(|_| Located {
-                path,
-                executor: executor.clone(),
-            })
-            .map_err(|e| format!("OMGS_MXC_EXEC is set but unusable, refusing to run: {e}"));
+            .map_err(|e| Code::ExecutorUnreadable.refusal(unusable(e.to_string())))?;
+        check(&path).map_err(|e| e.code.refusal(unusable(e.reason)))?;
+        return Ok(Located { path, executor });
     }
     let mut problems = Vec::new();
+    let mut code = Code::ExecutorMissing;
     for path in install_path(&executor)
         .into_iter()
         .chain(platform::which(executor.file))
@@ -170,21 +183,27 @@ pub fn locate_executor() -> Result<Located, String> {
         }
         match check(&path) {
             Ok(()) => return Ok(Located { path, executor }),
-            Err(e) => problems.push(e),
+            Err(e) => {
+                if code != Code::DigestMismatch {
+                    code = e.code;
+                }
+                problems.push(e.reason);
+            }
         }
     }
-    if problems.is_empty() {
-        Err(format!(
+    let reason = if problems.is_empty() {
+        format!(
             "MXC {MXC_VERSION} executor {} not found. {}",
             executor.file,
             install_hint(&executor)
-        ))
+        )
     } else {
-        Err(format!(
+        format!(
             "no MXC executor matched the pinned digest, refusing to run: {}",
             problems.join("; ")
-        ))
-    }
+        )
+    };
+    Err(code.refusal(reason))
 }
 
 /// The running macOS major version, read from `sw_vers`.
@@ -1699,19 +1718,17 @@ pub fn prove_admitted(
             return ProveOutcome::Blocked { reason };
         }
     }
-    let located = match locate_executor() {
-        Ok(l) => l,
-        Err(reason) => return ProveOutcome::Blocked { reason },
-    };
     let os = std::env::consts::OS;
     let blocked = |reason: String| ProveOutcome::Blocked { reason };
-    let (list_parents, probe_fallback, mut notes, windows_gaps) = if os == "windows" {
-        match preflight::windows_policy(windows_probe(&located.path)) {
-            Ok(policy) => policy,
-            Err(reason) => return blocked(reason),
-        }
-    } else {
-        (false, false, Vec::new(), Vec::new())
+    let backend::Ready {
+        located,
+        list_parents,
+        probe_fallback,
+        mut notes,
+        gaps: windows_gaps,
+    } = match backend::status().availability {
+        Ok(ready) => ready,
+        Err(e) => return blocked(e.reason),
     };
     if os == "windows" {
         notes.push(windows_build_report());

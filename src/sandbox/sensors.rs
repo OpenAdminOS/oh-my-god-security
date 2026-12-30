@@ -34,14 +34,15 @@ fn quote(arg: &str) -> Result<String, String> {
 
 pub fn run_sensor(mut req: SensorRequest<'_>) -> Result<(String, i32, Vec<String>), String> {
     crate::scratch::recover()?;
-    let located =
-        locate_executor().map_err(|_| "pinned MXC unavailable; sensor not run".to_string())?;
-    let os = std::env::consts::OS;
-    let (list_parents, _, _, mut gaps) = if os == "windows" {
-        preflight::windows_policy(windows_probe(&located.path))?
-    } else {
-        (false, false, Vec::new(), Vec::new())
-    };
+    let backend::Ready {
+        located,
+        list_parents,
+        mut gaps,
+        ..
+    } = backend::status().availability.map_err(|e| match e.code {
+        backend::Code::PolicyRefused | backend::Code::Misconfigured => e.reason,
+        _ => "pinned MXC unavailable; sensor not run".to_string(),
+    })?;
     let executable = std::fs::canonicalize(req.executable).map_err(|_| "cannot resolve scanner")?;
     let runtime = scanner_runtime_roots(&executable, req.semgrep)?;
     let mut readonly = runtime.roots;

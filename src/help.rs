@@ -22,6 +22,7 @@ pub fn command(cmd: &str, args: &[String]) {
         crate::out::err(line);
     }
     let detail = match cmd {
+        "doctor" => "Reports the pinned sandbox backend, version, availability and any refusal reason. OMGS_SANDBOX_BACKEND accepts auto, mxc or an empty value. Other values block execution. --live checks isolation and runtime availability inside MXC.",
         "artifact-check" => "Checks owner-private run-root containment and bounded single-link regular-file admission without printing content or repairing permissions. Nested owner-held 0644 files and 0755 directories rely on the private root. Before exporting, create a separate private destination with private file modes or ACLs.",
         "identity" => "Prints JSON with version, full build_revision (plus +dirty for local edits), bundled_skill_sha256 and digest format. --skill-dir or OMGS_SKILL_DIR selects an external bundle and refuses any mismatch. Review, audit init and batch init accept the same selection and check it before work. With no external selection they use the bundled skill.",
         "update-check" => "One bounded public Git tag lookup. Prints the current and latest version when an update exists, or up to date; failures are silent and exit 0. Downloads no executable and updates no files. OMGS_UPDATE_REMOTE selects an HTTPS mirror or local Git repository. Updating still requires refreshing the skill and explicit consent to install its pinned binary.",

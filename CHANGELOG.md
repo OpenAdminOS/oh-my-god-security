@@ -4,6 +4,13 @@
 
 ### Review reliability
 
+- Proofs and sensors share the same MXC admission checks. Unknown
+  `OMGS_SANDBOX_BACKEND` values block execution. `omgs doctor` reports the
+  supported backend, version, availability code and guidance for refusals.
+- Local sensors prefer operator-installed executables in private `scanners/`
+  storage. Invalid entries block PATH substitution. Doctor reports installation
+  sources and missing local prerequisites.
+
 - New opt-in execution contracts lock source revision, role provider/model/location, scope,
   exclusions, validation mode and retention before dispatch. The packaged review workflow now
   requires `--require-contract` at initialization for new reviews. Marked runs refuse dispatch,
