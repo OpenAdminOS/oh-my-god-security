@@ -262,6 +262,63 @@ pub fn bind(run: &Path, b: Binding) -> Result<(), String> {
         Ok(())
     })
 }
+fn check_blockers(m: &Map<String, Value>) -> Result<(), String> {
+    if m.contains_key("pilot_failure") {
+        return Err("pilot failed; further calls require a new authorized run".into());
+    }
+    if !crate::attempts::active_blockers(m)?.is_empty() {
+        return Err("active blocker prevents dispatch".into());
+    }
+    Ok(())
+}
+fn check_stops(states: &BTreeMap<String, crate::attempts::Attempt>) -> Result<(), String> {
+    // A refusal never selects another model. Recovery remains a separate host-policy decision.
+    if states
+        .values()
+        .any(|a| a.state == "stopped" && a.replacement.is_none())
+    {
+        return Err(
+            "unresolved safety stop: dispatch blocked; no automatic retry or fallback".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Remediation is a guard call outside the pilot. Caller holds the family lock.
+pub(crate) fn check_remediation(
+    run: &Path,
+    m: &Map<String, Value>,
+    provider: &str,
+    model: Option<&str>,
+) -> Result<(), String> {
+    require_if_marked(m)?;
+    // Includes the family cleanup barrier and protected parent checks.
+    crate::budget::check_fix_parent_locked(run, m, true)?;
+    check_blockers(m)?;
+    check_stops(&crate::attempts::states(&crate::attempts::history(m)?)?)?;
+    if let Some(c) = load(m)? {
+        let guard = c
+            .roles
+            .get("guard")
+            .ok_or("locked contract has no guard role")?;
+        let model = model.ok_or("locked guard requires an explicit --model for hosted calls")?;
+        if guard.provider != provider || guard.model != model {
+            return Err("selected provider or model differs from locked guard execution".into());
+        }
+        ready(m)?;
+        require_pilot(m)?;
+    }
+    Ok(())
+}
+fn require_pilot(m: &Map<String, Value>) -> Result<(), String> {
+    let _: Pilot = decode(
+        m.get("pilot")
+            .cloned()
+            .ok_or("pilot has not passed; scaled dispatch refused")?,
+    )?;
+    Ok(())
+}
+
 pub fn check_dispatch(run: &Path, m: &Map<String, Value>, id: &str) -> Result<(), String> {
     crate::budget::check_fix_parent_locked(run, m, true)?;
     let Some(c) = load(m)? else {
@@ -271,12 +328,7 @@ pub fn check_dispatch(run: &Path, m: &Map<String, Value>, id: &str) -> Result<()
         return Err("run is closing; new dispatch refused".into());
     }
     ready(m)?;
-    if m.contains_key("pilot_failure") {
-        return Err("pilot failed; further calls require a new authorized run".into());
-    }
-    if !crate::attempts::active_blockers(m)?.is_empty() {
-        return Err("active blocker prevents dispatch".into());
-    }
+    check_blockers(m)?;
     let h = crate::attempts::history(m)?;
     let states = crate::attempts::states(&h)?;
     let a = states.get(id).ok_or("unknown dispatch attempt")?;
@@ -292,26 +344,14 @@ pub fn check_dispatch(run: &Path, m: &Map<String, Value>, id: &str) -> Result<()
     {
         return Err("dispatch execution violates contract".into());
     }
-    // A refusal never selects another model. Recovery remains a separate host-policy decision.
-    if states
-        .values()
-        .any(|a| a.state == "stopped" && a.replacement.is_none())
-    {
-        return Err(
-            "unresolved safety stop: dispatch blocked; no automatic retry or fallback".into(),
-        );
-    }
+    check_stops(&states)?;
     if b.phase == "pilot" {
         let used = h.iter().filter(|r| matches!(&r.record, crate::attempts::Event::Dispatch { id, .. } if m.get("execution_bindings").and_then(|v| v.get(id)).and_then(|v|v.get("phase")).and_then(Value::as_str)==Some("pilot"))).count();
         if used >= c.pilot_call_limit as usize {
             return Err("pilot call limit exhausted".into());
         }
     } else {
-        let _: Pilot = decode(
-            m.get("pilot")
-                .cloned()
-                .ok_or("pilot has not passed; scaled dispatch refused")?,
-        )?;
+        require_pilot(m)?;
     }
     if a.role == "hunter"
         && crate::budget::remaining_locked(run, m)?.is_some_and(|remaining| remaining <= 3)

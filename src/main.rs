@@ -19,6 +19,8 @@ fn boolean_option(name: &str) -> bool {
         "--no-sensors",
         "--require-contract",
         "--screenshots",
+        "--json",
+        "--allow-external",
         "--live",
         "--help",
         "-h",
@@ -171,6 +173,8 @@ fn validate_options(cmd: &str, args: &[String]) -> Result<bool, String> {
             ("--target --id --answer --source --scope", true)
         }
         "check" => ("--target --out", false),
+        "providers" => ("--json", false),
+        "orchestrate" => ("--run --out --target --fix --provider --model --allow-external --context-tokens --timeout-ms", false),
         "doctor" => ("--live", false),
         "update-check" => ("", false),
         "help" | "--help" | "-h" | "--version" | "-V" => ("", false),
@@ -306,6 +310,8 @@ fn main() -> ExitCode {
         "route" => cmd_route(rest),
         "intent" => cmd_intent(rest),
         "check" => cmd_check(rest),
+        "providers" => cmd_providers(rest),
+        "orchestrate" => cmd_orchestrate(rest),
         "doctor" => cmd_doctor(rest),
         other => Err(format!("unknown command '{other}'")),
     };
@@ -322,6 +328,16 @@ fn main() -> ExitCode {
             }
         }
     }
+}
+
+fn cmd_providers(args: &[String]) -> Result<(), String> {
+    omgs::providers::diagnostics(has(args, "--json"), false);
+    Ok(())
+}
+
+fn cmd_orchestrate(args: &[String]) -> Result<(), String> {
+    omgs::orchestrator::run(&options(args).collect::<Vec<_>>())
+        .map_err(|e| omgs::platform::escape_controls(&e))
 }
 
 fn cmd_identity(args: &[String]) -> Result<(), String> {
@@ -1541,6 +1557,7 @@ fn cmd_doctor_inner(args: &[String], remaining: &mut Vec<String>) -> Result<(), 
         std::env::consts::ARCH
     ));
     omgs::out::line(&format!("data directory: {}", data_dir().display()));
+    omgs::providers::diagnostics(false, true);
     if os == "windows" {
         omgs::out::line(&format!("note: {}", omgs::sandbox::windows_build_report()));
     }
@@ -4947,6 +4964,8 @@ mod cli_tests {
         ("intent", "propose"),
         ("intent", "answer"),
         ("check", ""),
+        ("providers", ""),
+        ("orchestrate", ""),
         ("doctor", ""),
         ("update-check", ""),
     ];

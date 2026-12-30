@@ -1740,6 +1740,7 @@ pub fn anchor(dir: &Path) -> io::Result<()> {
             req.marker.as_deref(),
             true,
             supervise::RunControl {
+                stdin: None,
                 cancellation: Some(&stop),
                 capture: Some(&req.capture),
             },

@@ -52,6 +52,8 @@ fn every_subcommand_has_help_without_initializing_state() {
         "intent list",
         "intent answer",
         "check",
+        "providers",
+        "orchestrate",
         "doctor",
         "update-check",
     ] {
@@ -150,6 +152,10 @@ fn literal_environment_reads_are_documented() {
         include_str!("../src/sandbox.rs"),
         include_str!("../src/supervise.rs"),
         include_str!("../src/update.rs"),
+        include_str!("../src/guides.rs"),
+        include_str!("../src/hardware.rs"),
+        include_str!("../src/providers.rs"),
+        include_str!("../src/orchestrator.rs"),
         include_str!("../src/sandbox/preflight.rs"),
     ] {
         for prefix in ["env::var(\"", "env::var_os(\""] {
