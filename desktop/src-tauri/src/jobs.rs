@@ -20,6 +20,7 @@ pub struct Job {
     cancel: AtomicBool,
     start: u64,
     excluded: Vec<PathBuf>,
+    checkout: std::sync::OnceLock<PathBuf>,
     kind: String,
     app: Option<tauri::AppHandle>,
     #[cfg(test)]
@@ -43,17 +44,25 @@ impl Jobs {
         });
         *active = Some(job.clone());
         drop(active);
-        job.emit(
-            "running",
-            match request.action.as_str() {
-                "load_run" => "Reading report",
-                "apply_patch" => "Applying fixes",
-                "open_pull_request" => "Preparing draft",
-                "export_patch" => "Exporting patch",
-                _ => "Reading records",
-            },
-        );
-        let result = dispatch(&job, request);
+        self.finish(&job, || {
+            job.emit(
+                "running",
+                match request.action.as_str() {
+                    "load_run" => "Reading report",
+                    "apply_patch" => "Applying fixes",
+                    "open_pull_request" => "Preparing draft",
+                    "export_patch" => "Exporting patch",
+                    _ => "Reading records",
+                },
+            );
+            dispatch(&job, request)
+        })
+    }
+    fn finish(&self, job: &Job, work: impl FnOnce() -> Result<Value>) -> Result<Value> {
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| {
+                Err("The job failed unexpectedly. Reload the report and try again.".into())
+            });
         let mut active = self.active.lock().unwrap();
         let state = match &result {
             Ok(_) => "done",
@@ -85,6 +94,17 @@ impl Jobs {
 }
 
 impl Job {
+    pub fn exclude(&self, path: &Path) {
+        if path.is_absolute() {
+            let _ = self.checkout.set(path.to_owned());
+        }
+    }
+    fn excluded(&self, p: &Path) -> bool {
+        self.excluded
+            .iter()
+            .chain(self.checkout.get())
+            .any(|root| p.starts_with(root))
+    }
     fn emit(&self, state: &str, line: &str) {
         if let Some(app) = &self.app {
             let _ = app.emit(
@@ -132,17 +152,13 @@ impl Job {
             .into_iter()
             .filter(|d| d.is_absolute())
             .filter_map(|d| d.canonicalize().ok())
-            .filter(|d| {
-                d.is_dir()
-                    && !d.starts_with(dir)
-                    && !self.excluded.iter().any(|root| d.starts_with(root))
-            })
+            .filter(|d| d.is_dir() && !d.starts_with(dir) && !self.excluded(d))
             .collect();
         let exe = dirs
             .iter()
             .map(|d| d.join(format!("{tool}{}", std::env::consts::EXE_SUFFIX)))
             .filter_map(|p| p.canonicalize().ok())
-            .find(|p| p.is_file() && !self.excluded.iter().any(|root| p.starts_with(root)));
+            .find(|p| p.is_file() && !self.excluded(p));
         #[cfg(test)]
         let exe = if tool == "gh" {
             self.fake_gh.clone()
@@ -157,6 +173,8 @@ impl Job {
         }
         cmd.env("PATH", std::env::join_paths(dirs).map_err(err)?)
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1")
             .env("GIT_PAGER", "cat")
@@ -265,4 +283,14 @@ fn stop_tree() {
     thread::sleep(Duration::from_millis(100));
     terminate(&mut child);
     assert_ne!(unsafe { libc::kill(-(child.id() as i32), 0) }, 0);
+}
+
+#[test]
+fn panic_releases_job() {
+    let jobs = Jobs::default();
+    let job = Arc::new(Job::default());
+    *jobs.active.lock().unwrap() = Some(job.clone());
+    assert!(jobs.finish(&job, || panic!("fixture")).is_err());
+    assert!(jobs.active.lock().unwrap().is_none());
+    jobs.stop();
 }

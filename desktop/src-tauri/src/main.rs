@@ -40,12 +40,26 @@ struct Request {
     body: String,
     origin: String,
     branch: String,
+    base: String,
+    tip: String,
 }
 fn dispatch(job: &Job, mut r: Request) -> Result<Value> {
     if r.action == "list_runs" {
         return reports::list();
     }
     r.run = directory(&r.run)?;
+    if r.action == "load_run" && r.target.as_os_str().is_empty() {
+        if let Some(path) = omgs::runmeta::read_optional(&r.run)?
+            .and_then(|m| m.get("target")?.as_str().map(PathBuf::from))
+        {
+            if let Ok(dir) = directory(&path) {
+                if !dir.starts_with(&r.run) && !r.run.starts_with(&dir) && dir.join(".git").exists()
+                {
+                    r.target = dir;
+                }
+            }
+        }
+    }
     if !r.target.as_os_str().is_empty() {
         r.target = directory(&r.target)?;
         if r.target.starts_with(&r.run) || r.run.starts_with(&r.target) {
@@ -53,7 +67,11 @@ fn dispatch(job: &Job, mut r: Request) -> Result<Value> {
         }
     }
     match r.action.as_str() {
-        "load_run" => reports::load(job, &r),
+        "load_run" => {
+            job.exclude(&r.target);
+            reports::load(job, &r)
+        }
+        "draft_base" => patches::draft_base(job, &r),
         "handoff_prompt" => reports::prompt(&r).map(Value::String),
         "apply_patch" | "open_pull_request" | "export_patch" | "preview_patch" => {
             patches::execute(job, &r)

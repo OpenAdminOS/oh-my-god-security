@@ -146,9 +146,51 @@ pub fn preview(job: &Job, r: &Request, id: &str, remaining: &mut usize) -> Resul
         .checked_sub(p.text.len())
         .ok_or("Report patch previews exceed 8 MiB.")?;
     let error = prepare(job, &r.target, &p, false).err();
+    let applied = error.is_some()
+        && !r.target.as_os_str().is_empty()
+        && already_applied(job, &r.target, &p).is_ok();
     Ok(Some(
-        json!({"files":p.files.keys().collect::<Vec<_>>(),"hunks":p.hunks,"changes":p.changes,"sha":digest(p.text.as_bytes()),"lines":p.text.lines().map(clean).collect::<Vec<_>>(),"error":error}),
+        json!({"files":p.files.keys().collect::<Vec<_>>(),"hunks":p.hunks,"changes":p.changes,"sha":digest(p.text.as_bytes()),"lines":p.text.lines().map(clean).collect::<Vec<_>>(),"error":error,"applied":applied}),
     ))
+}
+// Reverse only in scratch. Match the resulting bytes against both HEAD and the index.
+fn already_applied(job: &Job, target: &Path, p: &Patch) -> Result<()> {
+    let temp = outside(target)?;
+    let dir = temp.path().join("tree");
+    fs::create_dir(&dir).map_err(err)?;
+    let mut total = 0;
+    for name in p.files.keys() {
+        let data = inspect(target, name, false)?.ok_or(INVALID)?;
+        total += data.len();
+        if total > 64 << 20 {
+            return Err(INVALID.into());
+        }
+        let dest = dir.join(name);
+        fs::create_dir_all(dest.parent().unwrap()).map_err(err)?;
+        fs::write(dest, data).map_err(err)?;
+    }
+    fs::write(temp.path().join("changes.patch"), &p.text).map_err(err)?;
+    job.git(
+        &dir,
+        &["apply", "--reverse", "--no-index", "../changes.patch"],
+    )?;
+    for (name, new) in &p.files {
+        let head = job.git(target, &["ls-tree", "HEAD", "--", name])?;
+        let index = job.git(target, &["ls-files", "--stage", "--", name])?;
+        if *new {
+            if !head.is_empty() || !index.is_empty() || dir.join(name).exists() {
+                return Err(INVALID.into());
+            }
+        } else {
+            let hash = job.git(&dir, &["hash-object", "--no-filters", "--", name])?;
+            if !head.ends_with(&format!(" blob {hash}\t{name}"))
+                || !index.ends_with(&format!(" {hash} 0\t{name}"))
+            {
+                return Err(INVALID.into());
+            }
+        }
+    }
+    Ok(())
 }
 fn outside(target: &Path) -> Result<tempfile::TempDir> {
     let temp = tempfile::tempdir().map_err(err)?;
@@ -317,22 +359,92 @@ fn apply(job: &Job, target: &Path, p: &Patch) -> Result<()> {
     result
 }
 pub fn origin(job: &Job, target: &Path) -> Result<String> {
+    Ok(remote(job, target)?.0)
+}
+fn remote(job: &Job, target: &Path) -> Result<(String, String)> {
     if !target.join(".git").exists() {
         return Err("Choose a Git checkout.".into());
     }
     let url = job.git(target, &["config", "--local", "--get", "remote.origin.url"])?;
     #[cfg(test)]
     if job.fake_gh.is_some() && Path::new(&url).is_absolute() {
-        return Ok(url);
+        return Ok((url.clone(), url));
     }
-    let url = url
-        .replace("git@github.com:", "https://github.com/")
-        .replace("ssh://git@github.com/", "https://github.com/");
-    omgs::batch::parse_repo_url(&url)
+    let normalized = normalize(&url)?;
+    Ok((normalized, url))
+}
+fn normalize(url: &str) -> Result<String> {
+    let https = url
+        .strip_prefix("git@github.com:")
+        .or_else(|| url.strip_prefix("ssh://git@github.com/"))
+        .map(|path| format!("https://github.com/{path}"))
+        .unwrap_or_else(|| url.to_owned());
+    omgs::batch::parse_repo_url(&https)
         .ok()
-        .filter(|u| u.host == "github.com")
+        .filter(|u| u.host == "github.com" && url.trim() == url)
         .map(|u| format!("https://github.com/{}/{}", u.owner, u.name))
         .ok_or_else(|| "A GitHub origin is required.".into())
+}
+const UNPUSHED: &str =
+    "This checkout has commits that are not on GitHub yet. Push them first, or export the patch.";
+// Resolve the live base in an isolated repository. Never import local refs or objects.
+fn base(job: &Job, r: &Request, root: &Path) -> Result<(String, String)> {
+    let (url, transport) = remote(job, &r.target)?;
+    if url != r.origin {
+        return Err("The repository changed. Review it again.".into());
+    }
+    job.git(root, &["init", "--bare", "--template=", "store"])?;
+    let dir = root.join("store");
+    job.git(&dir, &["remote", "add", "origin", &transport])?;
+    for args in [
+        vec!["remote", "get-url", "origin"],
+        vec!["remote", "get-url", "--push", "origin"],
+    ] {
+        if job.git(&dir, &args)? != transport {
+            return Err("Git would redirect the remote. Check the URL configuration.".into());
+        }
+    }
+    let current = job.git(&r.target, &["branch", "--show-current"])?;
+    let reference = format!("refs/heads/{current}");
+    let listing = job.git(
+        &dir,
+        &["ls-remote", "--symref", "origin", "HEAD", &reference],
+    )?;
+    let name = if !current.is_empty()
+        && listing
+            .lines()
+            .any(|l| l.split_once('\t').is_some_and(|(_, v)| v == reference))
+    {
+        current
+    } else {
+        listing
+            .lines()
+            .find_map(|l| l.strip_prefix("ref: refs/heads/")?.strip_suffix("\tHEAD"))
+            .ok_or(UNPUSHED)?
+            .to_string()
+    };
+    if name.starts_with('-') || clean(&name) != name {
+        return Err("Invalid base branch.".into());
+    }
+    let reference = format!("refs/heads/{name}");
+    let tip = listing
+        .lines()
+        .find_map(|l| {
+            let (sha, v) = l.split_once('\t')?;
+            (v == reference || (v == "HEAD" && !sha.starts_with("ref:"))).then_some(sha)
+        })
+        .ok_or(UNPUSHED)?;
+    // HEAD can precede the requested current branch in the advertised refs.
+    let tip = listing
+        .lines()
+        .find_map(|l| l.strip_suffix(&format!("\t{reference}")))
+        .unwrap_or(tip);
+    Ok((name, tip.to_owned()))
+}
+pub fn draft_base(job: &Job, r: &Request) -> Result<Value> {
+    let tmp = outside(&r.target)?;
+    let (base, tip) = base(job, r, tmp.path())?;
+    Ok(json!({"base":base,"tip":tip}))
 }
 fn draft(job: &Job, r: &Request, p: &Patch) -> Result<Value> {
     job.command(&r.target, "gh")?;
@@ -347,22 +459,31 @@ fn draft(job: &Job, r: &Request, p: &Patch) -> Result<Value> {
     let bare = root.join("store");
     let tree = root.join("change");
     let head = job.git(&r.target, &["rev-parse", "--verify", "HEAD^{commit}"])?;
-    let objects = job.git(
-        &r.target,
+    let (name, tip) = base(job, r, root)?;
+    if name != r.base || tip != r.tip || name == branch {
+        return Err("The base changed. Review the draft again.".into());
+    }
+    let base_ref = format!("refs/heads/{name}");
+    job.git(
+        &bare,
         &[
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "objects",
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "origin",
+            &base_ref,
         ],
     )?;
-    let objects = directory(Path::new(&objects))?;
-    job.git(root, &["init", "--bare", "--template=", "store"])?;
-    fs::write(
-        bare.join("objects/info/alternates"),
-        format!("{}\n", objects.display()),
-    )
-    .map_err(err)?;
+    if job.git(&bare, &["rev-parse", "FETCH_HEAD"])? != tip {
+        return Err("The base changed. Review the draft again.".into());
+    }
+    if job
+        .git(&bare, &["merge-base", "--is-ancestor", &head, &tip])
+        .is_err()
+    {
+        job.check()?;
+        return Err(UNPUSHED.into());
+    }
     for key in ["user.name", "user.email"] {
         let identity = job
             .git(&r.target, &["config", "--get", key])
@@ -379,16 +500,17 @@ fn draft(job: &Job, r: &Request, p: &Patch) -> Result<Value> {
             "-b",
             &branch,
             "../change",
-            &head,
+            &tip,
         ],
     )?;
     job.git(&tree, &["read-tree", "HEAD"])?;
     fs::write(root.join("changes.patch"), &p.text).map_err(err)?;
     job.git(&tree, &["apply", "--cached", "../changes.patch"])?;
     job.git(&tree, &["commit", "-m", "fix: apply approved changes"])?;
-    job.git(&tree, &["remote", "add", "origin", &url])?;
-    if job.git(&tree, &["remote", "get-url", "--push", "origin"])? != url {
-        return Err("Git would redirect this push. Check the URL configuration.".into());
+    if job.git(&tree, &["ls-remote", "--heads", "origin", &base_ref])?
+        != format!("{tip}\t{base_ref}")
+    {
+        return Err("The base changed. Review the draft again.".into());
     }
     let reference = format!("refs/heads/{branch}");
     if !job
@@ -404,8 +526,8 @@ fn draft(job: &Job, r: &Request, p: &Patch) -> Result<Value> {
             &tree,
             "gh",
             &[
-                "pr", "create", "--draft", "--repo", &url, "--head", &branch, "--title", &r.title,
-                "--body", &r.body,
+                "pr", "create", "--draft", "--repo", &url, "--head", &branch, "--base", &name,
+                "--title", &r.title, "--body", &r.body,
             ],
         )
         .map_err(|e| format!("Pushed {branch}. Draft creation was not confirmed. {e}"))?;
@@ -421,11 +543,20 @@ pub fn execute(job: &Job, r: &Request) -> Result<Value> {
     if !r.confirmed || r.sha256s.len() != r.ids.len() {
         return Err("Review and confirm the exact patches first.".into());
     }
+    let mut touched = std::collections::BTreeSet::new();
     let mut text = String::new();
     for (id, sha) in r.ids.iter().zip(&r.sha256s) {
         let p = read(&r.run, id)?.ok_or("Patch missing. Reload the report.")?;
         if &digest(p.text.as_bytes()) != sha {
             return Err("Patch changed. Reload the report before approving.".into());
+        }
+        if p.files
+            .keys()
+            .any(|name| !touched.insert(name.to_lowercase()))
+        {
+            return Err(
+                "Two selected fixes change the same file. Apply them one at a time.".into(),
+            );
         }
         text.push_str(&p.text);
         if text.len() > 8 << 20 {
@@ -571,6 +702,58 @@ mod tests {
         assert!(execute(&j, &r).unwrap_err().contains("links"));
     }
     #[test]
+    fn ssh_origin() {
+        for u in [
+            "git@github.com:team/paper.git",
+            "ssh://git@github.com/team/paper.git",
+            "https://github.com/team/paper",
+        ] {
+            assert_eq!(normalize(u).unwrap(), "https://github.com/team/paper");
+        }
+        assert!(normalize("git@example.com:team/paper").is_err());
+    }
+    #[test]
+    fn recorded_checkout() {
+        let (tmp, j, mut r) = setup();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [tmp.path(), &r.run] {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        fs::write(
+            r.run.join("run-metadata.json"),
+            json!({"target":r.target}).to_string(),
+        )
+        .unwrap();
+        let other = tmp.path().canonicalize().unwrap().join("other");
+        fs::create_dir(&other).unwrap();
+        r.action = "load_run".into();
+        let original = std::mem::take(&mut r.target);
+        assert_eq!(dispatch(&j, r).unwrap()["target"], json!(original));
+        let input = Request {
+            action: "load_run".into(),
+            run: other.parent().unwrap().join("run"),
+            target: other.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            dispatch(&Job::default(), input).unwrap()["target"],
+            json!(other)
+        );
+    }
+    #[test]
+    fn overlaps() {
+        let (_tmp, j, mut r) = setup();
+        r.ids.push(r.ids[0].clone());
+        r.sha256s.push(r.sha256s[0].clone());
+        assert_eq!(
+            execute(&j, &r).unwrap_err(),
+            "Two selected fixes change the same file. Apply them one at a time."
+        );
+    }
+    #[test]
     fn atomic() {
         let (_tmp, j, mut r) = setup();
         let path = r.target.join("note");
@@ -593,6 +776,10 @@ mod tests {
         r.sha256s.pop();
         execute(&j, &r).unwrap();
         assert_eq!(fs::read_to_string(path).unwrap(), "new\n");
+        assert_eq!(
+            preview(&j, &r, &r.ids[0], &mut 10000).unwrap().unwrap()["applied"],
+            true
+        );
     }
     #[cfg(unix)]
     #[test]
@@ -620,7 +807,30 @@ mod tests {
         r.action = "open_pull_request".into();
         r.title = "Update note".into();
         r.branch = format!("omgs/fix-{}", &r.sha256s[0][..12]);
+        j.git(&r.target, &["push", "origin", "HEAD:refs/heads/paper"])
+            .unwrap();
+        j.git(&remote, &["symbolic-ref", "HEAD", "refs/heads/paper"])
+            .unwrap();
+        r.base = "paper".into();
+        r.tip = j.git(&r.target, &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(draft_base(&j, &r).unwrap()["base"], "paper");
+        j.git(&r.target, &["commit", "--allow-empty", "-m", "private"])
+            .unwrap();
+        assert_eq!(execute(&j, &r).unwrap_err(), UNPUSHED);
+        assert_eq!(
+            j.git(&remote, &["rev-list", "--all", "--count"]).unwrap(),
+            "1"
+        );
+        j.git(&r.target, &["checkout", "--detach", &r.tip]).unwrap();
         execute(&j, &r).unwrap();
+        assert_eq!(
+            j.git(
+                &remote,
+                &["rev-list", "--count", &format!("paper..{}", r.branch)]
+            )
+            .unwrap(),
+            "1"
+        );
         assert_eq!(
             j.git(&remote, &["show", &format!("{}:note", r.branch)])
                 .unwrap(),
