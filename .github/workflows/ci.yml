@@ -65,7 +65,12 @@ jobs:
           if command -v sha256sum >/dev/null; then sum=sha256sum; else sum="shasum -a 256"; fi
           echo "${MXC_ZIP_SHA256}  $zip" | $sum -c -
           mkdir -p "$RUNNER_TEMP/mxc"
-          unzip -j -o "$zip" "$member" -d "$RUNNER_TEMP/mxc"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            # Use Windows bsdtar with a relative archive path to avoid drive-letter parsing.
+            (cd "$RUNNER_TEMP/mxc" && "$SYSTEMROOT/System32/tar.exe" -xf ../mxc.zip --strip-components 1 "$member")
+          else
+            unzip -j -o "$zip" "$member" -d "$RUNNER_TEMP/mxc"
+          fi
           rm -f "$zip"
           exe="$RUNNER_TEMP/mxc/${member##*/}"
           chmod +x "$exe"
