@@ -64,9 +64,11 @@ pub(super) fn assess(
         let hits = matches(f, sensors);
         result.batch = !hits.is_empty() && hits.iter().all(|h| identifies(f, h));
         result.secret = location_hits(f, sensors).iter().any(|h| {
+            let rule = h.rule.to_ascii_lowercase().replace('_', "-");
             matches!(h.tool.as_str(), "gitleaks" | "trufflehog")
                 || (h.tool == "semgrep"
-                    && [
+                    && ((rule.contains("detected-") && (rule.contains("-token") || rule.contains("-key"))) || [
+                        "access-key",
                         "secret",
                         "credential",
                         "password",
@@ -77,7 +79,7 @@ pub(super) fn assess(
                         "hard-coded-token",
                     ]
                     .iter()
-                    .any(|key| h.rule.to_ascii_lowercase().replace('_', "-").contains(key)))
+                    .any(|key| rule.contains(key))))
         });
     }
     for file in files(f) {

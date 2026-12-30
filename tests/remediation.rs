@@ -1022,6 +1022,15 @@ fn review_secret_attribution_precedes_narrowing() {
     let x = Fixture::new("package.json", false);
     let mut report = omgs::sensors::read_report(&x.run).unwrap().unwrap();
     let mut secret = report.hits[0].clone();
+    for rule in [
+        "detected-aws-access-key-id-value",
+        "detected-jwt-token",
+        "detected-github-token",
+    ] {
+        report.hits[0].rule = rule.into();
+        assert_eq!(classify(&x.f, None, Some(&report)), GuidedChecklist);
+    }
+    report.hits[0].rule = "sink".into();
     secret.rule = "hardcoded-secret".into();
     for tool in ["semgrep", "gitleaks", "trufflehog"] {
         secret.tool = tool.into();
