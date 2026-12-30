@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added library support for classifying existing findings, preparing defensive
+  review briefs and routing secrets and compiled artifacts to manual checklists.
+
 ### Review reliability
 
 - New opt-in execution contracts lock source revision, role provider/model/location, scope,

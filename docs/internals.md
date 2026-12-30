@@ -3,6 +3,19 @@
 Start with the [README](../README.md) for installation and a first review.
 This page preserves the detailed execution and operator contracts.
 
+## Remediation planning
+
+`remediation::prepare` takes an existing finding. Supply the target root for
+binary header checks and the retained sensor report for secret attribution.
+The result is a manual checklist or a review brief. The path list is proposed
+scope only. A brief grants no permission to edit, execute or publish changes.
+Planning creates no checkout and makes no assumptions about the availability
+of ignored dependencies or populated submodules.
+
+`remediation::export_review` writes a caller-supplied patch verbatim and a
+manual review prompt to a new directory outside the target. Check the patch
+for sensitive contents before sharing. Only the brief diagnostics are redacted.
+
 ## Hand results to a fixer
 
 `omgs report --findings RUN/findings.json --out RUN` writes `REPORT.md`,
