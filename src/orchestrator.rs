@@ -38,13 +38,19 @@ fn digests((findings, sensors): &(String, Option<String>)) -> (String, Option<St
 }
 
 fn secret_rule(rule: &str) -> bool {
-    let mut id = rule.to_lowercase();
-    id.retain(char::is_alphanumeric);
-    let id = id.replace("bypass", "");
-    [
+    let squash = |s: &str| {
+        let mut id = s.to_lowercase();
+        id.retain(char::is_alphanumeric);
+        id
+    };
+    let id = squash(rule);
+    if [
         "secret",
         "credential",
-        "pass",
+        "password",
+        "passwd",
+        "passphrase",
+        "passcode",
         "pwd",
         "token",
         "apikey",
@@ -58,6 +64,15 @@ fn secret_rule(rule: &str) -> bool {
     ]
     .iter()
     .any(|name| id.contains(name))
+    {
+        return true;
+    }
+    // Squashing first would turn the end of ruby_pass or rubyPass into "bypass".
+    let bare = rule
+        .replace("bypass", "")
+        .replace("Bypass", "")
+        .replace("BYPASS", "");
+    squash(&bare).contains("pass")
 }
 
 fn normalized(path: &str) -> String {
@@ -712,6 +727,13 @@ mod tests {
             "encryptionKey",
             "bearer",
             "DB_PASS",
+            "ruby.password",
+            "rubyPassword",
+            "ruby-passphrase",
+            "ruby_pass",
+            "rubyPass",
+            "login-by-password",
+            "auth-bypass-password",
             "session-token",
             "hardcoded-cookie-secret",
         ] {
@@ -724,6 +746,8 @@ mod tests {
             "missing-authorization",
             "authorization-bypass",
             "auth-bypass",
+            "authBypass",
+            "AUTH_BYPASS",
             "unauthenticated-route",
             "broken-authz",
             "cookie-missing-httponly",
