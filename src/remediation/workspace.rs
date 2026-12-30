@@ -7,7 +7,7 @@ use std::{
     process::Stdio,
 };
 
-fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+pub(super) fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     let exe = platform::which("git").ok_or("git unavailable")?;
     let mut cmd = clone::isolated_git(&exe, &[], None, false);
     for name in ["GIT_SSL_CAINFO", "GIT_SSL_CAPATH", "GIT_ASKPASS"] {
@@ -25,6 +25,10 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
             "submodule.recurse=false",
         ])
         .args(args);
+    execute(cmd)
+}
+
+pub(super) fn execute(cmd: std::process::Command) -> Result<String, String> {
     let r = supervise::run(
         cmd,
         &supervise::Limits {
@@ -46,7 +50,15 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
         || !r.capture_complete
         || r.stdout_bytes.len() as u64 != r.stream_bytes[0]
     {
-        return Err("isolated git operation failed or exceeded its limits".into());
+        let detail = super::brief::bounded(r.output.strip_prefix(&r.stdout).unwrap_or(&r.output));
+        let hint = if detail.contains("dubious ownership") {
+            " Isolated Git ignores global safe.directory. Check repository ownership."
+        } else {
+            ""
+        };
+        return Err(format!(
+            "command failed or exceeded its limits: {detail}{hint}"
+        ));
     }
     String::from_utf8(r.stdout_bytes).map_err(|_| "non-UTF8 git output".into())
 }
@@ -56,7 +68,7 @@ pub struct Candidate {
     pub patch: String,
     pub files: Vec<String>,
     pub violations: Vec<String>,
-    tree: String,
+    pub(super) tree: String,
 }
 
 impl Candidate {
@@ -65,11 +77,11 @@ impl Candidate {
         allowed: &BTreeSet<String>,
         protected: &BTreeSet<String>,
     ) -> Result<(), String> {
-        if self.patch.is_empty() {
-            return Err("empty patch".into());
-        }
         if !self.violations.is_empty() {
             return Err(self.violations.join("; "));
+        }
+        if self.patch.is_empty() {
+            return Err("empty patch".into());
         }
         for p in &self.files {
             if !super::relative(p)
@@ -87,12 +99,12 @@ impl Candidate {
 /// The adapter must be confined to the checkout. The index, objects and
 /// original administrative link are kept separately in private scratch.
 pub struct Workspace {
-    scratch: Scratch,
+    pub(super) scratch: Scratch,
     target: PathBuf,
     work: PathBuf,
     baseline: String,
-    branch: Option<String>,
-    head: String,
+    pub(super) branch: Option<String>,
+    pub(super) head: String,
     link: Option<Vec<u8>>,
     registered: bool,
     identity: Option<(u64, u64)>,
@@ -151,7 +163,7 @@ impl Workspace {
         let mut format = "sha1".to_string();
         if repo {
             w.head = git(&w.target, &["rev-parse", "--verify", "HEAD^{commit}"])
-                .map_err(|_| "repository needs a valid HEAD")?
+                .map_err(|e| format!("repository needs a valid HEAD: {e}"))?
                 .trim()
                 .into();
             format = git(&w.target, &["rev-parse", "--show-object-format"])?
@@ -183,20 +195,24 @@ impl Workspace {
             }
             fs::write(w.scratch.path().join("db/objects/info/alternates"), objects).map_err(io)?;
             let branch = format!("omgs/fix-{id}");
+            // Atomically reserve a previously absent ref before registering the worktree.
             git(
                 &w.target,
                 &[
-                    "worktree",
-                    "add",
-                    "--no-checkout",
-                    "-b",
-                    &branch,
-                    &path(&w.work),
+                    "update-ref",
+                    "--no-deref",
+                    &format!("refs/heads/{branch}"),
                     &w.head,
+                    &"0".repeat(w.head.len()),
                 ],
             )
-            .map_err(|_| format!("cannot create worktree; branch {branch} may already exist"))?;
-            w.branch = Some(branch);
+            .map_err(|e| format!("cannot reserve {branch} (possibly already exists): {e}"))?;
+            w.branch = Some(branch.clone());
+            git(
+                &w.target,
+                &["worktree", "add", "--no-checkout", &path(&w.work), &branch],
+            )
+            .map_err(|e| format!("cannot create worktree: {e}"))?;
             w.registered = true;
             let file = w.work.join(".git");
             w.link = Some(fs::read(&file).map_err(io)?);
@@ -212,7 +228,7 @@ impl Workspace {
         Ok(w)
     }
 
-    fn run(&self, args: &[&str]) -> Result<String, String> {
+    pub(super) fn run(&self, args: &[&str]) -> Result<String, String> {
         let db = path(&self.scratch.path().join("db"));
         let work = path(&self.work);
         let mut full = vec!["--git-dir", &db, "--work-tree", &work];
@@ -242,16 +258,22 @@ impl Workspace {
                 "--no-textconv",
                 "--no-renames",
                 flag,
-                "-z",
+                if flag == "--patch" {
+                    "--full-index"
+                } else {
+                    "-z"
+                },
                 &self.baseline,
                 &tree,
                 "--",
             ])
         };
-        let mut c = Candidate {
-            patch: diff("--patch")?,
-            ..Default::default()
-        };
+        let mut c = Candidate::default();
+        match diff("--patch") {
+            Ok(patch) => c.patch = patch,
+            Err(e) if e == "non-UTF8 git output" => c.violations.push("non-UTF8 patch".into()),
+            Err(e) => return Err(e),
+        }
         let raw = diff("--raw")?;
         let mut records = raw.split_terminator('\0');
         while let Some(header) = records.next() {
@@ -294,7 +316,11 @@ impl Workspace {
             .scratch
             .path()
             .join(platform::random_nonce().map_err(io)?);
-        fs::rename(&self.work, old).map_err(io)?;
+        if let Err(e) = fs::rename(&self.work, old) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(io(e));
+            }
+        }
         fs::create_dir(&self.work).map_err(io)
     }
 

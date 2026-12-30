@@ -61,35 +61,11 @@ pub(super) fn assess(
         batch: matches!(f.attack_class.as_str(), "sensor_hit" | "download_integrity"),
     };
     if f.attack_class == "sensor_hit" {
-        let hits = sensors.into_iter().flat_map(|r| &r.hits).filter(|h| {
-            h.file.replace('\\', "/") == f.location.path.replace('\\', "/")
-                && f.location
-                    .line
-                    .is_none_or(|line| h.line == Some(line.into()))
-        });
-        let mut matched = hits.clone().filter(|h| {
-            [
-                f.entry_point.as_str(),
-                f.sink.as_str(),
-                f.fingerprint.as_str(),
-            ]
+        let hits = matches(f, sensors);
+        result.batch = !hits.is_empty() && hits.iter().all(|h| identifies(f, h));
+        result.secret = hits
             .iter()
-            .any(|s| {
-                !s.is_empty()
-                    && (*s == h.rule
-                        || *s == h.fingerprint
-                        || *s == format!("sensor:{}:{}", h.tool, h.fingerprint))
-            })
-        });
-        let hit = matched.next();
-        result.batch = hit.is_some();
-        result.secret = matched.next().is_some()
-            || hit.is_some_and(|h| matches!(h.tool.as_str(), "gitleaks" | "trufflehog"))
-            || (hit.is_none()
-                && (hits.clone().count() > 1
-                    || hits
-                        .into_iter()
-                        .any(|h| matches!(h.tool.as_str(), "gitleaks" | "trufflehog"))));
+            .any(|h| matches!(h.tool.as_str(), "gitleaks" | "trufflehog"));
     }
     for file in files(f) {
         let path = file.replace('\\', "/");
@@ -194,4 +170,32 @@ pub(super) fn siblings(name: &str) -> Option<&'static [&'static str]> {
         .iter()
         .copied()
         .find(|group| group.iter().any(|s| s.eq_ignore_ascii_case(name)))
+}
+
+fn identifies(f: &Finding, h: &crate::sensors::SensorHit) -> bool {
+    [&f.entry_point, &f.sink, &f.fingerprint].iter().any(|s| {
+        !s.is_empty()
+            && (**s == h.rule
+                || **s == h.fingerprint
+                || **s == format!("sensor:{}:{}", h.tool, h.fingerprint))
+    })
+}
+pub(super) fn matches<'a>(
+    f: &Finding,
+    sensors: Option<&'a SensorsReport>,
+) -> Vec<&'a crate::sensors::SensorHit> {
+    let mut hits: Vec<_> = sensors
+        .into_iter()
+        .flat_map(|r| &r.hits)
+        .filter(|h| {
+            h.file.replace('\\', "/") == f.location.path.replace('\\', "/")
+                && f.location
+                    .line
+                    .is_none_or(|line| h.line == Some(line.into()))
+        })
+        .collect();
+    if hits.iter().any(|h| identifies(f, h)) {
+        hits.retain(|h| identifies(f, h))
+    }
+    hits
 }

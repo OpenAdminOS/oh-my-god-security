@@ -114,6 +114,9 @@ fn secret_report_returns_only_static_steps() {
         let mut identified = f.clone();
         identified.sink = "example".into();
         assert_eq!(classify(&identified, None, Some(&other)), SafeBatchFix);
+        other.hits.push(other.hits[0].clone());
+        assert_eq!(classify(&identified, None, Some(&other)), SafeBatchFix);
+        assert_eq!(classify(&f, None, Some(&other)), ReviewFirstPatch);
         other.hits.push(report.hits[0].clone());
         assert_eq!(classify(&identified, None, Some(&other)), GuidedChecklist);
     }
@@ -255,7 +258,19 @@ fn isolated_checkout_and_folder() {
         .unwrap()
         .check(&paths, &Default::default())
         .is_err());
+    fs::write(w.path().join("a file"), b"\xff\n").unwrap();
+    assert!(w
+        .capture()
+        .unwrap()
+        .violations
+        .iter()
+        .any(|e| e.contains("UTF8")));
+    fs::remove_dir_all(w.path()).unwrap();
     w.cleanup().unwrap();
+    let mut replaced = Workspace::new(&root, ID).unwrap();
+    fs::remove_dir_all(replaced.path()).unwrap();
+    fs::write(replaced.path(), "replacement").unwrap();
+    replaced.cleanup().unwrap();
     assert!(!w.path().exists());
     assert!(git(&root, &["branch", "--list", "omgs/*"]).is_empty());
     assert_eq!(

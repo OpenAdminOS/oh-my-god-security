@@ -50,7 +50,7 @@ impl FixBrief {
     }
 }
 
-fn bounded(value: &str) -> String {
+pub(super) fn bounded(value: &str) -> String {
     let mut text = proof::redact(value);
     if text.len() > LIMIT {
         let mut end = LIMIT - 3;
