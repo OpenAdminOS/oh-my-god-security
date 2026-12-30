@@ -1116,6 +1116,16 @@ fn review_crash_recovery() {
                 expected = git(&x.target, &["rev-parse", "HEAD"]);
             }
         }
+        if case == "clean" {
+            let admin = x.target.join(".git/worktrees/checkout");
+            fs::write(admin.join("locked"), "initializing").unwrap();
+            let lock = x.target.join(format!(".git/{reference}.lock"));
+            fs::write(&lock, "").unwrap();
+            spawn(true);
+            assert_eq!(git(&x.target, &["rev-parse", &reference]), expected);
+            assert!(!admin.exists());
+            fs::remove_file(lock).unwrap();
+        }
         spawn(true);
         if case == "clean" {
             assert!(git(&x.target, &["branch", "--list", "omgs/*"]).is_empty());

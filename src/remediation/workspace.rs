@@ -606,8 +606,14 @@ fn registered(target: &Path, work: &Path, branch: &str, head: &str) -> Result<bo
         path(work).replace('\\', "/")
     );
     // The administrative pointer is deliberately absent during dispatch.
-    // Git reports this as a prunable worktree. Never touch locked entries.
+    // Only the initialization lock at this exact path belongs to an interrupted add.
+    let key = format!("worktree {}\0", path(work).replace('\\', "/"));
     Ok(list.split("\0\0").any(|entry| {
+        if entry.starts_with(&key) && entry.split('\0').any(|s| s == "locked initializing") {
+            return !entry
+                .split('\0')
+                .any(|s| s.starts_with("branch ") && s != format!("branch refs/heads/{branch}"));
+        }
         entry
             .trim_end_matches('\0')
             .strip_prefix(&expected)
@@ -665,7 +671,12 @@ impl Reservation {
         let reference = format!("refs/heads/{}", self.branch);
         // The atomic reservation also tagged the reflog. A crash before it
         // succeeded must never delete a pre-existing branch at the same tip.
-        if git(target, &["rev-parse", "--verify", &reference])?.trim() != self.head
+        if git(
+            target,
+            &["for-each-ref", "--format=%(objectname)", &reference],
+        )?
+        .trim()
+            != self.head
             || git(
                 target,
                 &["reflog", "show", "-1", "--format=%gs", &reference],
@@ -683,7 +694,10 @@ impl Reservation {
                 )
                 .map_err(io)?;
             }
-            git(target, &["worktree", "remove", "--force", &path(&work)])?;
+            git(
+                target,
+                &["worktree", "remove", "--force", "--force", &path(&work)],
+            )?;
         } else if git(target, &["worktree", "list", "--porcelain", "-z"])?
             .split('\0')
             .any(|s| s == format!("branch {reference}"))
@@ -699,8 +713,7 @@ impl Reservation {
 }
 
 /// Called under the scratch owner lock, before removing a stale payload.
-pub(crate) fn recover(root: &Path, bytes: &[u8]) {
-    if let Ok(record) = serde_json::from_slice::<Reservation>(bytes) {
-        let _ = record.release(root);
-    }
+pub(crate) fn recover(root: &Path, bytes: &[u8]) -> Result<(), String> {
+    let record: Reservation = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    record.release(root)
 }

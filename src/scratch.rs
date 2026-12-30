@@ -338,8 +338,10 @@ fn recover_held(
             validate_held_checked(&root, &name_text, check)?;
             after_validate();
             if name_text.starts_with("omgs-fix-") {
-                if let Ok(bytes) = reservation(&root) {
-                    crate::remediation::workspace::recover(&path, &bytes);
+                match reservation(&root) {
+                    Ok(bytes) => crate::remediation::workspace::recover(&path, &bytes)?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.to_string()),
                 }
             }
             remove_layout(held, &root, &path, &mut Some(lock), check, |root| {
