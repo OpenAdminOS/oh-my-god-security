@@ -513,7 +513,11 @@ async function approve(rows, pr) {
 async function start() {
   home()
   await window.__TAURI__.event.listen('job', ({ payload }) => {
-    active = ['running', 'stopping'].includes(payload.state) ? payload : null
+    active = ['running', 'stopping', 'stop_failed'].includes(payload.state) ? payload : null
+    if (active?.state === 'stop_failed') {
+      message(active.line)
+      active.line = 'Stop unconfirmed'
+    }
     $('#stop').hidden = !active
     $('#stop').disabled = active?.state === 'stopping'
     $('#stop').textContent = $('#stop').disabled ? 'Stopping…' : 'Stop'

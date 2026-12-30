@@ -18,6 +18,8 @@ pub struct Jobs {
 #[derive(Default)]
 pub struct Job {
     cancel: AtomicBool,
+    pending: Mutex<Option<Tree>>,
+    finished: AtomicBool,
     start: u64,
     excluded: Vec<PathBuf>,
     checkout: std::sync::OnceLock<PathBuf>,
@@ -66,7 +68,14 @@ impl Jobs {
                 Err("The job failed unexpectedly. Reload the report and try again.".into())
             });
         let mut active = self.active.lock().unwrap();
+        let pending = job.pending.lock().unwrap().is_some();
+        let result = if pending {
+            Err(STOP_FAILED.into())
+        } else {
+            result
+        };
         let state = match &result {
+            _ if pending => "stop_failed",
             Ok(_) => "done",
             Err(e) if e == "Stopped." => "stopped",
             _ => "failed",
@@ -79,19 +88,45 @@ impl Jobs {
                 .map(String::as_str)
                 .unwrap_or("Finished"),
         );
-        *active = None;
+        job.finished.store(true, Ordering::Release);
+        if !pending {
+            *active = None;
+        }
         self.idle.notify_all();
         result
     }
-    pub fn stop(&self) {
-        let mut active = self.active.lock().unwrap();
-        if let Some(job) = active.as_ref() {
-            job.cancel.store(true, Ordering::Release);
-            job.emit("stopping", "Stopping…");
-            while active.is_some() {
-                active = self.idle.wait(active).unwrap()
-            }
+    pub fn stop(&self) -> Result<()> {
+        self.stop_with_limit(Duration::from_secs(8))
+    }
+    fn stop_with_limit(&self, limit: Duration) -> Result<()> {
+        let active = self.active.lock().unwrap();
+        let Some(job) = active.clone() else {
+            return Ok(());
+        };
+        job.cancel.store(true, Ordering::Release);
+        job.emit("stopping", "Stopping…");
+        let (mut active, _) = self
+            .idle
+            .wait_timeout_while(active, limit, |_| !job.finished.load(Ordering::Acquire))
+            .unwrap();
+        if !job.finished.load(Ordering::Acquire) {
+            job.emit("stop_failed", STOP_FAILED);
+            return Err(STOP_FAILED.into());
         }
+        if active.as_ref().is_some_and(|j| Arc::ptr_eq(j, &job)) {
+            // Keep the handle and the busy slot until termination is confirmed.
+            let mut pending = job.pending.lock().unwrap();
+            if let Some(tree) = pending.as_mut() {
+                if !tree.empty() {
+                    job.emit("stop_failed", STOP_FAILED);
+                    return Err(STOP_FAILED.into());
+                }
+                pending.take();
+            }
+            *active = None;
+            job.emit("stopped", "Stopped.");
+        }
+        Ok(())
     }
 }
 
@@ -116,7 +151,9 @@ impl Job {
         }
     }
     pub fn check(&self) -> Result<()> {
-        if self.cancel.load(Ordering::Acquire) {
+        if self.pending.lock().unwrap().is_some() {
+            Err(STOP_FAILED.into())
+        } else if self.cancel.load(Ordering::Acquire) {
             Err("Stopped.".into())
         } else {
             Ok(())
@@ -234,10 +271,35 @@ impl Job {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        let mut child = cmd.spawn().map_err(err)?;
+        #[cfg(windows)]
+        let group = {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+            crate::windows_job::Group::new().map_err(err)?
+        };
+        let mut tree = Tree {
+            child: cmd.spawn().map_err(err)?,
+            #[cfg(windows)]
+            group,
+        };
+        #[cfg(windows)]
+        if let Err(e) = tree.group.start(&tree.child) {
+            self.cleanup(tree)?;
+            return Err(err(e));
+        }
         let start = Instant::now();
         loop {
-            if let Some(status) = child.try_wait().map_err(err)? {
+            let status = match tree.child.try_wait() {
+                Ok(status) => status,
+                Err(e) => {
+                    self.cleanup(tree)?;
+                    return Err(err(e));
+                }
+            };
+            if let Some(status) = status {
+                // A group can still contain helpers after the leader exits.
+                self.cleanup(tree)?;
                 self.check()?;
                 if !status.success() {
                     return Err(format!(
@@ -256,7 +318,7 @@ impl Job {
                 return Ok(s.trim_end().into());
             }
             if self.check().is_err() || start.elapsed() > Duration::from_secs(90) {
-                terminate(&mut child);
+                self.cleanup(tree)?;
                 self.check()?;
                 return Err(format!(
                     "{tool} timed out. Check the repository and try again."
@@ -265,42 +327,105 @@ impl Job {
             thread::sleep(Duration::from_millis(12))
         }
     }
-}
-fn terminate(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    unsafe {
-        let group = -(child.id() as i32);
-        libc::kill(group, libc::SIGTERM);
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(5) {
-            let _ = child.try_wait();
-            if libc::kill(group, 0) != 0 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(25));
+    fn cleanup(&self, mut tree: Tree) -> Result<()> {
+        if tree.terminate() {
+            return Ok(());
         }
-        libc::kill(group, libc::SIGKILL);
+        *self.pending.lock().unwrap() = Some(tree);
+        Err(STOP_FAILED.into())
     }
+}
+const STOP_FAILED: &str =
+    "Could not confirm the job stopped. Changes may still be in progress. Try Stop again.";
+struct Tree {
+    child: std::process::Child,
     #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &child.id().to_string()])
-            .status();
+    group: crate::windows_job::Group,
+}
+impl Tree {
+    fn empty(&mut self) -> bool {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            return false;
+        }
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(self.child.id() as i32), 0) == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        }
+        #[cfg(windows)]
+        self.group.empty()
     }
-    let _ = child.wait();
+    fn wait_empty(&mut self, limit: Duration) -> bool {
+        let start = Instant::now();
+        while !self.empty() {
+            if start.elapsed() >= limit {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20))
+        }
+        true
+    }
+    fn terminate(&mut self) -> bool {
+        if self.empty() {
+            return true;
+        }
+        #[cfg(unix)]
+        unsafe {
+            let pgid = -(self.child.id() as i32);
+            libc::kill(pgid, libc::SIGTERM);
+            if self.wait_empty(Duration::from_secs(5)) {
+                return true;
+            }
+            libc::kill(pgid, libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        self.group.terminate();
+        let _ = self.child.kill();
+        self.wait_empty(Duration::from_secs(1))
+    }
+}
+#[test]
+fn stop_timeout_retains_busy_slot() {
+    let jobs = Jobs::default();
+    let job = Arc::new(Job::default());
+    *jobs.active.lock().unwrap() = Some(job.clone());
+    assert_eq!(
+        jobs.stop_with_limit(Duration::from_millis(5)).unwrap_err(),
+        STOP_FAILED
+    );
+    assert!(jobs.active.lock().unwrap().is_some());
+    assert!(jobs.finish(&job, || Err("Stopped.".into())).is_err());
+    jobs.stop().unwrap();
+}
+#[cfg(all(test, unix))]
+#[test]
+fn helper_after_leader_exit() {
+    use std::os::unix::process::CommandExt;
+    let child = Command::new("/bin/sh")
+        .args(["-c", "sleep 60 &"])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let mut tree = Tree { child };
+    let start = Instant::now();
+    while tree.child.try_wait().unwrap().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(3));
+        thread::sleep(Duration::from_millis(10))
+    }
+    assert!(!tree.empty());
+    assert!(tree.terminate());
 }
 #[cfg(all(test, unix))]
 #[test]
 fn stop_tree() {
     use std::os::unix::process::CommandExt;
-    let mut child = Command::new("/bin/sh")
+    let child = Command::new("/bin/sh")
         .args(["-c", "sleep 60 & wait"])
         .process_group(0)
         .spawn()
         .unwrap();
     thread::sleep(Duration::from_millis(100));
-    terminate(&mut child);
-    assert_ne!(unsafe { libc::kill(-(child.id() as i32), 0) }, 0);
+    assert!(Tree { child }.terminate());
 }
 
 #[test]
@@ -310,5 +435,5 @@ fn panic_releases_job() {
     *jobs.active.lock().unwrap() = Some(job.clone());
     assert!(jobs.finish(&job, || panic!("fixture")).is_err());
     assert!(jobs.active.lock().unwrap().is_none());
-    jobs.stop();
+    jobs.stop().unwrap();
 }

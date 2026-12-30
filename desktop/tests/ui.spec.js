@@ -124,6 +124,12 @@ test.beforeEach(async ({ page }) => {
         invoke: async (cmd, { input } = {}) => {
           if (cmd === 'plugin:dialog|open') return '/Exports'
           if (cmd === 'stop_job') {
+            if (window.failStop) {
+              window.failStop = false
+              const line = 'Could not confirm the job stopped.'
+              event({ payload: { state: 'stop_failed', line, start: Date.now() } })
+              throw line
+            }
             event({ payload: { state: 'stopped' } })
             finish('Stopped.')
             return
@@ -222,6 +228,11 @@ test('stop a running job', async ({ page }) => {
   await click(page, 'Apply 1 fix')
   await expect(page.locator('#stop')).toBeVisible()
   await shot(page, 'job-running')
+  await page.evaluate(() => (window.failStop = true))
+  await click(page, 'Stop')
+  await expect(page.getByRole('alert')).toHaveText('Could not confirm the job stopped.')
+  await expect(page.locator('#open')).toBeDisabled()
+  await expect(page.locator('#stop')).toBeEnabled()
   await click(page, 'Stop')
   await expect(page.getByRole('alert')).toHaveText('Stopped.')
 })

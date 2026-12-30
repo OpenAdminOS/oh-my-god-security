@@ -2,6 +2,8 @@
 mod jobs;
 mod patches;
 mod reports;
+#[cfg(windows)]
+mod windows_job;
 use jobs::{Job, Jobs};
 use omgs::platform::escape_controls as clean;
 use serde::Deserialize;
@@ -88,22 +90,30 @@ async fn request(app: tauri::AppHandle, input: Request) -> Result<Value> {
     .map_err(err)?
 }
 #[tauri::command]
-async fn stop_job(app: tauri::AppHandle) {
-    let _ = tauri::async_runtime::spawn_blocking(move || app.state::<Jobs>().stop()).await;
+async fn stop_job(app: tauri::AppHandle) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<Jobs>().stop())
+        .await
+        .map_err(err)?
 }
 fn main() {
     tauri::Builder::default()
         .manage(Jobs::default())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![request, stop_job])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.state::<Jobs>().stop().is_err() {
+                    api.prevent_close();
+                }
+            }
+        })
         .build(tauri::generate_context!())
         .expect("Cannot open OMGS")
         .run(|app, event| {
-            if matches!(
-                event,
-                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
-            ) {
-                app.state::<Jobs>().stop()
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                if app.state::<Jobs>().stop().is_err() {
+                    api.prevent_exit();
+                }
             }
         })
 }
