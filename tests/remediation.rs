@@ -133,9 +133,13 @@ fn external() {
 echo '{"summary":"guard","test_idea":"reject invalid input","edits":[{"path":"app/api/a/route.ts","old_text":"return value;","new_text":"return checked;"}]}' > message"#);
     fs::remove_file(f.0.join("prompt-copy")).unwrap();
     let sensors = f.0.join("run/sensors.json");
-    for tool in ["gitleaks", "trufflehog"] {
+    for (tool, rule) in [
+        ("gitleaks", "test"),
+        ("trufflehog", "test"),
+        ("semgrep", "generic.secrets.detected-aws-access-key"),
+    ] {
         let report = json!({"tools_run":[tool],"tools_unavailable":[],"hits":[{
-            "tool":tool,"file":"./app\\api/a/route.ts","class":"code","rule":"test","vendored":false,
+            "tool":tool,"file":"./app\\api/a/route.ts","class":"code","rule":rule,"vendored":false,
             "fingerprint":"synthetic","occurrence":"a".repeat(64)
         }]});
         omgs::runmeta::write_atomic(&sensors, &report.to_string()).unwrap();
@@ -148,7 +152,11 @@ echo '{"summary":"guard","test_idea":"reject invalid input","edits":[{"path":"ap
         assert_eq!(f.read("run-metadata.json")["agent_calls_used"], 1);
     }
     let mut report = f.read("sensors.json");
+    let mut ordinary = report["hits"][0].clone();
+    ordinary["file"] = json!("app/api/a/route.ts");
+    ordinary["rule"] = json!("sql-injection");
     report["hits"][0]["file"] = json!("missing.rs");
+    report["hits"].as_array_mut().unwrap().push(ordinary);
     omgs::runmeta::write_atomic(&sensors, &report.to_string()).unwrap();
     let r = fix();
     assert!(r.status.success(), "{r:?}");
@@ -507,4 +515,28 @@ echo '{"summary":"DISCARDED_MODEL_TEXT","test_idea":"test","edits":[{"path":"app
         }
     }
     f.clean();
+}
+
+#[cfg(unix)]
+#[test]
+fn changed_inputs_discard_provider_output() {
+    for change in [
+        r#"echo '{"findings":[]}' > "$HOME/run/findings.json""#,
+        r#"echo '{"tools_run":[],"tools_unavailable":[],"hits":[]}' > "$HOME/run/sensors.json""#,
+    ] {
+        let f = Fixture::new();
+        let reply = r#"echo '{"summary":"guard","test_idea":"reject invalid input","edits":[{"path":"app/api/a/route.ts","old_text":"return value;","new_text":"return checked;"}]}' > message"#;
+        f.fake("codex", &format!("{change}\n{reply}"));
+        let r = scoped_fix(&f);
+        assert!(
+            !r.status.success() && String::from_utf8_lossy(&r.stderr).contains("Rerun orchestrate"),
+            "{r:?}"
+        );
+        assert_eq!(f.read("run-metadata.json")["agent_calls_used"], 1);
+        assert!(fs::read_dir(f.0.join("run")).unwrap().flatten().all(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            !name.starts_with("fix-proposal") && !name.starts_with("orchestration.")
+        }));
+    }
 }

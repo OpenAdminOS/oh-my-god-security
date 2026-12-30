@@ -23,6 +23,50 @@ struct Snapshot {
     secret_paths: BTreeSet<SecretPath>,
     managed: bool,
     locked_revision: Option<String>,
+    digests: (String, Option<String>),
+}
+
+fn inputs(run: &Path) -> Result<(String, Option<String>)> {
+    Ok((
+        artifact::text(run, Path::new("findings.json"), artifact::FINDINGS_BYTES)?,
+        artifact::optional_text(run, Path::new("sensors.json"), artifact::SENSORS_BYTES)?,
+    ))
+}
+fn digests((findings, sensors): &(String, Option<String>)) -> (String, Option<String>) {
+    let hash = |s: &str| crate::sha256::digest(s.as_bytes());
+    (hash(findings), sensors.as_deref().map(hash))
+}
+
+fn secret_rule(rule: &str) -> bool {
+    let mut previous = "";
+    let lower = rule.to_ascii_lowercase();
+    for word in lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+    {
+        if matches!(
+            word,
+            "secret"
+                | "secrets"
+                | "credential"
+                | "credentials"
+                | "password"
+                | "passwords"
+                | "passwd"
+                | "token"
+                | "tokens"
+                | "apikey"
+                | "apikeys"
+                | "hardcoded"
+        ) || matches!(
+            (previous, word),
+            ("api" | "private" | "access", "key" | "keys") | ("hard", "coded")
+        ) {
+            return true;
+        }
+        previous = word;
+    }
+    false
 }
 
 fn normalized(path: &str) -> String {
@@ -72,11 +116,9 @@ fn load(
                 }
             }
         }
-        let file = crate::shape::findings(&artifact::text(
-            run,
-            Path::new("findings.json"),
-            artifact::FINDINGS_BYTES,
-        )?)?;
+        let data = inputs(run)?;
+        let digests = digests(&data);
+        let file = crate::shape::findings(&data.0)?;
         let locked_revision = crate::contract::load(&saved)?.map(|c| c.source_ref);
         let view = crate::review::View::for_publication_locked(run, &file, &saved)?;
         if let Some(e) = view.validation_errors().first() {
@@ -92,14 +134,14 @@ fn load(
         records.retain(|f| f.verdict == Verdict::Confirmed);
         records.sort_by_key(|f| (f.severity.map(|s| s as u8), f.fingerprint.clone()));
         let mut totals = Value::Null;
-        if let Some(s) =
-            artifact::optional_text(run, Path::new("sensors.json"), artifact::SENSORS_BYTES)?
-        {
+        if let Some(s) = data.1 {
             let report = crate::shape::sensors(&s)?;
             let mut counts: std::collections::BTreeMap<_, usize> =
                 report.tools_run.into_iter().map(|t| (t, 0)).collect();
             for hit in report.hits {
-                if matches!(hit.tool.as_str(), "gitleaks" | "trufflehog") {
+                if matches!(hit.tool.as_str(), "gitleaks" | "trufflehog")
+                    || (hit.tool == "semgrep" && secret_rule(&hit.rule))
+                {
                     secret_paths.insert(SecretPath::Sensor(hit.file));
                 }
                 *counts.entry(hit.tool).or_default() += 1;
@@ -113,6 +155,7 @@ fn load(
             secret_paths,
             managed,
             locked_revision,
+            digests,
         })
     })
 }
@@ -626,6 +669,9 @@ pub fn run(args: &[(&str, Option<&str>)]) -> Result<()> {
         // Provider I/O is complete. Serialize admission and publication with
         // cleanup. Closed runs can still receive a deterministic report.
         crate::budget::with_family_lock(run, || {
+            if !inputs(run).is_ok_and(|data| digests(&data) == snapshot.digests) {
+                return Err("findings.json or sensors.json changed or became unreadable during generation. Discarded provider output. Rerun orchestrate.".into());
+            }
             let current = runmeta::read(run)?;
             match crate::budget::check_family_open_locked(run, &current) {
                 Ok(()) => publish(result),
@@ -645,6 +691,38 @@ pub fn run(args: &[(&str, Option<&str>)]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn semgrep_rule_names() {
+        for rule in [
+            "Secrets",
+            "secret",
+            "credential",
+            "credentials",
+            "passwd",
+            "password",
+            "passwords",
+            "token",
+            "tokens",
+            "apiKey",
+            "API_KEY",
+            "private.key",
+            "generic.secrets.detected-aws-access-key",
+            "aws-access-key",
+            "hardcoded",
+            "Hard--Coded",
+        ] {
+            assert!(secret_rule(rule), "{rule}");
+        }
+        for rule in [
+            "sql-injection",
+            "web.xss",
+            "missing_auth",
+            "tokenizer",
+            "api.access-control",
+        ] {
+            assert!(!secret_rule(rule), "{rule}");
+        }
+    }
     #[test]
     fn boundaries() {
         let f = Source {

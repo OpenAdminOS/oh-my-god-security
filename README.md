@@ -121,7 +121,9 @@ fails. The command records the error alongside deterministic results and exits n
 Managed runs charge one call against the shared budget at dispatch. Locked runs
 require readiness, a passed pilot and an exact guard provider and model match.
 For a hosted guard, supply `--model` explicitly. Standalone archives without run
-metadata have no shared budget.
+metadata have no shared budget. Managed runs discard provider output if either
+`findings.json` or `sensors.json` changes during generation. Standalone archives
+use the initial snapshot without this publication check.
 
 For one proposed fix, use
 `omgs orchestrate --run RUN --target REPO --fix FINGERPRINT --provider local`.
@@ -130,8 +132,11 @@ and `fix-proposal-<fingerprint>.md` privately. A new proposal attempt clears
 the previous pair for that fingerprint. Locked proposals require target
 HEAD to match the contract revision. Check the working tree separately. Contract
 `scope` and `exclusions` are free text that `--fix` does not enforce.
-Credential, secret and generic sensor findings get deterministic briefs without sending source. Other proposals use bounded,
-redacted excerpts. A secret scanner hit in any scoped file blocks sending source.
+Credential, secret and generic sensor findings get deterministic briefs without
+sending source. Other proposals use bounded excerpts with best-effort redaction.
+Gitleaks and TruffleHog hits in any scoped file block sending source. Semgrep
+hits block it only when the rule name indicates a secret. Other rule names
+do not trigger this protection.
 Rotate and remove the secret first. Model text cannot change verdicts, gate decisions or target
 files. Obtain owner approval and verify with `omgs prove` before accepting a fix.
 The default `--context-tokens` is 8192 (maximum 262144) including a 2048-token
