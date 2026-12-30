@@ -137,6 +137,7 @@ echo '{"summary":"guard","test_idea":"reject invalid input","edits":[{"path":"ap
         ("gitleaks", "test"),
         ("trufflehog", "test"),
         ("semgrep", "generic.secrets.detected-aws-access-key"),
+        ("semgrep", "clientSecret"),
     ] {
         let report = json!({"tools_run":[tool],"tools_unavailable":[],"hits":[{
             "tool":tool,"file":"./app\\api/a/route.ts","class":"code","rule":rule,"vendored":false,

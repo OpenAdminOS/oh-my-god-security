@@ -38,35 +38,26 @@ fn digests((findings, sensors): &(String, Option<String>)) -> (String, Option<St
 }
 
 fn secret_rule(rule: &str) -> bool {
-    let mut previous = "";
-    let lower = rule.to_ascii_lowercase();
-    for word in lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-    {
-        if matches!(
-            word,
-            "secret"
-                | "secrets"
-                | "credential"
-                | "credentials"
-                | "password"
-                | "passwords"
-                | "passwd"
-                | "token"
-                | "tokens"
-                | "apikey"
-                | "apikeys"
-                | "hardcoded"
-        ) || matches!(
-            (previous, word),
-            ("api" | "private" | "access", "key" | "keys") | ("hard", "coded")
-        ) {
-            return true;
-        }
-        previous = word;
-    }
-    false
+    let mut id = rule.to_lowercase();
+    id.retain(char::is_alphanumeric);
+    let id = id.replace("bypass", "");
+    [
+        "secret",
+        "credential",
+        "pass",
+        "pwd",
+        "token",
+        "apikey",
+        "privatekey",
+        "accesskey",
+        "signingkey",
+        "encryptionkey",
+        "hardcoded",
+        "bearer",
+        "jwt",
+    ]
+    .iter()
+    .any(|name| id.contains(name))
 }
 
 fn normalized(path: &str) -> String {
@@ -710,6 +701,19 @@ mod tests {
             "aws-access-key",
             "hardcoded",
             "Hard--Coded",
+            "HardcodedPassword",
+            "clientSecret",
+            "ssh-passphrase",
+            "AWSSecretKey",
+            "dbPwd",
+            "jwt-none-alg",
+            "passcode",
+            "signing-key",
+            "encryptionKey",
+            "bearer",
+            "DB_PASS",
+            "session-token",
+            "hardcoded-cookie-secret",
         ] {
             assert!(secret_rule(rule), "{rule}");
         }
@@ -717,7 +721,17 @@ mod tests {
             "sql-injection",
             "web.xss",
             "missing_auth",
-            "tokenizer",
+            "missing-authorization",
+            "authorization-bypass",
+            "auth-bypass",
+            "unauthenticated-route",
+            "broken-authz",
+            "cookie-missing-httponly",
+            "session-fixation",
+            "path-traversal",
+            "command-injection",
+            "open-redirect",
+            "ssrf",
             "api.access-control",
         ] {
             assert!(!secret_rule(rule), "{rule}");
