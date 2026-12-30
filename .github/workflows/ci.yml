@@ -250,6 +250,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: sh packaging/appimage-tools.sh
+      - name: Verify NSIS compiler
+        if: runner.os == 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python packaging/nsis_tools.py
       - name: Build unsigned desktop bundles
         working-directory: desktop
         run: npx tauri build --no-sign -- --locked

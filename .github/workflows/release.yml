@@ -462,6 +462,11 @@ jobs:
           if (-not $subject -or $sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -cne $subject) {
             throw 'Signed binary does not match the configured Windows publisher'
           }
+      - name: Verify NSIS compiler
+        if: runner.os == 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python packaging/nsis_tools.py
       - name: Bundle signed executable without modifying its bytes
         working-directory: desktop
         run: |
