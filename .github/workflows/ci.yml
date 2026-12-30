@@ -245,6 +245,11 @@ jobs:
           cargo fmt --check
           cargo clippy --all-targets --locked -- -D warnings
           cargo test --locked
+      - name: Verify AppImage tools
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh packaging/appimage-tools.sh
       - name: Build unsigned desktop bundles
         working-directory: desktop
         run: npx tauri build --no-sign -- --locked

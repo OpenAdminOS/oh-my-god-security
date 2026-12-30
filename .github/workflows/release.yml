@@ -523,6 +523,11 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2t64
+      - name: Verify AppImage tools
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh packaging/appimage-tools.sh
       - name: Bundle Linux desktop
         working-directory: desktop
         run: |
