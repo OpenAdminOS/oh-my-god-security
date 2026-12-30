@@ -620,12 +620,16 @@ impl Publisher for Remote {
     }
     fn push(&mut self, db: &Path, args: &[&str]) -> Result<(), String> {
         assert!(db.join("objects").is_dir());
-        assert_eq!(args.len(), 4);
+        assert_eq!(args.len(), 5);
         assert_eq!(
-            &args[..3],
+            args[2],
+            format!("--force-with-lease=refs/heads/omgs/fix-{ID}:")
+        );
+        assert_eq!(
+            [args[0], args[1], args[3]],
             ["push", "--no-verify", "https://github.com/owner/repo.git"]
         );
-        assert!(args[3].ends_with(&format!(":refs/heads/omgs/fix-{ID}")));
+        assert!(args[4].ends_with(&format!(":refs/heads/omgs/fix-{ID}")));
         self.pushed = true;
         Ok(())
     }
@@ -1052,7 +1056,7 @@ fn review_failed_retention_cleans_reservation() {
             }
         }
         fn push(&mut self, db: &Path, args: &[&str]) -> Result<(), String> {
-            self.0 = args[3].split_once(':').unwrap().0.into();
+            self.0 = args[4].split_once(':').unwrap().0.into();
             fs::rename(db, db.with_file_name("offline")).unwrap();
             Ok(())
         }

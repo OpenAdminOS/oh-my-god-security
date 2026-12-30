@@ -473,6 +473,8 @@ impl Remediation {
                 &[
                     "push",
                     "--no-verify",
+                    // An empty lease requires the remote branch to be absent.
+                    &format!("--force-with-lease={reference}:"),
                     &url,
                     &format!("{commit}:{reference}"),
                 ],
