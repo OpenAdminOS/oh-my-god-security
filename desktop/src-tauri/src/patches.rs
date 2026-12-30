@@ -8,15 +8,68 @@ struct Patch {
     files: BTreeMap<String, bool>,
     changes: usize,
     hunks: usize,
+    edits: BTreeMap<String, Vec<Hunk>>,
 }
-fn count(s: &str, sign: char) -> Result<usize> {
+const OFFSET: &str =
+    "This patch was made for a different version of the file. Ask for a new patch.";
+struct Hunk {
+    old_start: usize,
+    new_start: usize,
+    old: Vec<u8>,
+    new: Vec<u8>,
+    old_count: usize,
+    new_count: usize,
+}
+// Git may search elsewhere even when all context matches. Reconstruct the
+// approved output at the exact coordinates and compare it with Git's output.
+fn expected(input: &[u8], edits: &[Hunk]) -> Result<Vec<u8>> {
+    let mut rest = input;
+    let (mut old, mut new) = (0, 0);
+    let mut output = Vec::new();
+    for h in edits {
+        while old < h.old_start {
+            if rest.is_empty() {
+                return Err(OFFSET.into());
+            }
+            let n = rest
+                .iter()
+                .position(|c| *c == b'\n')
+                .map_or(rest.len(), |i| i + 1);
+            output.extend_from_slice(&rest[..n]);
+            rest = &rest[n..];
+            old += 1;
+            new += 1;
+        }
+        if old != h.old_start
+            || new != h.new_start
+            || (!output.is_empty() && !output.ends_with(b"\n"))
+        {
+            return Err(OFFSET.into());
+        }
+        rest = rest.strip_prefix(h.old.as_slice()).ok_or(OFFSET)?;
+        if !rest.is_empty()
+            && [&h.old, &h.new]
+                .iter()
+                .any(|b| !b.is_empty() && !b.ends_with(b"\n"))
+        {
+            return Err(OFFSET.into());
+        }
+        output.extend_from_slice(&h.new);
+        old += h.old_count;
+        new += h.new_count;
+    }
+    output.extend_from_slice(rest);
+    Ok(output)
+}
+fn range(s: &str, sign: char) -> Result<(usize, usize)> {
     let (start, n) = s
         .strip_prefix(sign)
         .ok_or(INVALID)?
         .split_once(',')
         .unwrap_or((&s[1..], "1"));
-    start.parse::<u32>().map_err(err)?;
-    n.parse::<u32>().map(|n| n as usize).map_err(err)
+    let start = start.parse::<u32>().map_err(err)? as usize;
+    let n = n.parse::<u32>().map_err(err)? as usize;
+    Ok((start.checked_sub(usize::from(n != 0)).ok_or(OFFSET)?, n))
 }
 fn parse(text: String) -> Result<Patch> {
     if text.contains(['\0', '\r']) || !text.ends_with('\n') {
@@ -25,6 +78,7 @@ fn parse(text: String) -> Result<Patch> {
     let mut lines = text.lines().peekable();
     let (mut changes, mut hunks) = (0, 0);
     let mut files = BTreeMap::new();
+    let mut edits = BTreeMap::new();
     while let Some(header) = lines.next() {
         // The core quotes both names in proposed-tests.patch.
         let quoted = header.starts_with(r#"diff --git "a/"#);
@@ -83,17 +137,27 @@ fn parse(text: String) -> Result<Patch> {
             return Err(INVALID.into());
         }
         let before = changes;
+        let mut file_edits = Vec::new();
         while let Some(line) = lines.next_if(|s| s.starts_with("@@ ")) {
             let mut fields = line.split(' ');
             fields.next();
-            let mut left = count(fields.next().ok_or(INVALID)?, '-')?;
-            let mut right = count(fields.next().ok_or(INVALID)?, '+')?;
+            let (old_start, mut left) = range(fields.next().ok_or(INVALID)?, '-')?;
+            let (new_start, mut right) = range(fields.next().ok_or(INVALID)?, '+')?;
             if fields.next() != Some("@@") {
                 return Err(INVALID.into());
             }
             hunks += 1;
+            let mut h = Hunk {
+                old_start,
+                new_start,
+                old: vec![],
+                new: vec![],
+                old_count: left,
+                new_count: right,
+            };
             while left + right > 0 {
-                match lines.next().and_then(|s| s.as_bytes().first()) {
+                let line = lines.next().ok_or(INVALID)?.as_bytes();
+                match line.first() {
                     Some(b'+') if right > 0 => {
                         right -= 1;
                         changes += 1
@@ -108,9 +172,22 @@ fn parse(text: String) -> Result<Patch> {
                     }
                     _ => return Err(INVALID.into()),
                 }
-                lines.next_if_eq(&"\\ No newline at end of file");
+                let newline = lines.next_if_eq(&"\\ No newline at end of file").is_none();
+                for (bytes, skip) in [(&mut h.old, b'+'), (&mut h.new, b'-')] {
+                    if line[0] != skip {
+                        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+                            return Err(INVALID.into());
+                        }
+                        bytes.extend_from_slice(&line[1..]);
+                        if newline {
+                            bytes.push(b'\n');
+                        }
+                    }
+                }
             }
+            file_edits.push(h);
         }
+        edits.insert(path.to_owned(), file_edits);
         if before == changes {
             return Err(INVALID.into());
         }
@@ -123,6 +200,7 @@ fn parse(text: String) -> Result<Patch> {
         files,
         changes,
         hunks,
+        edits,
     })
 }
 fn read(run: &Path, id: &str) -> Result<Option<Patch>> {
@@ -177,11 +255,12 @@ fn canonical_text<'a>(
         .map(|(_, a)| a.split('\t').next().unwrap_or("").trim())
         .unwrap_or("");
     let automatic = if attrs.is_empty() {
-        matches!(
-            job.git(target, &["config", "--get", "core.autocrlf"])
-                .as_deref(),
-            Ok("true" | "input" | "yes" | "on" | "1")
-        )
+        job.git(target, &["config", "--type=bool", "--get", "core.autocrlf"])
+            .as_deref()
+            == Ok("true")
+            || job
+                .git(target, &["config", "--get", "core.autocrlf"])
+                .is_ok_and(|v| v.eq_ignore_ascii_case("input"))
     } else {
         attrs.starts_with("text") || attrs.starts_with("eol=")
     };
@@ -287,6 +366,7 @@ fn prepare(job: &Job, target: &Path, p: &Patch, apply: bool) -> Result<Prepared>
     let tree = temp.path().join("tree");
     fs::create_dir(&tree).map_err(err)?;
     let mut originals = BTreeMap::new();
+    let mut approved = BTreeMap::new();
     let mut size = 0;
     for (name, new) in &p.files {
         let bytes = inspect(target, name, *new)?;
@@ -327,6 +407,12 @@ fn prepare(job: &Job, target: &Path, p: &Patch, apply: bool) -> Result<Prepared>
         } else if !index.is_empty() || !head.is_empty() {
             return Err(format!("Restore {name} first."));
         }
+        let input = if *new {
+            Vec::new()
+        } else {
+            fs::read(tree.join(name)).map_err(err)?
+        };
+        approved.insert(name, digest(&expected(&input, &p.edits[name])?));
         originals.insert(name.clone(), bytes);
     }
     fs::write(temp.path().join("changes.patch"), &p.text).map_err(err)?;
@@ -343,6 +429,11 @@ fn prepare(job: &Job, target: &Path, p: &Patch, apply: bool) -> Result<Prepared>
     })?;
     if apply {
         job.git(&tree, &["apply", "--no-index", "../changes.patch"])?;
+        for (name, hash) in approved {
+            if digest(&fs::read(tree.join(name)).map_err(err)?) != hash {
+                return Err(OFFSET.into());
+            }
+        }
     }
     Ok(Prepared { temp, originals })
 }
@@ -563,7 +654,24 @@ fn draft(job: &Job, r: &Request, p: &Patch) -> Result<Value> {
     )?;
     job.git(&tree, &["read-tree", "HEAD"])?;
     fs::write(root.join("changes.patch"), &p.text).map_err(err)?;
+    let mut approved = BTreeMap::new();
+    for (name, new) in &p.files {
+        let input = if *new {
+            if !job.git(&tree, &["ls-files", "--", name])?.is_empty() {
+                return Err(OFFSET.into());
+            }
+            Vec::new()
+        } else {
+            job.index_blob(&tree, name)?
+        };
+        approved.insert(name, digest(&expected(&input, &p.edits[name])?));
+    }
     job.git(&tree, &["apply", "--cached", "../changes.patch"])?;
+    for (name, hash) in approved {
+        if digest(&job.index_blob(&tree, name)?) != hash {
+            return Err(OFFSET.into());
+        }
+    }
     job.git(&tree, &["commit", "-m", "fix: apply approved changes"])?;
     if job.git(&tree, &["ls-remote", "--heads", "origin", &base_ref])?
         != format!("{tip}\t{base_ref}")
@@ -812,13 +920,47 @@ mod tests {
         );
     }
     #[test]
+    fn exact_lines() {
+        let header = TEXT.split_once("@@").unwrap().0;
+        let multi =
+            "@@ -1,2 +1,3 @@\n-old\n+one\n+two\n middle\n@@ -5,2 +6,2 @@\n middle\n-old\n+last\n";
+        let input = b"old\nmiddle\nx\nx\nmiddle\nold\n";
+        let p = parse(format!("{header}{multi}")).unwrap();
+        assert_eq!(
+            expected(input, &p.edits["note"]).unwrap(),
+            b"one\ntwo\nmiddle\nx\nx\nmiddle\nlast\n"
+        );
+        let p = parse(format!("{header}{}", multi.replace("+6,2", "+5,2"))).unwrap();
+        assert_eq!(expected(input, &p.edits["note"]).unwrap_err(), OFFSET);
+        let p = parse(format!("{header}@@ -4,3 +4,3 @@\n a\n-old\n+new\n b\n")).unwrap();
+        assert_eq!(
+            expected(b"a\nold\nb\na\nold\nb\n", &p.edits["note"]).unwrap(),
+            b"a\nold\nb\na\nnew\nb\n"
+        );
+    }
+    #[test]
+    fn offset_refused() {
+        let (_tmp, j, r) = setup();
+        fs::write(r.target.join("note"), "one\ntwo\nthree\na\nold\nb\n").unwrap();
+        j.git(&r.target, &["commit", "-am", "move block"]).unwrap();
+        let p = parse(TEXT.replace(
+            "@@ -1 +1 @@\n-old\n+new\n",
+            "@@ -2,3 +2,3 @@\n a\n-old\n+new\n b\n",
+        ))
+        .unwrap();
+        assert_eq!(apply(&j, &r.target, &p).unwrap_err(), OFFSET);
+        assert!(fs::read_to_string(r.target.join("note"))
+            .unwrap()
+            .contains("old"));
+    }
+    #[test]
     fn line_endings() {
         for eol in ["\n", "\r\n"] {
             let (tmp, mut j, r) = setup();
             let config = tmp.path().join("global");
             fs::write(
                 &config,
-                "[core]\n autocrlf = true\n[apply]\n whitespace = fix\n",
+                "[core]\n autocrlf = TRUE\n[apply]\n whitespace = fix\n",
             )
             .unwrap();
             j.global_config = Some(config);
@@ -964,6 +1106,19 @@ mod tests {
         assert_eq!(fs::read_to_string(r.target.join("note")).unwrap(), "old\n");
         assert!(!Path::new(fs::read_to_string(&marker).unwrap().trim()).exists());
         j.git(&remote, &["branch", "-D", &r.branch]).unwrap();
+        let original_tip = r.tip.clone();
+        fs::write(r.target.join("note"), "prefix\nold\n").unwrap();
+        j.git(&r.target, &["commit", "-am", "move line on remote"])
+            .unwrap();
+        j.git(&r.target, &["push", "origin", "HEAD:refs/heads/paper"])
+            .unwrap();
+        r.tip = j.git(&r.target, &["rev-parse", "HEAD"]).unwrap();
+        j.git(&r.target, &["checkout", "--detach", &original_tip])
+            .unwrap();
+        assert_eq!(execute(&j, &r).unwrap_err(), OFFSET);
+        j.git(&remote, &["update-ref", "refs/heads/paper", &original_tip])
+            .unwrap();
+        r.tip = original_tip;
         fs::write(
             &fake,
             format!("#!/bin/sh\npwd > '{}'\nexit 1\n", marker.display()),

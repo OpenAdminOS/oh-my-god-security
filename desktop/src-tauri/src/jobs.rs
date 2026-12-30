@@ -251,6 +251,18 @@ impl Job {
         Ok(cmd)
     }
     pub fn call(&self, dir: &Path, tool: &str, args: &[&str]) -> Result<String> {
+        let bytes = self.output(dir, tool, args, 65536)?;
+        Ok(String::from_utf8(bytes).map_err(err)?.trim_end().into())
+    }
+    pub fn index_blob(&self, dir: &Path, name: &str) -> Result<Vec<u8>> {
+        self.output(
+            dir,
+            "git",
+            &["cat-file", "blob", &format!(":{name}")],
+            24 << 20,
+        )
+    }
+    fn output(&self, dir: &Path, tool: &str, args: &[&str], limit: u64) -> Result<Vec<u8>> {
         let mut cmd = self.command(dir, tool)?;
         if tool == "git" && args[0] == "apply" {
             cmd.args([
@@ -310,12 +322,12 @@ impl Job {
                 use std::io::{Read, Seek};
                 let mut file = output;
                 file.rewind().map_err(err)?;
-                let mut s = String::new();
-                file.take(65537).read_to_string(&mut s).map_err(err)?;
-                if s.len() > 65536 {
+                let mut s = Vec::new();
+                file.take(limit + 1).read_to_end(&mut s).map_err(err)?;
+                if s.len() as u64 > limit {
                     return Err("Tool output exceeded the limit.".into());
                 }
-                return Ok(s.trim_end().into());
+                return Ok(s);
             }
             if self.check().is_err() || start.elapsed() > Duration::from_secs(90) {
                 self.cleanup(tree)?;
