@@ -240,6 +240,8 @@ fn isolated_checkout_and_folder() {
         "base\n"
     );
     fs::write(w.path().join(".git"), "gitdir: bogus\n").unwrap();
+    assert!(!w.capture().unwrap().violations.is_empty());
+    fs::remove_file(w.path().join(".git")).unwrap();
     fs::write(w.path().join("ignored"), "scratch").unwrap();
     fs::write(w.path().join("a file"), "fixed\n").unwrap();
     let c = w.capture().unwrap();
@@ -895,4 +897,219 @@ fn cleanup_warning_preserves_result() {
         .last()
         .unwrap()
         .contains("cleanup incomplete"));
+}
+
+#[test]
+fn review_nested_metadata_before_add() {
+    for linked in [false, true] {
+        let x = Fixture::new("source", true);
+        if linked {
+            let hash = git(&x.target, &["rev-parse", "HEAD"]);
+            git(
+                &x.target,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{},sub", hash.trim()),
+                ],
+            );
+            git(&x.target, &["commit", "-m", "link"]);
+        }
+        let w = Workspace::new(&x.target, ID).unwrap();
+        if !linked {
+            assert!(w.capture().unwrap().patch.is_empty())
+        }
+        let sub = w.path().join("sub");
+        if linked {
+            assert!(sub.is_dir());
+        }
+        fs::create_dir_all(&sub).unwrap();
+        git(&sub, &["init", "--template="]);
+        git(&sub, &["commit", "--allow-empty", "-m", "nested"]);
+        let c = w.capture().unwrap();
+        assert!(c.violations.iter().any(|e| e.contains(".git")));
+        assert!(c.files.is_empty());
+        fs::remove_dir_all(&sub).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+        if linked {
+            assert!(w.capture().unwrap().patch.is_empty())
+        }
+        fs::create_dir_all(sub.join("deep")).unwrap();
+        fs::write(sub.join("deep/.GiT"), "inert").unwrap();
+        assert!(!w.capture().unwrap().violations.is_empty());
+    }
+}
+
+#[test]
+fn review_folder_rejects_embedded_metadata() {
+    let x = Fixture::new("source", false);
+    fs::create_dir_all(x.target.join("one/two/.Git")).unwrap();
+    assert!(matches!(Workspace::folder(&x.target,ID),Err(e) if e.contains(".git")));
+}
+
+#[cfg(windows)]
+#[test]
+fn review_locked_second_write_rolls_back() {
+    use std::os::windows::fs::OpenOptionsExt;
+    struct Both;
+    impl FixProvider for Both {
+        fn fix(&mut self, _: &FixBrief, path: &Path) -> Result<(), String> {
+            for n in ["a", "z"] {
+                fs::write(path.join(n), "fixed\n").unwrap()
+            }
+            Ok(())
+        }
+    }
+    let x = Fixture::new("a", false);
+    let z = x.target.join("z");
+    fs::write(&z, "second\n").unwrap();
+    let req = Request {
+        additional_paths: &["z".into()],
+        ..x.req()
+    };
+    let result = remediation::remediate_with_verifier(&req, &mut Both, &mut Gate("ok", 0)).unwrap();
+    assert_eq!(result.files(), ["a", "z"]);
+    let _hold = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&z)
+        .unwrap();
+    let error = result.apply_local(Some(&|_| true)).unwrap_err();
+    assert_eq!(fs::read(x.target.join("a")).unwrap(), b"original\n");
+    assert_eq!(fs::read(z).unwrap(), b"second\n");
+    assert!(error.contains("rolled back"), "{error}");
+}
+
+#[test]
+fn review_deleted_or_relocated_hits() {
+    use omgs::sensors::{SensorHit, SensorsReport};
+    let x = Fixture::new("package-lock.json", false);
+    let initial = omgs::sensors::read_report(&x.run).unwrap().unwrap();
+    let mut moved = initial.hits[0].clone();
+    moved.file = "yarn.lock".into();
+    for case in ["existing", "relocated", "deleted"] {
+        let mut baseline = initial.clone();
+        let mut after = initial.clone();
+        after.hits.clear();
+        if case == "existing" {
+            baseline.hits.push(moved.clone())
+        }
+        if case != "deleted" {
+            after.hits.push(moved.clone())
+        }
+        let mut data = [baseline, after].into_iter();
+        let source = move |_: &Path, _: &[&SensorHit]| -> Result<SensorsReport, String> {
+            Ok(data.next().unwrap())
+        };
+        let mut gate = remediation::ReportVerifier::new(source);
+        let check = Check::Sensor(&[&initial.hits[0]]);
+        assert_eq!(gate.check(&x.run, &x.target, check, true), Outcome::Pass);
+        if case == "deleted" {
+            fs::remove_file(x.target.join("package-lock.json")).unwrap()
+        }
+        let result = gate.check(&x.run, &x.target, check, false);
+        assert_eq!(result == Outcome::Pass, case == "existing", "{case}");
+    }
+}
+
+#[test]
+fn review_secret_attribution_precedes_narrowing() {
+    let x = Fixture::new("package.json", false);
+    let mut report = omgs::sensors::read_report(&x.run).unwrap().unwrap();
+    let mut secret = report.hits[0].clone();
+    secret.rule = "hardcoded-secret".into();
+    for tool in ["semgrep", "gitleaks", "trufflehog"] {
+        secret.tool = tool.into();
+        report.hits.push(secret.clone());
+        assert_eq!(classify(&x.f, None, Some(&report)), GuidedChecklist);
+        report.hits.pop();
+    }
+}
+
+#[test]
+fn review_failed_retention_cleans_reservation() {
+    struct Lost(String);
+    impl Publisher for Lost {
+        fn gh(&mut self, _: &Path, args: &[&str]) -> Result<String, String> {
+            match args[0] {
+                "api" => Ok("0".into()),
+                "repo" => Ok("PRIVATE".into()),
+                _ => panic!("unexpected draft"),
+            }
+        }
+        fn push(&mut self, db: &Path, args: &[&str]) -> Result<(), String> {
+            self.0 = args[3].split_once(':').unwrap().0.into();
+            fs::rename(db, db.with_file_name("offline")).unwrap();
+            Ok(())
+        }
+    }
+    let x = Fixture::new("source", true);
+    let r = x.run("ok", 1);
+    let mut remote = Lost(String::new());
+    let e = r
+        .publish_with("owner/repo", "main", Some(&|_| true), &mut remote)
+        .unwrap_err();
+    assert!(!remote.0.is_empty());
+    assert!(git(&x.target, &["branch", "--list", "omgs/*"]).is_empty());
+    assert!(e.contains(&remote.0));
+}
+
+#[test]
+fn review_crash_recovery() {
+    if let Some(target) = std::env::var_os("OMGS_TEST_FIX_TARGET") {
+        if std::env::var_os("OMGS_TEST_FIX_REAP").is_some() {
+            omgs::scratch::recover().unwrap();
+        } else {
+            let _w = Workspace::new(Path::new(&target), ID).unwrap();
+            std::process::exit(0);
+        }
+        return;
+    }
+    for case in ["clean", "moved", "replaced", "missing"] {
+        let x = Fixture::new("source", true);
+        let spawn = |reap: bool| {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", "review_crash_recovery"])
+                .env("OMGS_HOME", x.dir.join("scratch"))
+                .env("OMGS_TEST_FIX_TARGET", &x.target);
+            if reap {
+                child.env("OMGS_TEST_FIX_REAP", "1");
+            }
+            assert!(child.status().unwrap().success())
+        };
+        spawn(false);
+        let reference = format!("refs/heads/omgs/fix-{ID}");
+        let mut expected = git(&x.target, &["rev-parse", &reference]);
+        if case == "moved" {
+            expected = git(
+                &x.target,
+                &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "other"],
+            );
+            git(&x.target, &["update-ref", &reference, expected.trim()]);
+        }
+        if case == "missing" || case == "replaced" {
+            fs::rename(&x.target, x.dir.join("saved")).unwrap();
+            if case == "replaced" {
+                fs::create_dir(&x.target).unwrap();
+                git(&x.target, &["init", "--template="]);
+                git(&x.target, &["commit", "--allow-empty", "-m", "unrelated"]);
+                git(&x.target, &["update-ref", &reference, "HEAD"]);
+                expected = git(&x.target, &["rev-parse", "HEAD"]);
+            }
+        }
+        spawn(true);
+        if case == "clean" {
+            assert!(git(&x.target, &["branch", "--list", "omgs/*"]).is_empty());
+            assert_eq!(
+                git(&x.target, &["worktree", "list", "--porcelain"])
+                    .matches("worktree ")
+                    .count(),
+                1
+            );
+        } else if case != "missing" {
+            assert_eq!(git(&x.target, &["rev-parse", &reference]), expected)
+        }
+    }
 }

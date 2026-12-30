@@ -35,20 +35,81 @@ impl Verifier for SandboxVerifier {
 
 /// Supply fresh reports for the exact checkout through a trusted host.
 /// Only retained identities are considered. Project commands still use MXC.
-pub struct ReportVerifier<F>(pub F);
+pub struct ReportVerifier<F> {
+    source: F,
+    baseline: Option<SensorsReport>,
+}
+impl<F> ReportVerifier<F> {
+    pub fn new(source: F) -> Self {
+        Self {
+            source,
+            baseline: None,
+        }
+    }
+}
 impl<F> Verifier for ReportVerifier<F>
 where
     F: FnMut(&Path, &[&SensorHit]) -> Result<SensorsReport, String>,
 {
     fn check(&mut self, run: &Path, workspace: &Path, check: Check<'_>, baseline: bool) -> Outcome {
         match check {
-            Check::Sensor(hits) => match (self.0)(workspace, hits) {
-                Ok(report) => check_report(hits, &report, baseline),
-                Err(e) => Unavailable(e),
-            },
+            Check::Sensor(hits) => {
+                if baseline {
+                    self.baseline = None;
+                }
+                for hit in hits {
+                    let name = hit.file.replace('\\', "/");
+                    if !super::relative(&name)
+                        || !workspace
+                            .join(name)
+                            .symlink_metadata()
+                            .is_ok_and(|m| m.is_file() && !platform::is_link(&m))
+                    {
+                        return Fail("original sensor input is missing or replaced".into());
+                    }
+                }
+                let report = match (self.source)(workspace, hits) {
+                    Ok(r) => r,
+                    Err(e) => return Unavailable(e),
+                };
+                let outcome = check_report(hits, &report, baseline);
+                if outcome != Pass {
+                    return outcome;
+                }
+                if baseline {
+                    self.baseline = Some(report);
+                    return Pass;
+                }
+                let Some(before) = &self.baseline else {
+                    return Unavailable("missing baseline report".into());
+                };
+                for h in &report.hits {
+                    if hits.iter().any(|old| same_issue(old, h))
+                        && !before
+                            .hits
+                            .iter()
+                            .any(|old| same_issue(old, h) && same_file(old, h))
+                    {
+                        return Fail("retained sensor rule now matches another file".into());
+                    }
+                }
+                Pass
+            }
             other => SandboxVerifier.check(run, workspace, other, baseline),
         }
     }
+}
+
+fn same_issue(a: &SensorHit, b: &SensorHit) -> bool {
+    a.tool == b.tool
+        && a.rule == b.rule
+        && match (&a.package, &b.package) {
+            (Some(a), Some(b)) => a.name == b.name && a.ecosystem == b.ecosystem,
+            _ => true,
+        }
+}
+fn same_file(a: &SensorHit, b: &SensorHit) -> bool {
+    a.file.replace('\\', "/") == b.file.replace('\\', "/")
 }
 
 /// Compare a fresh trusted report for this exact checkout with retained hits.
@@ -67,11 +128,10 @@ pub fn check_report(original: &[&SensorHit], fresh: &SensorsReport, baseline: bo
         if !fresh.tools_run.contains(&old.tool) || fresh.tools_unavailable.contains(&old.tool) {
             return Unavailable("required sensor did not complete".into());
         }
-        let found = fresh.hits.iter().any(|h| {
-            h.tool == old.tool
-                && h.rule == old.rule
-                && h.file.replace('\\', "/") == old.file.replace('\\', "/")
-        });
+        let found = fresh
+            .hits
+            .iter()
+            .any(|h| same_issue(old, h) && same_file(old, h));
         if baseline != found {
             return Fail(
                 if found {

@@ -63,9 +63,22 @@ pub(super) fn assess(
     if f.attack_class == "sensor_hit" {
         let hits = matches(f, sensors);
         result.batch = !hits.is_empty() && hits.iter().all(|h| identifies(f, h));
-        result.secret = hits
-            .iter()
-            .any(|h| matches!(h.tool.as_str(), "gitleaks" | "trufflehog"));
+        result.secret = location_hits(f, sensors).iter().any(|h| {
+            matches!(h.tool.as_str(), "gitleaks" | "trufflehog")
+                || (h.tool == "semgrep"
+                    && [
+                        "secret",
+                        "credential",
+                        "password",
+                        "api-key",
+                        "access-token",
+                        "private-key",
+                        "hardcoded-token",
+                        "hard-coded-token",
+                    ]
+                    .iter()
+                    .any(|key| h.rule.to_ascii_lowercase().replace('_', "-").contains(key)))
+        });
     }
     for file in files(f) {
         let path = file.replace('\\', "/");
@@ -180,11 +193,11 @@ pub(super) fn identifies(f: &Finding, h: &crate::sensors::SensorHit) -> bool {
                 || **s == format!("sensor:{}:{}", h.tool, h.fingerprint))
     })
 }
-pub(super) fn matches<'a>(
+fn location_hits<'a>(
     f: &Finding,
     sensors: Option<&'a SensorsReport>,
 ) -> Vec<&'a crate::sensors::SensorHit> {
-    let mut hits: Vec<_> = sensors
+    sensors
         .into_iter()
         .flat_map(|r| &r.hits)
         .filter(|h| {
@@ -193,7 +206,13 @@ pub(super) fn matches<'a>(
                     .line
                     .is_none_or(|line| h.line == Some(line.into()))
         })
-        .collect();
+        .collect()
+}
+pub(super) fn matches<'a>(
+    f: &Finding,
+    sensors: Option<&'a SensorsReport>,
+) -> Vec<&'a crate::sensors::SensorHit> {
+    let mut hits = location_hits(f, sensors);
     if hits.iter().any(|h| identifies(f, h)) {
         hits.retain(|h| identifies(f, h))
     }

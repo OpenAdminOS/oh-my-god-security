@@ -16,8 +16,12 @@ test path and redacted command, and `export_run_review` for a validated handoff.
 Untracked edits and ignored dependencies are absent, and submodules are
 not populated. Use `Workspace::folder` explicitly for a non-Git folder nested
 in a repository. Folder copies include ignored files in the baseline.
+Embedded Git metadata is refused before staging, including in folder copies.
 Confine writers to the checkout. The private index and administrative data
 outside it must remain trusted. Call `cleanup` to surface removal failures.
+After a crash, scratch recovery checks repository identities, the reservation
+reflog entry, branch tip and worktree registration before removing stale Git
+state. Mismatches can leave a branch or registration for manual inspection.
 
 `remediation::remediate` checks the original retained regression in MXC before
 dispatch. A patch must pass policy, the same regression and every supplied
@@ -36,16 +40,22 @@ run with its own approved revision and dispatch bindings for the contracted
 workflow, or export the handoff for manual review. Keep the original lock.
 
 `remediate_with_verifier` trusts the supplied verifier to authorize shipping.
-For an attributed sensor hit, use `ReportVerifier` with a trusted source of
+For an attributed sensor hit, use `ReportVerifier::new` with a trusted source of
 fresh reports for the provided checkout. It checks retained identities across
-line changes and refuses incomplete coverage. The default verifier cannot
+line changes and refuses incomplete coverage, missing original files and
+matching issues newly reported elsewhere. The default verifier cannot
 certify a sensor finding without a report source.
 
 Only `VerifiedFixed` results can be applied or published. Inspect the patch
-digest and files in the apply callback. Publication also requires confirming
+digest and files in the apply callback. Apply rehearses the patch on copies
+of affected files. A write or readback failure triggers rollback. Inspect
+any reported unrestored paths before retrying, especially after concurrent
+edits or storage failures. Publication also requires confirming
 the GitHub repository, visibility, branches and draft text. The local HEAD
-must already be contained in the selected remote base. A successful push
-retains the local branch even if draft creation fails. `Remediation::export`
+must already be contained in the selected remote base. Push uses only the
+GitHub CLI credential helper with the same authentication environment as
+draft creation. A local retention failure reports the pushed commit.
+After retention the branch survives even if draft creation fails. `Remediation::export`
 includes status and diagnostics and uses the validated handoff when the run
 contains findings. The exported patch may contain sensitive text.
 

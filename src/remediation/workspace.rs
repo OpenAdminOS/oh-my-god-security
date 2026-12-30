@@ -126,6 +126,25 @@ fn io(e: std::io::Error) -> String {
     e.to_string()
 }
 
+fn check_metadata(root: &Path) -> Result<(), String> {
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        supervise::check_interrupted().map_err(io)?;
+        for item in fs::read_dir(dir).map_err(io)? {
+            let item = item.map_err(io)?;
+            if item.file_name().eq_ignore_ascii_case(".git") {
+                return Err("submodule or nested .git metadata is not allowed".into());
+            }
+            let path = item.path();
+            let m = path.symlink_metadata().map_err(io)?;
+            if m.is_dir() && !platform::is_link(&m) {
+                pending.push(path)
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Workspace {
     pub fn new(target: &Path, id: &str) -> Result<Self, String> {
         if !model::is_fingerprint(id) {
@@ -224,11 +243,15 @@ impl Workspace {
             }
             fs::write(w.scratch.path().join("db/objects/info/alternates"), objects).map_err(io)?;
             let branch = format!("omgs/fix-{id}");
+            let reservation = Reservation::record(&w, &branch)?;
             // Atomically reserve a previously absent ref before registering the worktree.
             git(
                 &w.target,
                 &[
                     "update-ref",
+                    "--create-reflog",
+                    "-m",
+                    &reservation,
                     "--no-deref",
                     &format!("refs/heads/{branch}"),
                     &w.head,
@@ -237,19 +260,23 @@ impl Workspace {
             )
             .map_err(|e| format!("cannot reserve {branch} (possibly already exists): {e}"))?;
             w.branch = Some(branch.clone());
-            git(
+            w.registered = true;
+            if let Err(e) = git(
                 &w.target,
                 &["worktree", "add", "--no-checkout", &path(&w.work), &branch],
-            )
-            .map_err(|e| format!("cannot create worktree: {e}"))?;
-            w.registered = true;
+            ) {
+                w.registered = registered(&w.target, &w.work, &branch, &w.head).unwrap_or(false);
+                return Err(format!("cannot create worktree: {e}"));
+            }
             let file = w.work.join(".git");
             w.link = Some(fs::read(&file).map_err(io)?);
             fs::remove_file(file).map_err(io)?;
             w.run(&["read-tree", &w.head])?;
             w.run(&["checkout-index", "-a"])?;
         } else {
+            check_metadata(&w.target)?;
             sandbox::copy_tree(&w.target, &w.work)?;
+            check_metadata(&w.work)?;
             w.run(&["add", "-f", "-A", "--", ":/"])?;
         }
         w.identity = Some(platform::directory_identity(&w.work).map_err(io)?);
@@ -284,6 +311,13 @@ impl Workspace {
     }
     pub fn capture(&self) -> Result<Candidate, String> {
         self.intact()?;
+        if let Err(e) = check_metadata(&self.work) {
+            supervise::check_interrupted().map_err(io)?;
+            return Ok(Candidate {
+                violations: vec![e],
+                ..Default::default()
+            });
+        }
         self.run(&["add", "-A", "--", ":/"])?;
         let tree = self.run(&["write-tree"])?.trim().to_string();
         let diff = |flag: &str| {
@@ -422,4 +456,130 @@ fn sha256_checkout_uses_its_own_attribute_tree() {
     assert!(w.capture().unwrap().patch.contains("+fixed"));
     w.cleanup().unwrap();
     fixture.cleanup().unwrap();
+}
+
+pub(crate) const RECORD: &str = "reservation.json";
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reservation {
+    target: PathBuf,
+    target_id: (u64, u64),
+    common_id: (u64, u64),
+    work: PathBuf,
+    branch: String,
+    head: String,
+}
+
+fn common_id(target: &Path) -> Result<(u64, u64), String> {
+    let dir = git(
+        target,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    platform::directory_identity(Path::new(dir.trim_end())).map_err(io)
+}
+
+fn registered(target: &Path, work: &Path, branch: &str, head: &str) -> Result<bool, String> {
+    let list = git(target, &["worktree", "list", "--porcelain", "-z"])?;
+    let expected = format!(
+        "worktree {}\0HEAD {head}\0branch refs/heads/{branch}",
+        path(work).replace('\\', "/")
+    );
+    // The administrative pointer is deliberately absent during dispatch.
+    // Git reports this as a prunable worktree. Never touch locked entries.
+    Ok(list.split("\0\0").any(|entry| {
+        entry
+            .trim_end_matches('\0')
+            .strip_prefix(&expected)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with("\0prunable "))
+    }))
+}
+
+impl Reservation {
+    fn record(w: &Workspace, branch: &str) -> Result<String, String> {
+        let r = Self {
+            target: w.target.clone(),
+            target_id: platform::directory_identity(&w.target).map_err(io)?,
+            common_id: common_id(&w.target)?,
+            work: w.work.clone(),
+            branch: branch.into(),
+            head: w.head.clone(),
+        };
+        let payload = w.scratch.path();
+        platform::write_private_new(
+            &payload.join(RECORD),
+            &serde_json::to_vec(&r).map_err(|e| e.to_string())?,
+        )
+        .map_err(io)?;
+        Ok(payload
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned())
+    }
+
+    fn release(&self, root: &Path) -> Result<(), String> {
+        let target = &self.target;
+        let work = root.join("payload/checkout");
+        let marker = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("invalid scratch name")?;
+        if !self
+            .branch
+            .strip_prefix("omgs/fix-")
+            .is_some_and(model::is_fingerprint)
+            || !matches!(self.head.len(), 40 | 64)
+            || !self.head.bytes().all(|c| c.is_ascii_hexdigit())
+            || self.work != work
+            || !target.is_absolute()
+            || target.canonicalize().map_err(io)? != *target
+            || platform::directory_identity(target).map_err(io)? != self.target_id
+            || !target.join(".git").exists()
+            || common_id(target)? != self.common_id
+        {
+            return Ok(());
+        }
+        let reference = format!("refs/heads/{}", self.branch);
+        // The atomic reservation also tagged the reflog. A crash before it
+        // succeeded must never delete a pre-existing branch at the same tip.
+        if git(target, &["rev-parse", "--verify", &reference])?.trim() != self.head
+            || git(
+                target,
+                &["reflog", "show", "-1", "--format=%gs", &reference],
+            )?
+            .trim()
+                != marker
+        {
+            return Ok(());
+        }
+        if registered(target, &work, &self.branch, &self.head)? {
+            if work.symlink_metadata().is_ok() {
+                fs::rename(
+                    &work,
+                    work.with_file_name(platform::random_nonce().map_err(io)?),
+                )
+                .map_err(io)?;
+            }
+            git(target, &["worktree", "remove", "--force", &path(&work)])?;
+        } else if git(target, &["worktree", "list", "--porcelain", "-z"])?
+            .split('\0')
+            .any(|s| s == format!("branch {reference}"))
+        {
+            return Ok(());
+        }
+        git(
+            target,
+            &["update-ref", "--no-deref", "-d", &reference, &self.head],
+        )?;
+        Ok(())
+    }
+}
+
+/// Called under the scratch owner lock, before removing a stale payload.
+pub(crate) fn recover(root: &Path, bytes: &[u8]) {
+    if let Ok(record) = serde_json::from_slice::<Reservation>(bytes) {
+        let _ = record.release(root);
+    }
 }

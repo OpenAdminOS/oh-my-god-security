@@ -115,45 +115,62 @@ pub trait Publisher {
     fn push(&mut self, db: &Path, args: &[&str]) -> Result<(), String>;
 }
 struct Github;
-impl Publisher for Github {
-    fn gh(&mut self, dir: &Path, args: &[&str]) -> Result<String, String> {
-        let mut cmd = Command::new(platform::which("gh").ok_or("gh unavailable")?);
-        for (k, _) in std::env::vars_os() {
-            if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
-                cmd.env_remove(k);
-            }
+fn publish_command(
+    dir: &Path,
+    args: &[&str],
+    push: bool,
+    lookup: impl Fn(&str) -> Option<std::path::PathBuf>,
+    read: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<Command, String> {
+    let program = if push { "git" } else { "gh" };
+    let exe = lookup(program).ok_or_else(|| format!("{program} unavailable"))?;
+    let mut cmd = if push {
+        let mut cmd = clone::isolated_git(&exe, &[], None, false);
+        cmd.env("GCM_INTERACTIVE", "Never").args([
+            "--git-dir",
+            ".",
+            "-c",
+            "core.longpaths=true",
+            "-c",
+            "credential.https://github.com.helper=",
+            "-c",
+            "credential.https://github.com.helper=!gh auth git-credential",
+        ]);
+        cmd
+    } else {
+        clone::host_git(&exe)
+    };
+    for key in ["GIT_ASKPASS", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH"] {
+        cmd.env_remove(key);
+    }
+    for key in ["GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR"] {
+        if let Some(value) = read(key) {
+            cmd.env(key, value);
         }
-        cmd.current_dir(dir)
-            .stdin(Stdio::null())
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("GH_HOST", "github.com")
-            .args(args);
-        execute(cmd)
     }
-    fn push(&mut self, db: &Path, args: &[&str]) -> Result<(), String> {
-        let exe = platform::which("git").ok_or("git unavailable")?;
-        let config = clone::carried_config(&exe, &clone::Deadline::after(15000))?;
-        let mut cmd = clone::isolated_git(&exe, &config, None, false);
-        cmd.current_dir(db)
-            .stdin(Stdio::null())
-            .env_remove("GIT_ASKPASS")
-            .env_remove("GIT_SSL_CAINFO")
-            .env_remove("GIT_SSL_CAPATH")
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("GCM_INTERACTIVE", "Never")
-            .args([
-                "--git-dir",
-                ".",
-                "-c",
-                "core.longpaths=true",
-                "-c",
-                "credential.https://github.com.helper=!gh auth git-credential",
-            ])
-            .args(args);
-        execute(cmd).map(|_| ())
-    }
+    cmd.current_dir(dir)
+        .stdin(Stdio::null())
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_HOST", "github.com")
+        .args(args);
+    Ok(cmd)
 }
 
+impl Publisher for Github {
+    fn gh(&mut self, dir: &Path, args: &[&str]) -> Result<String, String> {
+        execute(publish_command(dir, args, false, platform::which, |k| {
+            std::env::var_os(k)
+        })?)
+        .map_err(|_| "GitHub request failed".into())
+    }
+    fn push(&mut self, db: &Path, args: &[&str]) -> Result<(), String> {
+        execute(publish_command(db, args, true, platform::which, |k| {
+            std::env::var_os(k)
+        })?)
+        .map(|_| ())
+        .map_err(|_| "GitHub push failed".into())
+    }
+}
 fn settings(root: &Path, pattern: &str) -> Result<Vec<(String, Option<String>)>, String> {
     let mut cmd = clone::host_git(&platform::which("git").ok_or("git unavailable")?);
     cmd.current_dir(root)
@@ -251,42 +268,81 @@ impl Remediation {
                 ]);
             }
         }
-        let apply = |flags: &[&str]| {
-            let mut a: Vec<_> = args.iter().map(String::as_str).collect();
+        let apply = |target: &Path, flags: &[&str]| {
+            let mut options = args.clone();
+            options[1] = format!("--work-tree={}", path(target));
+            let mut a: Vec<_> = options.iter().map(String::as_str).collect();
             a.extend(["apply", "--whitespace=nowarn"]);
             a.extend_from_slice(flags);
             let name = path(&patch);
             a.push(&name);
-            git(&self.target, &a)
+            git(target, &a)
         };
-        let snapshot = || {
-            self.files()
-                .iter()
-                .map(|name| {
-                    let p = self.target.join(name);
-                    match p.symlink_metadata() {
-                        Ok(m) if m.is_file() && !platform::is_link(&m) => Ok(Some((
-                            crate::sha256::digest_file(&p).map_err(|e| e.to_string())?,
-                            crate::proof_inputs::mode(&m),
-                        ))),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                        _ => Err("expected a regular file".to_string()),
+        apply(&self.target, &["--check"])?;
+        // Rehearse on the exact dirty inputs with the same line-ending rules.
+        let shadow = root.join("preview");
+        fs::create_dir(&shadow).map_err(err)?;
+        let mut originals = Vec::new();
+        let mut missing = std::collections::BTreeSet::new();
+        for name in self.files() {
+            let rel = Path::new(name);
+            let before = read_file(&self.target, rel)?;
+            for parent in rel.ancestors().skip(1) {
+                if !self.target.join(parent).exists() {
+                    missing.insert(parent.to_owned());
+                }
+                let attrs = parent.join(".gitattributes");
+                if !shadow.join(&attrs).exists() {
+                    if let Some(file) = read_file(&self.target, &attrs)? {
+                        file.save(&shadow.join(attrs))?;
                     }
-                })
-                .collect::<Result<Vec<_>, _>>()
-        };
-        apply(&["--check"])?;
-        let before = snapshot()?;
-        apply(&[])?;
-        if snapshot()
-            .map_err(applied)?
-            .iter()
-            .zip(before)
-            .any(|(a, b)| *a == b)
-        {
-            return Err("git apply completed but skipped a file; inspect the working tree".into());
+                }
+            }
+            if let Some(file) = &before {
+                if !shadow.join(rel).exists() {
+                    file.save(&shadow.join(rel))?;
+                }
+            }
+            originals.push((rel, before));
         }
-        apply(&["--reverse", "--check"]).map_err(applied)?;
+        apply(&shadow, &[])?;
+        let mut plan = Vec::new();
+        for (rel, before) in originals {
+            let after = read_file(&shadow, rel)?;
+            if before == after || before != read_file(&self.target, rel)? {
+                return Err(format!(
+                    "unchanged or concurrently edited input: {}",
+                    rel.display()
+                ));
+            }
+            plan.push((rel, before, after));
+        }
+        let write = || -> Result<(), String> {
+            apply(&self.target, &[])?;
+            for (rel, _, after) in &plan {
+                if read_file(&self.target, rel)? != *after {
+                    return Err(format!("apply readback mismatch for {}", rel.display()));
+                }
+            }
+            apply(&self.target, &["--reverse", "--check"])?;
+            Ok(())
+        };
+        if let Err(e) = write() {
+            let mut failed = Vec::new();
+            for (rel, before, after) in plan.into_iter().rev() {
+                if restore(&self.target, rel, before, after).is_err() {
+                    failed.push(rel.display().to_string())
+                }
+            }
+            for parent in missing.iter().rev() {
+                let _ = fs::remove_dir(self.target.join(parent));
+            }
+            return Err(if failed.is_empty() {
+                format!("apply failed; rolled back: {e}")
+            } else {
+                format!("apply failed; could not restore {}: {e}", failed.join(", "))
+            });
+        }
         scratch.cleanup().map_err(applied)
     }
 
@@ -433,7 +489,7 @@ impl Remediation {
                 ],
             )
             .map_err(|e| bounded(&e))?;
-        w.branch = None;
+
         // Transfer objects into the local store through a private recipient.
         // Neither the target's transport config nor its refs are used for fetch.
         let retain = || -> Result<(), String> {
@@ -480,7 +536,9 @@ impl Remediation {
             )?;
             Ok(())
         };
-        retain().map_err(|e| format!("pushed {branch}, local retention failed: {e}"))?;
+        retain()
+            .map_err(|e| format!("pushed {branch} at {commit}, local retention failed: {e}"))?;
+        w.branch = None;
         let draft = client
             .gh(
                 &root,
@@ -505,5 +563,140 @@ fn late_apply_errors_warn_against_reapplying() {
     for reason in ["reverse check", "scratch cleanup"] {
         let message = applied(reason.into());
         assert!(message.contains("already applied") && message.contains(reason));
+    }
+}
+
+fn err(e: std::io::Error) -> String {
+    e.to_string()
+}
+
+#[derive(PartialEq, Eq)]
+struct SavedFile {
+    bytes: Vec<u8>,
+    mode: fs::Permissions,
+}
+
+impl SavedFile {
+    fn save(&self, p: &Path) -> Result<(), String> {
+        fs::create_dir_all(p.parent().ok_or("missing parent")?).map_err(err)?;
+        let mut f = fs::File::create_new(p).map_err(err)?;
+        f.write_all(&self.bytes).map_err(err)?;
+        f.set_permissions(self.mode.clone()).map_err(err)
+    }
+}
+
+fn read_file(root: &Path, rel: &Path) -> Result<Option<SavedFile>, String> {
+    for name in rel
+        .ancestors()
+        .filter(|n| !n.as_os_str().is_empty())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        match root.join(name).symlink_metadata() {
+            Ok(m) if platform::is_link(&m) => return Err("linked path refused".into()),
+            Ok(m) if name == rel && !m.is_file() => return Err("non-file input".into()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(err(e)),
+        }
+    }
+    let p = root.join(rel);
+    Ok(Some(SavedFile {
+        bytes: fs::read(&p).map_err(err)?,
+        mode: p.metadata().map_err(err)?.permissions(),
+    }))
+}
+
+fn restore(
+    root: &Path,
+    rel: &Path,
+    before: Option<SavedFile>,
+    after: Option<SavedFile>,
+) -> Result<(), String> {
+    let current = read_file(root, rel)?;
+    if current == before {
+        return Ok(());
+    }
+    if let Some(c) = &current {
+        if !before.iter().chain(&after).any(|f| f.bytes == c.bytes) {
+            return Err("concurrent edit".into());
+        }
+    }
+    let p = root.join(rel);
+    if let Some(file) = before {
+        let temp = p.with_file_name(platform::random_nonce().map_err(err)?);
+        let write = || {
+            file.save(&temp)?;
+            if read_file(root, rel)? != current {
+                return Err("concurrent edit".into());
+            }
+            fs::rename(&temp, &p).map_err(err)
+        };
+        let outcome = write();
+        if outcome.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        outcome
+    } else {
+        fs::remove_file(&p).map_err(err)
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    fn build(push: bool) -> Command {
+        publish_command(
+            Path::new("."),
+            &["fixture"],
+            push,
+            |name| Some(name.into()),
+            |_| Some("example-placeholder".into()),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn review_reset_helper_list() {
+        let cmd = build(true);
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        let helpers: Vec<_> = args
+            .iter()
+            .copied()
+            .filter(|s| s.contains("helper="))
+            .collect();
+        assert_eq!(
+            helpers,
+            [
+                "credential.https://github.com.helper=",
+                "credential.https://github.com.helper=!gh auth git-credential"
+            ]
+        );
+        assert!(args.ends_with(&["-c", helpers[0], "-c", helpers[1], "fixture"]));
+    }
+    #[test]
+    fn review_matching_github_environment() {
+        for push in [true, false] {
+            let cmd = build(push);
+            for name in ["GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR"] {
+                assert!(cmd
+                    .get_envs()
+                    .any(|(k, v)| k == name && v == Some("example-placeholder".as_ref())));
+            }
+        }
+    }
+    #[test]
+    fn review_command_arguments() {
+        for push in [true, false] {
+            let cmd = build(push);
+            assert_eq!(cmd.get_current_dir(), Some(Path::new(".")));
+            assert_eq!(cmd.get_args().last(), Some("fixture".as_ref()));
+            assert!(cmd
+                .get_envs()
+                .any(|(k, v)| k == "GH_HOST" && v == Some("github.com".as_ref())));
+            assert!(cmd
+                .get_envs()
+                .any(|(k, v)| k == "GH_PROMPT_DISABLED" && v == Some("1".as_ref())));
+        }
     }
 }

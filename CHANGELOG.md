@@ -8,6 +8,9 @@
   manual review export.
 - Added sandbox regression and project checks, one retry, and confirmation
   gates for working-tree application and draft pull requests.
+- Added recovery for abandoned fix worktrees, rollback for failed local
+  writes and isolated draft publication credentials. Refuse nested Git
+  metadata and missing or relocated evidence during patch verification.
 
 ### Review reliability
 

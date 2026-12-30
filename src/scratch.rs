@@ -279,6 +279,20 @@ fn remove_layout(
     fs::remove_file(root, std::ffi::OsStr::new(LOCK))?;
     fs::remove_root(parent, path.file_name().unwrap(), root)
 }
+fn reservation(root: &File) -> std::io::Result<Vec<u8>> {
+    use std::ffi::OsStr;
+    let payload = fs::open(root, OsStr::new(PAYLOAD), true)?;
+    let file = fs::open(
+        &payload,
+        OsStr::new(crate::remediation::workspace::RECORD),
+        false,
+    )?;
+    platform::check_private_file(&file)?;
+    if !platform::is_single_link_file(&file)? {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    platform::read_bounded_file(file, 65536)
+}
 fn recover_in(parent: &Path) -> Result<Vec<String>, String> {
     let held = fs::open_parent(parent).map_err(|e| e.to_string())?;
     recover_held(parent, &held, &crate::supervise::check_interrupted, || {})
@@ -318,6 +332,11 @@ fn recover_held(
             let root = fs::pin_removal(&root).map_err(|e| e.to_string())?;
             validate_held_checked(&root, &name_text, check)?;
             after_validate();
+            if name_text.starts_with("omgs-fix-") {
+                if let Ok(bytes) = reservation(&root) {
+                    crate::remediation::workspace::recover(&path, &bytes);
+                }
+            }
             remove_layout(held, &root, &path, &mut Some(lock), check, |root| {
                 fs::remove_checked(root, std::ffi::OsStr::new(PAYLOAD), check)
             })
