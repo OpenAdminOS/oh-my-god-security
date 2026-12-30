@@ -23,6 +23,7 @@ fi
 npm test -- --output "$work/results"
 if [ "$(uname)" = Darwin ]; then
   sh tests/app.macos.sh
+  sh tests/quit.macos.sh
 fi
 if [ "$(uname)" = Linux ] && command -v xvfb-run >/dev/null &&
    command -v tauri-driver >/dev/null && command -v WebKitWebDriver >/dev/null; then

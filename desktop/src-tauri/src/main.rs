@@ -96,7 +96,32 @@ async fn stop_job(app: tauri::AppHandle) -> Result<()> {
         .map_err(err)?
 }
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .menu(|app| {
+            use tauri::menu::{Menu, MenuItem};
+            let menu = Menu::default(app)?;
+            // Tauri's default application submenu ends in a native terminate:
+            // action, which skips the preventable ExitRequested event.
+            let items = menu.items()?;
+            let application = items[0].as_submenu_unchecked();
+            application.remove_at(application.items()?.len() - 1)?;
+            application.append(&MenuItem::with_id(
+                app,
+                "quit-omgs",
+                "Quit OMGS",
+                true,
+                Some("Cmd+Q"),
+            )?)?;
+            Ok(menu)
+        })
+        .on_menu_event(|app, event| {
+            if event.id() == "quit-omgs" {
+                app.exit(0);
+            }
+        });
+    builder
         .manage(Jobs::default())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![request, stop_job])
@@ -110,7 +135,11 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("Cannot open OMGS")
         .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+            // Dock and system termination bypass ExitRequested on macOS.
+            // stop() waits for the worker's rollback with a bounded timeout.
+            if let tauri::RunEvent::Exit = event {
+                let _ = app.state::<Jobs>().stop();
+            } else if let tauri::RunEvent::ExitRequested { api, .. } = event {
                 if app.state::<Jobs>().stop().is_err() {
                     api.prevent_exit();
                 }
