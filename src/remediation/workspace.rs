@@ -26,7 +26,8 @@ pub(super) fn git(root: &Path, args: &[&str]) -> Result<String, String> {
             "submodule.recurse=false",
         ])
         .args(args);
-    let cleanup = args.starts_with(&["worktree", "remove"])
+    let cleanup = args.starts_with(&["worktree", "list"])
+        || args.starts_with(&["worktree", "remove"])
         || args.starts_with(&["update-ref", "--no-deref", "-d"]);
     execute_inner(cmd, !cleanup)
 }
@@ -512,10 +513,16 @@ impl Workspace {
                 self.retire()?;
                 fs::write(self.work.join(".git"), link).map_err(io)?;
             }
-            git(
-                &self.target,
-                &["worktree", "remove", "--force", &path(&self.work)],
-            )?;
+            let work = path(&self.work);
+            if let Err(e) = git(&self.target, &["worktree", "remove", "--force", &work]) {
+                let key = format!("worktree {}", work.replace('\\', "/"));
+                if git(&self.target, &["worktree", "list", "--porcelain", "-z"])?
+                    .split('\0')
+                    .any(|s| s == key)
+                {
+                    return Err(e);
+                }
+            }
             self.registered = false;
         }
         if let Some(branch) = &self.branch {
@@ -537,7 +544,9 @@ impl Workspace {
 }
 impl Drop for Workspace {
     fn drop(&mut self) {
-        let _ = self.cleanup();
+        if self.cleanup().is_err() && (self.registered || self.branch.is_some()) {
+            self.scratch.defer_removal = true;
+        }
     }
 }
 

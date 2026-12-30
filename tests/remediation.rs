@@ -1208,3 +1208,12 @@ fn manifest_changes_are_dependency_only() {
         }
     }
 }
+
+#[test]
+fn pruned_registration_still_releases_branch() {
+    let x = Fixture::new("source", true);
+    let mut w = Workspace::new(&x.target, ID).unwrap();
+    git(&x.target, &["worktree", "prune", "--expire", "now"]);
+    w.cleanup().unwrap();
+    assert!(git(&x.target, &["branch", "--list", "omgs/*"]).is_empty());
+}

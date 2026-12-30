@@ -29,6 +29,7 @@ pub struct Scratch {
     root: PathBuf,
     lock: Option<File>,
     removed: bool,
+    pub(crate) defer_removal: bool,
     parent_handle: File,
     root_handle: File,
 }
@@ -94,6 +95,7 @@ impl Scratch {
                         root,
                         lock: Some(lock),
                         removed: false,
+                        defer_removal: false,
                         parent_handle,
                         root_handle,
                     })
@@ -146,6 +148,9 @@ impl Scratch {
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
+        if self.defer_removal {
+            return;
+        }
         if let Err(e) = self.cleanup() {
             crate::out::err(&platform::escape_controls(&e));
         }
