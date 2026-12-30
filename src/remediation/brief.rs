@@ -15,6 +15,11 @@ pub struct FixBrief {
     pub proof_tier: crate::model::ProofTier,
     pub boundary: String,
     pub evidence: String,
+    pub locations: Vec<crate::model::Location>,
+    pub trace: Vec<crate::model::TraceStep>,
+    pub fix_brief: Option<String>,
+    pub test: Option<String>,
+    pub command: Option<String>,
     pub proof_ref: Option<String>,
     pub affected_files: BTreeSet<String>,
     pub allowed_paths: BTreeSet<String>,
@@ -23,6 +28,18 @@ pub struct FixBrief {
 }
 
 impl FixBrief {
+    pub fn with_record(mut self, run: &std::path::Path) -> Result<Self, String> {
+        if let Some(reference) = &self.proof_ref {
+            let record = proof::load(run, reference)?;
+            if record.finding.as_ref() != Some(&self.fingerprint) {
+                return Err("proof belongs to another finding".into());
+            }
+            self.command = Some(bounded(&proof::recorded_command(run, &record)?));
+            self.test = record.test;
+        }
+        Ok(self)
+    }
+
     pub fn render(&self) -> Result<String, serde_json::Error> {
         let data = serde_json::to_string_pretty(self)?;
         Ok(format!(
@@ -75,6 +92,22 @@ pub(super) fn build(
         proof_tier: f.proof_tier,
         boundary: bounded(&f.boundary),
         evidence: bounded(&f.evidence),
+        locations: std::iter::once(&f.location)
+            .chain(&f.locations)
+            .cloned()
+            .collect(),
+        trace: f
+            .trace
+            .iter()
+            .cloned()
+            .map(|mut step| {
+                step.note = bounded(&step.note);
+                step
+            })
+            .collect(),
+        fix_brief: f.fix_brief.as_deref().map(bounded),
+        test: None,
+        command: None,
         proof_ref: f.proof_ref.as_deref().map(bounded),
         affected_files,
         allowed_paths,

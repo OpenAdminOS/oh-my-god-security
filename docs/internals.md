@@ -9,8 +9,15 @@ This page preserves the detailed execution and operator contracts.
 binary header checks and the retained sensor report for secret attribution.
 The result is a manual checklist or a review brief. The path list is proposed
 scope only. A brief grants no permission to edit, execute or publish changes.
-Planning creates no checkout and makes no assumptions about the availability
-of ignored dependencies or populated submodules.
+Planning creates no checkout. Use `FixBrief::with_record` for the retained
+test path and redacted command, and `export_run_review` for a validated handoff.
+
+`remediation::workspace::Workspace::new` starts Git checkouts at HEAD.
+Untracked edits and ignored dependencies are absent, and submodules are
+not populated. Use `Workspace::folder` explicitly for a non-Git folder nested
+in a repository. Folder copies include ignored files in the baseline.
+Confine writers to the checkout. The private index and administrative data
+outside it must remain trusted. Call `cleanup` to surface removal failures.
 
 `remediation::export_review` writes a caller-supplied patch verbatim and a
 manual review prompt to a new directory outside the target. Check the patch

@@ -20,7 +20,7 @@ fn registry_and_unknown_classes() {
     for class in classes::all().iter().map(String::as_str).chain(["unknown"]) {
         let expected = match class {
             "secret_disclosure" => GuidedChecklist,
-            "sensor_hit" | "download_integrity" => SafeBatchFix,
+            "download_integrity" => SafeBatchFix,
             _ => ReviewFirstPatch,
         };
         assert_eq!(
@@ -47,7 +47,7 @@ fn all_locations_count() {
         ("../Cargo.lock", ReviewFirstPatch),
         ("tsconfig.json", SafeBatchFix),
     ] {
-        let mut f = finding("sensor_hit", "package.json");
+        let mut f = finding("download_integrity", "package.json");
         let location = Location {
             path: path.into(),
             line: None,
@@ -100,6 +100,22 @@ fn secret_report_returns_only_static_steps() {
         };
         assert!(steps[0].contains("rotate"));
         assert!(!steps.join(" ").contains("example"));
+        assert_eq!(
+            classify(
+                &finding("missing_authz", "package.json"),
+                None,
+                Some(&report)
+            ),
+            ReviewFirstPatch
+        );
+        let mut other = report.clone();
+        other.hits[0].tool = "osv-scanner".into();
+        assert_eq!(classify(&f, None, Some(&other)), ReviewFirstPatch);
+        let mut identified = f.clone();
+        identified.sink = "example".into();
+        assert_eq!(classify(&identified, None, Some(&other)), SafeBatchFix);
+        other.hits.push(report.hits[0].clone());
+        assert_eq!(classify(&identified, None, Some(&other)), GuidedChecklist);
     }
 }
 

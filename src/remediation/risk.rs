@@ -60,6 +60,37 @@ pub(super) fn assess(
         binary: false,
         batch: matches!(f.attack_class.as_str(), "sensor_hit" | "download_integrity"),
     };
+    if f.attack_class == "sensor_hit" {
+        let hits = sensors.into_iter().flat_map(|r| &r.hits).filter(|h| {
+            h.file.replace('\\', "/") == f.location.path.replace('\\', "/")
+                && f.location
+                    .line
+                    .is_none_or(|line| h.line == Some(line.into()))
+        });
+        let mut matched = hits.clone().filter(|h| {
+            [
+                f.entry_point.as_str(),
+                f.sink.as_str(),
+                f.fingerprint.as_str(),
+            ]
+            .iter()
+            .any(|s| {
+                !s.is_empty()
+                    && (*s == h.rule
+                        || *s == h.fingerprint
+                        || *s == format!("sensor:{}:{}", h.tool, h.fingerprint))
+            })
+        });
+        let hit = matched.next();
+        result.batch = hit.is_some();
+        result.secret = matched.next().is_some()
+            || hit.is_some_and(|h| matches!(h.tool.as_str(), "gitleaks" | "trufflehog"))
+            || (hit.is_none()
+                && (hits.clone().count() > 1
+                    || hits
+                        .into_iter()
+                        .any(|h| matches!(h.tool.as_str(), "gitleaks" | "trufflehog"))));
+    }
     for file in files(f) {
         let path = file.replace('\\', "/");
         let lower = path.to_ascii_lowercase();
@@ -69,13 +100,7 @@ pub(super) fn assess(
             || name.starts_with(".env.")
             || name.ends_with(".env")
             || matches!(name, "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ed25519")
-            || matches!(ext, "key" | "pem" | "p12" | "pfx" | "ppk" | "jks")
-            || sensors.is_some_and(|s| {
-                s.hits.iter().any(|hit| {
-                    matches!(hit.tool.as_str(), "gitleaks" | "trufflehog")
-                        && hit.file.replace('\\', "/").eq_ignore_ascii_case(&path)
-                })
-            });
+            || matches!(ext, "key" | "pem" | "p12" | "pfx" | "ppk" | "jks");
         result.binary |= matches!(
             ext,
             "exe"

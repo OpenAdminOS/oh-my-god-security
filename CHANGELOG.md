@@ -4,6 +4,8 @@
 
 - Added library support for classifying existing findings, preparing defensive
   review briefs and routing secrets and compiled artifacts to manual checklists.
+- Added isolated Git and folder workspaces with candidate patch checks and
+  manual review export.
 
 ### Review reliability
 

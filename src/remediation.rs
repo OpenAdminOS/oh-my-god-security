@@ -7,7 +7,7 @@ pub mod workspace;
 use crate::{model::Finding, sensors::SensorsReport};
 pub use brief::FixBrief;
 pub use risk::{classify, RiskBucket};
-pub use ship::export_review;
+pub use ship::{export_review, export_run_review};
 use std::path::Path;
 
 #[derive(Debug, serde::Serialize)]
