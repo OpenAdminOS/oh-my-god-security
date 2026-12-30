@@ -1,0 +1,91 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod jobs;
+mod patches;
+mod reports;
+use jobs::{Job, Jobs};
+use omgs::platform::escape_controls as clean;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+use tauri::Manager;
+type Result<T> = std::result::Result<T, String>;
+fn err(e: impl std::fmt::Display) -> String {
+    clean(&e.to_string())
+}
+fn directory(p: &Path) -> Result<PathBuf> {
+    if !p.is_absolute() || !p.is_dir() {
+        return Err("Choose an existing folder using its full path.".into());
+    }
+    let path = p.canonicalize().map_err(err)?;
+    if path.parent().is_none() || clean(&path.to_string_lossy()) != path.to_string_lossy() {
+        return Err("Choose a named folder without control characters.".into());
+    }
+    Ok(path)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Request {
+    action: String,
+    run: PathBuf,
+    target: PathBuf,
+    folder: PathBuf,
+    ids: Vec<String>,
+    sha256s: Vec<String>,
+    confirmed: bool,
+    title: String,
+    body: String,
+    origin: String,
+    branch: String,
+}
+fn dispatch(job: &Job, mut r: Request) -> Result<Value> {
+    if r.action == "list_runs" {
+        return reports::list();
+    }
+    r.run = directory(&r.run)?;
+    if !r.target.as_os_str().is_empty() {
+        r.target = directory(&r.target)?;
+        if r.target.starts_with(&r.run) || r.run.starts_with(&r.target) {
+            return Err("Keep the report outside the checkout.".into());
+        }
+    }
+    match r.action.as_str() {
+        "load_run" => reports::load(job, &r),
+        "handoff_prompt" => reports::prompt(&r).map(Value::String),
+        "apply_patch" | "open_pull_request" | "export_patch" | "preview_patch" => {
+            patches::execute(job, &r)
+        }
+        _ => Err("Unknown action.".into()),
+    }
+}
+#[tauri::command]
+async fn request(app: tauri::AppHandle, input: Request) -> Result<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<Jobs>().run(app.clone(), input).map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+#[tauri::command]
+async fn stop_job(app: tauri::AppHandle) {
+    let _ = tauri::async_runtime::spawn_blocking(move || app.state::<Jobs>().stop()).await;
+}
+fn main() {
+    tauri::Builder::default()
+        .manage(Jobs::default())
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![request, stop_job])
+        .build(tauri::generate_context!())
+        .expect("Cannot open OMGS")
+        .run(|app, event| {
+            if matches!(
+                event,
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+            ) {
+                app.state::<Jobs>().stop()
+            }
+        })
+}

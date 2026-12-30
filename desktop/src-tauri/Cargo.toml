@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "omgs-desktop"
+version = "0.1.0"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+tauri = "2"
+tauri-plugin-dialog = "2"
+omgs = { path = "../.." }
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+libc = "0.2"
