@@ -129,6 +129,8 @@ test.beforeEach(async ({ page }) => {
             return
           }
           window.calls.push(input)
+          if (input.action === 'draft_base') return { base: 'main', tip: 'abc12345' }
+          if (input.action === 'apply_patch') window.report.rows[0].patch.applied = true
           if (input.action === 'list_runs') return [report.run]
           if (input.action === 'load_run') return structuredClone(window.report)
           if (window.waitForStop) {
@@ -169,6 +171,7 @@ test('report, detail, approvals and export', async ({ page }) => {
   await page.keyboard.press('Escape')
   expect(await page.evaluate(() => calls.some((c) => c.action === 'apply_patch'))).toBe(false)
   await click(page, 'Open GitHub PR')
+  await expect(page.locator('dialog')).toContainText('against main')
   await shot(page, 'pull-request')
   await click(page, 'Cancel')
   await click(page, 'Open GitHub PR')
@@ -181,6 +184,7 @@ test('report, detail, approvals and export', async ({ page }) => {
   await click(page, 'Apply locally')
   await click(page, 'Apply 1 fix')
   await expect(page.getByRole('alert')).toHaveText('Applied locally.')
+  await expect(page.locator('.row').first()).toContainText('uncommitted and not re-tested')
   await click(page, 'View checklist')
   await shot(page, 'guided')
   await click(page, 'Copy handoff prompt')
@@ -232,7 +236,7 @@ test('unreviewed and empty reports', async ({ page }) => {
     Object.assign(report, { reviewed: true, counts: {}, signals: [], reasons: ['Data <img> incomplete'] }),
   )
   await load(page)
-  await expect(page.locator('summary').first()).toContainText('Data <img> incomplete')
+  await expect(page.locator('.review-state p')).toContainText('Data <img> incomplete')
   await expect(page.locator('img')).toHaveCount(0)
 })
 test('shows why a draft is unavailable', async ({ page }) => {
@@ -241,4 +245,14 @@ test('shows why a draft is unavailable', async ({ page }) => {
   await open(page)
   await expect(page.getByText('Install gh to continue.')).toBeVisible()
   await expect(page.getByRole('button', { name: 'Open GitHub PR' })).toBeDisabled()
+})
+
+test('same file selection stays outside approval', async ({ page }) => {
+  await page.evaluate(() => (report.rows[1].bucket = 'safe'))
+  await load(page)
+  await expect(page.getByText('Select fixes to review')).toBeVisible()
+  for (const checkbox of await page.getByRole('checkbox').all()) await checkbox.check()
+  await click(page, 'Review 2 fixes')
+  await expect(page.getByRole('alert')).toContainText('Two selected fixes change the same file.')
+  await expect(page.locator('dialog')).not.toBeVisible()
 })

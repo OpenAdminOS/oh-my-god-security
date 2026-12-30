@@ -5,6 +5,12 @@ const main = $('main'),
   runs = $('#runs')
 const { invoke } = window.__TAURI__.core
 const labels = ['Traced', 'Test proven', 'Independently checked', 'Fix re-tested']
+const applied = 'In the checkout, uncommitted and not re-tested.'
+const rules = {
+  safe: 'Small, confirmed fixes that apply cleanly and stay in the reported files.',
+  review: 'Review these changes individually before applying them.',
+  guided: 'No usable patch is available. Follow the checklist to decide what to change.',
+}
 const levels = ['critical', 'high', 'medium', 'low', 'informational']
 const groups = { safe: 'Safe batch-fix', review: 'Review-first patch', guided: 'Guided checklist' }
 const basename = (path) => path.split(/[\\/]/).pop()
@@ -141,7 +147,7 @@ function rail(row, large = false) {
     const segment = el(large ? 'section' : 'span', large ? labels[i] : null, state)
     segment.title = labels[i] + ' · ' + state + ' · ' + evidence
     segment.setAttribute('aria-label', segment.title)
-    if (large) segment.append(el('small', cap(state)), el('small', evidence))
+    if (large) segment.replaceChildren(el('span', labels[i]), el('small', cap(state)), el('small', evidence))
     bar.append(segment)
   })
   return bar
@@ -194,11 +200,12 @@ function dashboard() {
       ' your answer'
     : 'The scan is done. No findings were reviewed yet.'
   content.append(el('h1', title))
-  if (reasons.length)
-    content.append(
-      disclosure((state || 'Incomplete review').replaceAll('_', ' ') + ' · ' + reasons[0], reasons),
-    )
-  else if (state) content.append(note(cap(state.replaceAll('_', ' '))))
+  if (reasons.length) {
+    const first = reasons[0].replace(/^One /, 'one ').replace(/\.$/, '')
+    const details = disclosure('Open items', reasons)
+    details.querySelector('summary').textContent = plural(reasons.length, 'open item')
+    content.append(box('review-state', note('Review incomplete: ' + first), details))
+  } else if (state) content.append(note(cap(state.replaceAll('_', ' '))))
   if (reviewed) content.append(breakdown())
   const next = el('ol')
   const step = (text, verb, fn) => next.append(el('li', text, '', action(verb, fn, 'link')))
@@ -211,7 +218,7 @@ function dashboard() {
   for (const [key, name] of Object.entries(groups)) {
     const list = rows.filter((r) => r.bucket === key)
     const heading = box('line', el('h3', name, '', el('span', list.length)))
-    const section = box('group', heading)
+    const section = box('group', heading, note(rules[key]))
     if (list.length && next.children.length < 3) {
       const descriptions = {
         safe: 'Review changes that qualify for batch apply.',
@@ -225,8 +232,10 @@ function dashboard() {
       )
     }
     const selected = new Set()
-    const batch = action('Review 0 fixes', () => approve([...selected], false), '', true)
-    if (key === 'safe' && list.length) heading.append(batch)
+    const hint = el('small', 'Select fixes to review')
+    const batch = action('', () => approve([...selected], false))
+    batch.hidden = true
+    if (key === 'safe' && list.length) heading.append(hint, batch)
     for (const row of list) {
       const wrap = box('row')
       if (key === 'safe') {
@@ -236,7 +245,8 @@ function dashboard() {
         check.onchange = () => {
           if (check.checked) selected.add(row)
           else selected.delete(row)
-          batch.disabled = !selected.size
+          hint.hidden = !!selected.size
+          batch.hidden = !selected.size
           batch.textContent = 'Review ' + plural(selected.size, 'fix').replace('fixs', 'fixes')
         }
         wrap.append(check)
@@ -244,7 +254,7 @@ function dashboard() {
       const button = action('', () => detail(row))
       button.append(
         severity(row),
-        el('span', row.title),
+        el('span', row.title, '', ...(row.patch?.applied ? [el('small', applied)] : [])),
         el('span', locationOf(row.location), 'path'),
         rail(row),
       )
@@ -275,19 +285,31 @@ function diff(patch) {
   let old = 0,
     current = 0,
     inHunk = false
+  let file, path, added, removed
   for (const text of patch.lines) {
+    if (text.startsWith('diff --git')) {
+      inHunk = false
+      path = text.replace(/^diff --git "?a\//, '').split(/"? "?b\//)[0]
+      added = removed = 0
+      file = el('div', path, 'file')
+      pre.append(file)
+      continue
+    }
     const hunk = text.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)/)
     if (hunk) {
       old = Number(hunk[1])
       current = Number(hunk[2])
       inHunk = true
     }
-    if (text.startsWith('diff --git')) inHunk = false
+    if (!inHunk) continue
     if (!inHunk || hunk || text.startsWith('\\')) {
       pre.append(el('div', text, 'file'))
       continue
     }
     const sign = text[0]
+    if (sign === '+') added++
+    if (sign === '-') removed++
+    if (file) file.textContent = path + '   +' + added + '  −' + removed
     pre.append(
       box(
         sign === '+' ? 'add' : sign === '-' ? 'remove' : '',
@@ -330,10 +352,11 @@ function detail(row) {
       ),
     )
   panel.append(el('h3', groups[row.bucket]))
-  for (const reason of row.reasons) panel.append(note(reason))
+  if (p?.applied) panel.append(note(applied))
+  for (const reason of row.reasons) if (!p?.applied || reason !== p.error) panel.append(note(reason))
   if (p) {
     panel.append(note(plural(p.files.length, 'file') + ' · ' + p.changes + ' changed lines'), diff(p))
-    if (p.error && !row.reasons.includes(p.error)) panel.append(note(p.error))
+    if (!p.applied && p.error && !row.reasons.includes(p.error)) panel.append(note(p.error))
     if (!report.origin) panel.append(note('A GitHub origin is required for a draft pull request.'))
     if (report.prError) panel.append(note(report.prError))
     if (!report.target) panel.append(note('Choose the checkout before exporting.'))
@@ -385,8 +408,14 @@ function detail(row) {
   panel.scrollTop = 0
   panel.querySelector('button').focus()
 }
-function approve(rows, pr) {
+async function approve(rows, pr) {
+  const paths = rows.flatMap((row) => row.patch.files.map((name) => name.toLowerCase()))
+  if (new Set(paths).size !== paths.length)
+    return message('Two selected fixes change the same file. Apply them one at a time.')
   const input = payload(rows)
+  const remote = pr
+    ? await request('draft_base', { run: input.run, target: input.target, origin: report.origin })
+    : {}
   const branch = 'omgs/fix-' + input.sha256s[0].slice(0, 12)
   const verb = pr ? 'Open draft PR' : 'Apply ' + plural(rows.length, 'fix').replace('fixs', 'fixes')
   const heading = el('h2', pr ? 'Open a draft pull request' : verb + ' locally')
@@ -397,7 +426,15 @@ function approve(rows, pr) {
     el(
       'p',
       pr
-        ? 'Push ' + branch + ' to ' + report.origin + '. Your checkout stays unchanged.'
+        ? 'Push ' +
+            branch +
+            ' to ' +
+            report.origin +
+            ' against ' +
+            remote.base +
+            ' (' +
+            remote.tip.slice(0, 8) +
+            '). Your checkout stays unchanged.'
         : 'Change these files in ' + input.target + '. Nothing will be committed or pushed.',
     ),
   )
@@ -409,6 +446,7 @@ function approve(rows, pr) {
     body = el('textarea')
   if (pr) {
     dialog.append(
+      note('Git hooks and commit signing are skipped.'),
       el(
         'p',
         'Visibility is unknown. If this repository is public, the pull request will be visible to everyone.',
@@ -425,6 +463,7 @@ function approve(rows, pr) {
       dialog.close()
       const result = await request(pr ? 'open_pull_request' : 'apply_patch', {
         ...input,
+        ...remote,
         branch,
         origin: report.origin || '',
         title: title.value,
