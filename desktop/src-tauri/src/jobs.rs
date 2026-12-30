@@ -103,7 +103,7 @@ impl Job {
     pub fn git(&self, dir: &Path, args: &[&str]) -> Result<String> {
         self.call(dir, "git", args)
     }
-    pub fn call(&self, dir: &Path, tool: &str, args: &[&str]) -> Result<String> {
+    pub fn command(&self, dir: &Path, tool: &str) -> Result<Command> {
         self.check()?;
         let mut dirs = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
             .collect::<Vec<_>>();
@@ -187,6 +187,10 @@ impl Job {
                 "core.attributesFile=",
             ]);
         }
+        Ok(cmd)
+    }
+    pub fn call(&self, dir: &Path, tool: &str, args: &[&str]) -> Result<String> {
+        let mut cmd = self.command(dir, tool)?;
         let output = tempfile::tempfile().map_err(err)?;
         cmd.stdout(output.try_clone().map_err(err)?).args(args);
         #[cfg(unix)]

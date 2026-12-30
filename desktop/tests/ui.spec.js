@@ -235,3 +235,10 @@ test('unreviewed and empty reports', async ({ page }) => {
   await expect(page.locator('summary').first()).toContainText('Data <img> incomplete')
   await expect(page.locator('img')).toHaveCount(0)
 })
+test('shows why a draft is unavailable', async ({ page }) => {
+  await page.evaluate(() => (report.prError = 'Install gh to continue.'))
+  await load(page)
+  await open(page)
+  await expect(page.getByText('Install gh to continue.')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Open GitHub PR' })).toBeDisabled()
+})

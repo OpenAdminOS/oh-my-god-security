@@ -78,7 +78,7 @@ function home() {
   closePanel()
   runs.value = ''
   const run = picker('Report folder', report?.run || '', 'Path to an existing run')
-  const target = picker('Git checkout (optional)', report?.target || '', 'Path to the matching repository')
+  const target = picker('Git checkout (optional)', '', 'Path to the matching repository')
   const submit = action('Load report', () => load(run.input.value, target.input.value), 'primary')
   const reason = note('')
   run.input.oninput = () => {
@@ -120,7 +120,10 @@ $('#open').onclick = home
 runs.onchange = () => (runs.value ? load(runs.value, '').catch(message) : home())
 async function load(run, target) {
   message('')
-  const result = await request('load_run', { run, target })
+  const result = await request('load_run', { run, target }).catch((error) => {
+    runs.value = main.querySelector('.content') ? report.run : ''
+    throw error
+  })
   report = result
   if (!Array.from(runs.options).some((o) => o.value === result.run))
     runs.add(new Option(result.run, result.run))
@@ -148,7 +151,7 @@ function breakdown() {
     legend = box('legend')
   const tip = el('small', 'Confirmed findings only')
   for (const key of levels) {
-    const count = report.counts[key],
+    const count = report.counts[key] ?? 0,
       text = cap(key) + ' ' + count
     const label = el('span', text, 'label ' + key)
     legend.append(label)
@@ -332,12 +335,13 @@ function detail(row) {
     panel.append(note(plural(p.files.length, 'file') + ' · ' + p.changes + ' changed lines'), diff(p))
     if (p.error && !row.reasons.includes(p.error)) panel.append(note(p.error))
     if (!report.origin) panel.append(note('A GitHub origin is required for a draft pull request.'))
+    if (report.prError) panel.append(note(report.prError))
     if (!report.target) panel.append(note('Choose the checkout before exporting.'))
     panel.append(
       box(
         'actions',
         action('Apply locally', () => approve([row], false), 'primary', p.error),
-        action('Open GitHub PR', () => approve([row], true), '', p.error || !report.origin),
+        action('Open GitHub PR', () => approve([row], true), '', p.error || !report.origin || report.prError),
         action(
           'Export patch',
           async () => {

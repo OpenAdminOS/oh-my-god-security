@@ -335,6 +335,7 @@ pub fn origin(job: &Job, target: &Path) -> Result<String> {
         .ok_or_else(|| "A GitHub origin is required.".into())
 }
 fn draft(job: &Job, r: &Request, p: &Patch) -> Result<Value> {
+    job.command(&r.target, "gh")?;
     let url = origin(job, &r.target)?;
     let branch = format!("omgs/fix-{}", &digest(p.text.as_bytes())[..12]);
     if r.origin != url || branch != r.branch || r.title.trim().is_empty() {

@@ -243,6 +243,10 @@ pub fn load(job: &Job, r: &Request) -> Result<Value> {
         data["run"] = json!(r.run);
         data["target"] = json!(r.target);
         data["origin"] = json!(patches::origin(job, &r.target).ok());
+        if data["origin"].is_string() {
+            data["prError"] = json!(job.command(&r.target, "gh").err());
+        }
+        job.check()?;
         Ok(data)
     })
 }
