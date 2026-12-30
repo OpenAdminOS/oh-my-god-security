@@ -308,6 +308,7 @@ fn recover_held(
     check: &impl Fn() -> std::io::Result<()>,
     mut after_validate: impl FnMut(),
 ) -> Result<Vec<String>, String> {
+    let deadline = crate::clone::Deadline::after(12000);
     let mut warnings = Vec::new();
     for name in fs::names_checked(held, check).map_err(|e| e.to_string())? {
         check().map_err(|e| e.to_string())?;
@@ -339,7 +340,7 @@ fn recover_held(
             after_validate();
             if name_text.starts_with("omgs-fix-") {
                 match reservation(&root) {
-                    Ok(bytes) => crate::remediation::workspace::recover(&path, &bytes)?,
+                    Ok(bytes) => crate::remediation::workspace::recover(&path, &bytes, deadline)?,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.to_string()),
                 }

@@ -8,6 +8,10 @@ use std::{
 };
 
 pub(super) fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+    git_until(root, args, clone::Deadline::after(60000))
+}
+
+fn git_until(root: &Path, args: &[&str], deadline: clone::Deadline) -> Result<String, String> {
     let exe = platform::which("git").ok_or("git unavailable")?;
     let mut cmd = clone::isolated_git(&exe, &[], None, false);
     for name in ["GIT_SSL_CAINFO", "GIT_SSL_CAPATH", "GIT_ASKPASS"] {
@@ -29,11 +33,15 @@ pub(super) fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     let cleanup = args.starts_with(&["worktree", "list"])
         || args.starts_with(&["worktree", "remove"])
         || args.starts_with(&["update-ref", "--no-deref", "-d"]);
-    execute_inner(cmd, !cleanup)
+    execute_inner(
+        cmd,
+        !cleanup,
+        deadline.left(60000).map_err(|_| "Git deadline exceeded")?,
+    )
 }
 
 pub(super) fn execute(cmd: std::process::Command) -> Result<String, String> {
-    execute_inner(cmd, true)
+    execute_inner(cmd, true, 60000)
 }
 
 fn command_detail(stderr: &str, mut tokens: Vec<String>) -> String {
@@ -62,7 +70,11 @@ fn command_errors_hide_tokens_before_truncation() {
     assert!(detail.len() <= 8192);
 }
 
-fn execute_inner(cmd: std::process::Command, check_signals: bool) -> Result<String, String> {
+fn execute_inner(
+    cmd: std::process::Command,
+    check_signals: bool,
+    wall_ms: u64,
+) -> Result<String, String> {
     let tokens: Vec<_> = cmd
         .get_envs()
         .filter_map(|(key, value)| {
@@ -74,7 +86,7 @@ fn execute_inner(cmd: std::process::Command, check_signals: bool) -> Result<Stri
     let r = supervise::run_inner(
         cmd,
         &supervise::Limits {
-            wall_ms: 60000,
+            wall_ms,
             cpu_secs: None,
             file_size_bytes: None,
             open_files: None,
@@ -357,7 +369,14 @@ impl Workspace {
                 &w.target,
                 &["worktree", "add", "--no-checkout", &path(&w.work), &branch],
             ) {
-                w.registered = registered(&w.target, &w.work, &branch, &w.head).unwrap_or(false);
+                w.registered = registered(
+                    &w.target,
+                    &w.work,
+                    &branch,
+                    &w.head,
+                    clone::Deadline::after(60000),
+                )
+                .unwrap_or(false);
                 return Err(format!("cannot create worktree: {e}"));
             }
             let file = w.work.join(".git");
@@ -591,16 +610,23 @@ struct Reservation {
     head: String,
 }
 
-fn common_id(target: &Path) -> Result<(u64, u64), String> {
-    let dir = git(
+fn common_id(target: &Path, deadline: clone::Deadline) -> Result<(u64, u64), String> {
+    let dir = git_until(
         target,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        deadline,
     )?;
     platform::directory_identity(Path::new(dir.trim_end())).map_err(io)
 }
 
-fn registered(target: &Path, work: &Path, branch: &str, head: &str) -> Result<bool, String> {
-    let list = git(target, &["worktree", "list", "--porcelain", "-z"])?;
+fn registered(
+    target: &Path,
+    work: &Path,
+    branch: &str,
+    head: &str,
+    deadline: clone::Deadline,
+) -> Result<bool, String> {
+    let list = git_until(target, &["worktree", "list", "--porcelain", "-z"], deadline)?;
     let expected = format!(
         "worktree {}\0HEAD {head}\0branch refs/heads/{branch}",
         path(work).replace('\\', "/")
@@ -626,7 +652,7 @@ impl Reservation {
         let r = Self {
             target: w.target.clone(),
             target_id: platform::directory_identity(&w.target).map_err(io)?,
-            common_id: common_id(&w.target)?,
+            common_id: common_id(&w.target, clone::Deadline::after(60000))?,
             work: w.work.clone(),
             branch: branch.into(),
             head: w.head.clone(),
@@ -646,7 +672,8 @@ impl Reservation {
             .into_owned())
     }
 
-    fn release(&self, root: &Path) -> Result<(), String> {
+    fn release(&self, root: &Path, deadline: clone::Deadline) -> Result<(), String> {
+        let git = |root: &Path, args: &[&str]| git_until(root, args, deadline);
         let target = &self.target;
         let work = root.join("payload/checkout");
         let marker = root
@@ -664,7 +691,7 @@ impl Reservation {
             || target.canonicalize().map_err(io)? != *target
             || platform::directory_identity(target).map_err(io)? != self.target_id
             || !target.join(".git").exists()
-            || common_id(target)? != self.common_id
+            || common_id(target, deadline)? != self.common_id
         {
             return Ok(());
         }
@@ -686,7 +713,7 @@ impl Reservation {
         {
             return Ok(());
         }
-        if registered(target, &work, &self.branch, &self.head)? {
+        if registered(target, &work, &self.branch, &self.head, deadline)? {
             if work.symlink_metadata().is_ok() {
                 fs::rename(
                     &work,
@@ -713,7 +740,18 @@ impl Reservation {
 }
 
 /// Called under the scratch owner lock, before removing a stale payload.
-pub(crate) fn recover(root: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn recover(root: &Path, bytes: &[u8], deadline: clone::Deadline) -> Result<(), String> {
     let record: Reservation = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    record.release(root)
+    record.release(root, deadline)
+}
+
+#[test]
+fn expired_recovery_budget_even_blocks_cleanup() {
+    assert!(git_until(
+        Path::new("."),
+        &["worktree", "list"],
+        clone::Deadline::after(0)
+    )
+    .unwrap_err()
+    .contains("deadline"));
 }
