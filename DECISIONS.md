@@ -21,7 +21,7 @@ Acceptance test for this directive: a new user goes from zero to a first proven 
 
 1. Users, revised after field testing: everyone who ships code with agents, served by one engine with persona modes rather than separate products. Builder mode serves product, script, and small tool authors reviewing their own work before shipping, with plain language intent questions, visual proof, and fix briefs their agent can act on. Inheritor mode serves AppSec, platform engineers, and maintainers auditing code they did not write, with full traces, SARIF, and coverage detail. Team mode serves larger products with gate or advisory CI behavior and base-branch policy. Persona modes change defaults, report depth, and budget profiles only. The evidence bar, proof tiers, and sandbox rules are identical for everyone.
 2. Cloudflare's security-audit-skill stays upstream and pinned. Attack class pack content is contributed back upstream where possible. OMGS owns only the deterministic layer upstream does not ship: the runner, scanners as sensors, finding identity across runs, sandbox proof execution, budgets, modes and the public benchmark.
-3. The OMGS CLI is deterministic and never calls a model. The user's agent does the reasoning locally, or a headless agent does it in CI under a tool allowlist the runner enforces. Schema validation, deduplication, identity, sensors, budgets, gates and proof execution are code, not prompts.
+3. Amended on 2026-12-30: the deterministic layer never calls a model. Reasoning comes from the user's agent, from a headless agent in CI under a tool allowlist the runner enforces, or from an optional internal orchestrator (`src/orchestrator.rs`) under the limits in "2026-12-30: internal orchestration, desktop app and hard target scope". Schema validation, deduplication, identity, sensors, budgets, gates and proof execution are code, not prompts.
 4. Gate mode and advisory mode both ship, and the user can switch between them. In gate mode only deterministic artifacts block a merge: a committed failing security test or a scanner rule. Model output never blocks. In advisory mode nothing blocks. The mode lives in committed policy loaded from the base branch under normal code owner review, never from a pull request head, so no change can switch off its own gate. A security test is gate-authorized only by the base policy registry after owner review; gate reruns its exact recipe contract against committed head files with a fresh nonce. Saved run findings, proof records and policy snapshots never authorize blocking.
 5. Proof is a tiered ladder, and a finding earns the tier it actually reached:
    - Level 0, traced: a complete source trace from input to sink. Candidate only, never confirmed. Traced findings must omit `proof_ref` and retain the trace in `evidence`.
@@ -88,13 +88,13 @@ If any control in the declared set cannot be enforced on the current platform, O
 
 Installation must work for agents first, because in practice an agent does the installing. The repository README is written so an agent can follow it end to end without human help, and the same instructions serve humans.
 
-Distribution decision, settled after the main lock and revised once: skill first. The primary install is the skill pack through the Skills CLI or an agent prompt, the same shape as the reference skill this project builds on. On first run the skill bootstraps the deterministic binary itself: a bundled per-platform install script downloads the matching signed release binary, verifies its SHA-256 against the release SHA256SUMS, and installs it without elevation into a per-user OMGS directory. Direct binary installation (GitHub Releases, later Homebrew and winget) remains the secondary path for humans and enterprises. There is no npm package for OMGS itself and no hosted service. Signing is mandatory from the first public release: Apple Developer ID with notarization on macOS and Windows code signing on Windows, with checksums and signatures published for every release asset. The CLI runs proofs only through the pinned Microsoft MXC executor for the platform. Release work in PR 5 will mirror the five Microsoft-signed executors (macOS arm64, Linux arm64 and x64, Windows arm64 and x64) as release assets, unmodified and pinned by SHA-256 with the MIT notice, so installing them will be part of installing OMGS without the 542 MB MXC release archive; the skill will explain both downloads before making them. This mirroring is planned for 0.1, not shipped in PR 1. A graphical setup wizard is a non goal for v0 and a deferred decision afterwards.
+Distribution decision, settled after the main lock and revised once: skill first. The primary install is the skill pack through the Skills CLI or an agent prompt, the same shape as the reference skill this project builds on. On first run the skill bootstraps the deterministic binary itself: a bundled per-platform install script downloads the matching signed release binary, verifies its SHA-256 against the release SHA256SUMS, and installs it without elevation into a per-user OMGS directory. Direct binary installation (GitHub Releases, later Homebrew and winget) remains the secondary path for humans and enterprises. There is no npm package for OMGS itself and no hosted service. Signing is mandatory from the first public release: Apple Developer ID with notarization on macOS and Windows code signing on Windows, with checksums and signatures published for every release asset. The CLI runs proofs only through the pinned Microsoft MXC executor for the platform. Release work in PR 5 will mirror the five Microsoft-signed executors (macOS arm64, Linux arm64 and x64, Windows arm64 and x64) as release assets, unmodified and pinned by SHA-256 with the MIT notice, so installing them will be part of installing OMGS without the 542 MB MXC release archive; the skill will explain both downloads before making them. This mirroring is planned for 0.1, not shipped in PR 1. A graphical setup wizard is a non goal for v0. An offline desktop app is allowed under the 2026-12-30 decision below.
 
 Three supported entry points, all zero config by default:
 
 1. Skill install, the primary path: the user installs the skill with one Skills CLI command or asks their agent to add it, then says "run an OMGS security review on this project". On first run the skill bootstraps the signed binary through its bundled install script, verifying the checksum, and the agent continues into the audit without further user steps.
 2. Human install: the user installs the signed binary and runs `omgs setup` once. Setup is a terminal wizard: it detects the installed coding agents, installs the skill pack into each, verifies the MXC backend enforces its policy, writes the default policy, and offers the gate or advisory choice. Every setup step also works through flags with no interaction, for agents and scripts.
-3. Skill install: the pack installs into any agent that supports skills, with a plain instruction file fallback for agents without a skill system. Model agnostic by construction, because OMGS never calls a model and holds no provider keys. Users keep the agent and subscription they already have.
+3. Skill install: the pack installs into any agent that supports skills, with a plain instruction file fallback for agents without a skill system. Model agnostic by construction, because this path never calls a model and holds no provider keys. Users keep the agent and subscription they already have.
 
 Defaults that protect the prime directive: no account, no telemetry, no OMGS server, no Docker requirement, no Node or other language runtime requirement, and sensible defaults for budget, profile and mode that the user can change later in the committed policy file. The audit command shows the budget and mode before spending anything and writes the report outside the tree.
 
@@ -110,7 +110,7 @@ Every run produces three views of the same verified records. `findings.json` and
 
 OMGS itself sends nothing anywhere. There is no OMGS server, no telemetry and no analytics, reports stay on the local machine outside the target tree, and target code inside the sandbox has no external network access, so the app under test cannot phone home during proof execution.
 
-Two flows do leave the computer, and public wording must never hide them. First, installation and updates download packages from their normal public sources. After installation, the deterministic checks can run offline against locally present tools and data. Second, the hunting and verification agents read the code, and that context goes to whichever model provider the user's chosen agent uses, exactly as it does in normal coding agent use. OMGS adds no new recipient, because the CLI never calls a model. A run is fully local only when the user pairs OMGS with a locally hosted model, with the quality tradeoffs that implies.
+Two flows do leave the computer, and public wording must never hide them. First, installation and updates download packages from their normal public sources. After installation, the deterministic checks can run offline against locally present tools and data. Second, the hunting and verification agents read the code, and that context goes to whichever model provider the user's chosen agent uses, exactly as it does in normal coding agent use. The deterministic CLI adds no new recipient, because it never calls a model. When the user chooses the internal orchestrator, scoped code goes only to the provider, model and location locked in that run's execution contract. A run is fully local only when the user pairs OMGS with a locally hosted model, with the quality tradeoffs that implies.
 
 Approved public wording: no OMGS cloud, no telemetry, your code goes only where your agent already sends it. The unqualified claim that nothing leaves the computer is not approved.
 
@@ -123,7 +123,8 @@ Done means: the one prompt flow works on the benchmark apps, every confirmed fin
 ## Non goals for v0
 
 - No auto fix pull requests. OMGS emits a fix brief with the proof test as the acceptance check.
-- No live or production targets, ever, in the open source project.
+- No live or production targets, ever, in the open source project. This includes scanning websites, remote hosts and URLs.
+- No web app and no hosted interface.
 - No coverage percentage or security score. Reports list what was not examined.
 - No community pack registry. A documented pack format in the repository is enough.
 - No second language until the first stack meets the benchmark bar.
@@ -362,3 +363,61 @@ absent and deletes private staging. Interruption follows the same cleanup path.
 An absent resource coalition after anchor exit is acceptable only for teardown:
 Darwin cannot reap a resource coalition while it still contains tasks. It never
 substitutes for the live sealed-anchor certificate used by a clean proof.
+
+## 2026-12-30: internal orchestration, desktop app and hard target scope
+
+This decision permits two additions and tightens target access. It does not
+claim that either addition has shipped.
+
+**Internal orchestrator.** A Rust module, `src/orchestrator.rs`, may call models
+to drive the review roles. It is optional; the skill path stays the primary path
+and needs no provider key. The orchestrator is a caller of the deterministic
+layer, not part of it. It may use only the provider, model and location locked
+in the run's execution contract, and it never switches them after a refusal.
+It reaches the target only through the scoped operations below and existing
+sandbox proofs. It gets no general shell and no raw filesystem or network tool.
+Model output never blocks a merge, confirms a finding without the existing
+proof and adjudication rules, or changes scope, policy or budget.
+
+**Desktop app.** An offline Tauri application may wrap the Rust core. It calls
+the same Rust functions and has no separate policy. It loads only bundled
+assets, opens no listening port, and has no remote content, telemetry, account
+or OMGS server. It is not a web app, and no hosted version is allowed.
+
+**Offline guarantee.** Targets are owned local clones of GitHub repositories,
+local folders and local executables only. OMGS never scans a website, live or
+production system, remote host or URL. Fetching a repository to create a local
+clone is a separate step, not a scan. Deterministic checks and proofs need no
+network. The one permitted orchestrator connection is to the model endpoint
+approved in the contract; with a locally hosted model, it stays on the machine.
+
+**Structured scope.** Execution contract version 2 replaces free-text `scope`
+and `exclusions` with one structured `scope`: a target (`git_repo`,
+`local_folder` or `local_executable`) with a canonical absolute path, plus
+explicit `include` and `exclude` rules of type `repo`, `path` or `file`. Access
+is denied unless an include rule matches, and an exclude rule always wins.
+Rules are literal relative paths, never globs. Links in a rule path, parent
+traversal and noncanonical spellings are refused. Version 1 contracts cannot
+be enforced, so they are refused and need a new authorized run.
+
+Initialization reads the target before a contract is locked. It therefore
+records the scope it used, which is the whole target unless `--scope` names a
+narrower one. The contract must carry the same scope. A linked fix inherits it.
+
+**Enforcement.** `src/policy.rs` owns the decision. Inventory, sensors, proof
+staging, proof validation, replay, mapping and handoff read the target through
+it. A link is followed only if its physical destination is also in scope. Under
+a contract, a link in scope that resolves outside it, or does not resolve, stops
+proof staging. The remedy is to exclude that link. Content outside the scope is
+never copied into a proof or sensor workspace.
+
+Git objects can contain excluded files, so a workspace receives `.git` only if
+the scope is the whole repository without exclusions, or a rule includes `.git`
+explicitly. Reading HEAD and refs to identify the source, and committed base
+policy, are separate narrow operations and expose no other content. Contracted
+Git targets must be standalone checkouts.
+
+Limits: hardlinks inside the scope can alias other content and remain disclosed
+rather than refused, because local clones and package managers create them. A
+process running as the same user can still change files during a run. Proofs of
+a `local_executable` are refused until their staging has its own decision.
