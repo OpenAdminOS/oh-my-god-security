@@ -233,7 +233,22 @@ fn delete_handle(file: &File) -> io::Result<()> {
         SetFileInformationByHandle(file.as_raw_handle(), 4, (&delete as *const u8).cast(), 1)
     } == 0
     {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        // Loose Git objects are read-only. FileDispositionInfoEx unlinks
+        // this name without changing permissions on any other hard link.
+        let flags: u32 = 1 | 0x10; // DELETE | IGNORE_READONLY_ATTRIBUTE
+        if error.kind() != io::ErrorKind::PermissionDenied
+            || unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    21,
+                    (&flags as *const u32).cast(),
+                    4,
+                )
+            } == 0
+        {
+            return Err(error);
+        }
     }
     Ok(())
 }

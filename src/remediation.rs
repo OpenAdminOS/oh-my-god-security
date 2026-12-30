@@ -2,6 +2,7 @@
 mod brief;
 mod risk;
 mod ship;
+pub mod workspace;
 
 use crate::{model::Finding, sensors::SensorsReport};
 pub use brief::FixBrief;

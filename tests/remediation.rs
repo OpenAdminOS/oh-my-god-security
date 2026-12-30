@@ -159,3 +159,108 @@ fn export_is_new_and_outside_target() {
     assert!(prompt.contains("failed check"));
     fs::remove_dir_all(dir).unwrap();
 }
+
+use omgs::remediation::workspace::Workspace;
+use std::path::Path;
+const ID: &str = "omgs-0123456789abcdef";
+fn git(p: &Path, args: &[&str]) -> String {
+    let output = omgs::clone::git(&omgs::platform::which("git").unwrap(), &[], None)
+        .current_dir(p)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{args:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn isolated_checkout_and_folder() {
+    let root = std::env::temp_dir().join(format!(
+        "fix test {}",
+        omgs::platform::random_nonce().unwrap()
+    ));
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "--template="]);
+    assert!(Workspace::new(&root, ID).is_err());
+    fs::write(root.join("a file"), "base\n").unwrap();
+    fs::write(root.join(".gitignore"), "ignored\n").unwrap();
+    fs::write(root.join(".gitattributes"), "* filter=local\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-m", "fixture"]);
+    fs::write(root.join("a file"), "staged\n").unwrap();
+    git(&root, &["add", "."]);
+    fs::write(root.join("a file"), "dirty\n").unwrap();
+    let index = fs::read(root.join(".git/index")).unwrap();
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    let marker = root.join("ran");
+    let script = format!(
+        "touch '{}'; cat",
+        omgs::platform::mxc_path(&marker).replace('\\', "/")
+    );
+    for key in ["filter.local.clean", "filter.local.smudge"] {
+        git(&root, &["config", key, &script]);
+    }
+    fs::create_dir(root.join(".git/hooks")).unwrap();
+    let hook = root.join(".git/hooks/post-checkout");
+    fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut w = Workspace::new(&root, ID).unwrap();
+    assert!(Workspace::new(&root, ID).is_err());
+    assert_eq!(
+        fs::read_to_string(w.path().join("a file")).unwrap(),
+        "base\n"
+    );
+    fs::write(w.path().join(".git"), "gitdir: bogus\n").unwrap();
+    fs::write(w.path().join("ignored"), "scratch").unwrap();
+    fs::write(w.path().join("a file"), "fixed\n").unwrap();
+    let c = w.capture().unwrap();
+    assert_eq!(c.files, ["a file"]);
+    assert!(c.patch.contains("+fixed"));
+    let paths = ["a file".into()].into();
+    c.check(&paths, &Default::default()).unwrap();
+    assert!(c.check(&paths, &paths).is_err());
+    assert!(c.check(&Default::default(), &Default::default()).is_err());
+    w.materialize(&c).unwrap();
+    assert!(!w.path().join("ignored").exists());
+    assert_eq!(c.patch, w.capture().unwrap().patch);
+    fs::write(w.path().join("a file"), b"\0binary").unwrap();
+    assert!(w
+        .capture()
+        .unwrap()
+        .check(&paths, &Default::default())
+        .is_err());
+    w.cleanup().unwrap();
+    assert!(!w.path().exists());
+    assert!(git(&root, &["branch", "--list", "omgs/*"]).is_empty());
+    assert_eq!(
+        git(&root, &["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        1
+    );
+    assert!(!marker.exists());
+    let sub = root.join("nested");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join(".gitignore"), "ignored\n").unwrap();
+    fs::write(sub.join("ignored"), "original\n").unwrap();
+    assert!(Workspace::new(&sub, ID).is_err());
+    let copy = Workspace::folder(&sub, ID).unwrap();
+    assert!(copy.capture().unwrap().patch.is_empty());
+    fs::write(copy.path().join("ignored"), "changed\n").unwrap();
+    assert_eq!(copy.capture().unwrap().files, ["ignored"]);
+    drop(copy);
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(fs::read_to_string(root.join("a file")).unwrap(), "dirty\n");
+    fs::remove_dir_all(root).unwrap();
+}

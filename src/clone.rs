@@ -264,13 +264,24 @@ fn kept(name: &str, windows: bool) -> bool {
 
 /// An isolated Git command for a review clone.
 pub fn git(git: &Path, carried: &[(String, Option<String>)], pin: Option<&str>) -> Command {
+    isolated_git(git, carried, pin, true)
+}
+
+pub(crate) fn isolated_git(
+    git: &Path,
+    carried: &[(String, Option<String>)],
+    pin: Option<&str>,
+    empty_attrs: bool,
+) -> Command {
     let mut c = host_git(git);
     c.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", null_device())
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .arg(format!("--attr-source={EMPTY_TREE}"));
+        .env("GIT_NO_REPLACE_OBJECTS", "1");
+    if empty_attrs {
+        c.arg(format!("--attr-source={EMPTY_TREE}"));
+    }
     for (key, value) in carried {
         c.arg("-c").arg(match value {
             Some(v) => format!("{key}={v}"),

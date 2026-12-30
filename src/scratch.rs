@@ -50,7 +50,7 @@ impl Scratch {
         kind: &str,
         check: impl FnOnce(&Path) -> Result<(), String>,
     ) -> Result<Self, String> {
-        if !["gate", "sensor"].contains(&kind) {
+        if !["gate", "sensor", "fix"].contains(&kind) {
             return Err("invalid scratch kind".into());
         }
         platform::check_private_dir(parent).map_err(|e| e.to_string())?;
@@ -189,10 +189,13 @@ fn name_for(root: &Path) -> Result<String, String> {
         .ok_or_else(|| "invalid scratch name".into())
 }
 fn valid_name(name: &str) -> bool {
-    ["omgs-gate-", "omgs-sensor-"].iter().any(|prefix| {
-        name.strip_prefix(prefix)
-            .is_some_and(|nonce| nonce.len() == 64 && nonce.bytes().all(|b| b.is_ascii_hexdigit()))
-    })
+    ["omgs-gate-", "omgs-sensor-", "omgs-fix-"]
+        .iter()
+        .any(|prefix| {
+            name.strip_prefix(prefix).is_some_and(|nonce| {
+                nonce.len() == 64 && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        })
 }
 fn validate_held(root: &File, name: &str) -> Result<(), String> {
     validate_held_checked(root, name, &|| Ok(()))
@@ -290,7 +293,10 @@ fn recover_held(
     for name in fs::names_checked(held, check).map_err(|e| e.to_string())? {
         check().map_err(|e| e.to_string())?;
         let name_text = name.to_string_lossy();
-        if !name_text.starts_with("omgs-gate-") && !name_text.starts_with("omgs-sensor-") {
+        if !["omgs-gate-", "omgs-sensor-", "omgs-fix-"]
+            .iter()
+            .any(|prefix| name_text.starts_with(prefix))
+        {
             continue;
         }
         let path = parent.join(&name);
