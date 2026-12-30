@@ -982,6 +982,7 @@ fn review_locked_second_write_rolls_back() {
     assert_eq!(fs::read(x.target.join("a")).unwrap(), b"original\n");
     assert_eq!(fs::read(z).unwrap(), b"second\n");
     assert!(error.contains("rolled back"), "{error}");
+    assert_eq!(fs::read_dir(&x.target).unwrap().count(), 2);
 }
 
 #[test]

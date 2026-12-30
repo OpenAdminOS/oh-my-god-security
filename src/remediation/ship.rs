@@ -289,6 +289,9 @@ impl Remediation {
         for name in self.files() {
             let rel = Path::new(name);
             let before = read_file(&self.target, rel)?;
+            if before.as_ref().is_some_and(|f| f.mode.readonly()) {
+                return Err(format!("read-only input: {}", rel.display()));
+            }
             for parent in rel.ancestors().skip(1) {
                 if !self.target.join(parent).exists() {
                     missing.insert(parent.to_owned());
@@ -319,32 +322,15 @@ impl Remediation {
             }
             plan.push((rel, before, after));
         }
-        let write = || -> Result<(), String> {
-            apply(&self.target, &[])?;
-            for (rel, _, after) in &plan {
-                if read_file(&self.target, rel)? != *after {
-                    return Err(format!("apply readback mismatch for {}", rel.display()));
-                }
-            }
-            apply(&self.target, &["--reverse", "--check"])?;
-            Ok(())
-        };
-        if let Err(e) = write() {
-            let mut failed = Vec::new();
-            for (rel, before, after) in plan.into_iter().rev() {
-                if restore(&self.target, rel, before, after).is_err() {
-                    failed.push(rel.display().to_string())
-                }
-            }
+        let result = install(&self.target, &plan, || {
+            apply(&self.target, &["--reverse", "--check"]).map(|_| ())
+        });
+        if result.is_err() {
             for parent in missing.iter().rev() {
                 let _ = fs::remove_dir(self.target.join(parent));
             }
-            return Err(if failed.is_empty() {
-                format!("apply failed; rolled back: {e}")
-            } else {
-                format!("apply failed; could not restore {}: {e}", failed.join(", "))
-            });
         }
+        result?;
         scratch.cleanup().map_err(applied)
     }
 
@@ -611,39 +597,129 @@ fn read_file(root: &Path, rel: &Path) -> Result<Option<SavedFile>, String> {
     }))
 }
 
+type Change<'a> = (&'a Path, Option<SavedFile>, Option<SavedFile>);
+
+fn install(
+    root: &Path,
+    plan: &[Change<'_>],
+    verify: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let check = || crate::supervise::check_interrupted().map_err(err);
+    // Reserve recovery data before changing anything, even if a later write
+    // fills the volume. Scratch recovery must never reclaim these originals.
+    let backup = platform::scratch_root().map_err(err)?.join(format!(
+        "restore-{}",
+        platform::random_nonce().map_err(err)?
+    ));
+    if paths::overlaps(root, &backup)? {
+        return Err("backup overlaps target".into());
+    }
+    platform::create_private_dir_new(&backup).map_err(err)?;
+    let mut written = 0;
+    let result = (|| {
+        for (rel, before, _) in plan {
+            check()?;
+            if let Some(file) = before {
+                let path = backup.join(rel);
+                fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
+                platform::write_private_new(&path, &file.bytes).map_err(err)?;
+            }
+        }
+        for (rel, before, after) in plan {
+            check()?;
+            replace(root, rel, before, after).map_err(|e| format!("{}: {e}", rel.display()))?;
+            written += 1;
+        }
+        for (rel, _, after) in plan {
+            if read_file(root, rel)? != *after {
+                return Err(format!("apply readback mismatch for {}", rel.display()));
+            }
+        }
+        verify()?;
+        check()
+    })();
+    if let Err(e) = result {
+        let mut failed = Vec::new();
+        for (rel, before, after) in plan[..written].iter().rev() {
+            if restore(root, rel, before, after).is_err() {
+                failed.push(rel.display().to_string());
+            }
+        }
+        if !failed.is_empty() {
+            return Err(format!(
+                "apply failed; could not restore {}: {e}; originals saved in {}",
+                failed.join(", "),
+                backup.display()
+            ));
+        }
+        let cleanup = fs::remove_dir_all(&backup)
+            .err()
+            .map(|e| format!("; remove {}: {e}", backup.display()))
+            .unwrap_or_default();
+        return Err(format!("apply failed; rolled back: {e}{cleanup}"));
+    }
+    fs::remove_dir_all(&backup).map_err(|e| applied(format!("remove {}: {e}", backup.display())))
+}
+
 fn restore(
     root: &Path,
     rel: &Path,
-    before: Option<SavedFile>,
-    after: Option<SavedFile>,
+    before: &Option<SavedFile>,
+    after: &Option<SavedFile>,
 ) -> Result<(), String> {
-    let current = read_file(root, rel)?;
-    if current == before {
+    if read_file(root, rel)? == *before {
         return Ok(());
     }
-    if let Some(c) = &current {
-        if !before.iter().chain(&after).any(|f| f.bytes == c.bytes) {
-            return Err("concurrent edit".into());
+    replace(root, rel, after, before)
+}
+
+fn replace(
+    root: &Path,
+    rel: &Path,
+    expected: &Option<SavedFile>,
+    desired: &Option<SavedFile>,
+) -> Result<(), String> {
+    let unchanged = || {
+        if read_file(root, rel)? != *expected {
+            return Err("concurrent edit".to_string());
+        }
+        Ok(())
+    };
+    unchanged()?;
+    if expected.iter().chain(desired).any(|f| f.mode.readonly()) {
+        return Err("read-only file".into());
+    }
+    let dest = root.join(rel);
+    let Some(file) = desired else {
+        return fs::remove_file(dest).map_err(err);
+    };
+    fs::create_dir_all(dest.parent().ok_or("missing parent")?).map_err(err)?;
+    let temp = dest.with_file_name(platform::random_nonce().map_err(err)?);
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut f = options
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(err)?;
+    let result = (|| {
+        f.write_all(&file.bytes).map_err(err)?;
+        f.set_permissions(file.mode.clone()).map_err(err)?;
+        f.sync_all().map_err(err)?;
+        drop(f);
+        unchanged()?;
+        fs::rename(&temp, &dest).map_err(err)
+    })();
+    if result.is_err() {
+        if let Err(e) = fs::remove_file(&temp) {
+            return Err(format!("remove temporary file {}: {e}", temp.display()));
         }
     }
-    let p = root.join(rel);
-    if let Some(file) = before {
-        let temp = p.with_file_name(platform::random_nonce().map_err(err)?);
-        let write = || {
-            file.save(&temp)?;
-            if read_file(root, rel)? != current {
-                return Err("concurrent edit".into());
-            }
-            fs::rename(&temp, &p).map_err(err)
-        };
-        let outcome = write();
-        if outcome.is_err() {
-            let _ = fs::remove_file(temp);
-        }
-        outcome
-    } else {
-        fs::remove_file(&p).map_err(err)
-    }
+    result
 }
 
 #[cfg(test)]
@@ -711,6 +787,20 @@ mod publication_tests {
 }
 
 #[test]
+fn restore_respects_concurrent_removal() {
+    let scratch = Scratch::create("fix").unwrap();
+    let root = scratch.path();
+    let rel = Path::new("file");
+    fs::write(root.join(rel), "dirty").unwrap();
+    let before = read_file(&root, rel).unwrap();
+    fs::write(root.join(rel), "fixed").unwrap();
+    let after = read_file(&root, rel).unwrap();
+    fs::remove_file(root.join(rel)).unwrap();
+    assert!(restore(&root, rel, &before, &after).is_err());
+    assert!(!root.join(rel).exists());
+}
+
+#[test]
 fn push_carries_only_transport_settings() {
     if std::env::var_os("OMGS_TEST_PUSH_CONFIG").is_none() {
         let scratch = Scratch::create("fix").unwrap();
@@ -732,4 +822,54 @@ fn push_carries_only_transport_settings() {
     assert!(has("http.proxy=http://proxy.invalid"));
     assert!(has("http.sslcainfo=fixture.pem"));
     assert!(!has("credential.helper=unwanted") && !has("credential.username=unwanted"));
+}
+
+#[test]
+fn rollback_preserves_dirty_original_when_concurrent_edit_blocks_restore() {
+    let scratch = Scratch::create("fix").unwrap();
+    let root = scratch.path();
+    let rel = Path::new("source");
+    let path = root.join(rel);
+    fs::write(&path, "fixed").unwrap();
+    let after = read_file(&root, rel).unwrap();
+    fs::write(&path, "dirty").unwrap();
+    let plan = [(rel, read_file(&root, rel).unwrap(), after)];
+    let error = install(&root, &plan, || {
+        assert_eq!(fs::read(&path).unwrap(), b"fixed");
+        fs::write(&path, "concurrent").unwrap();
+        Err("failed check".into())
+    })
+    .unwrap_err();
+    let backup = Path::new(error.split_once("originals saved in ").unwrap().1);
+    platform::check_private_dir(backup).unwrap();
+    assert_eq!(fs::read(backup.join(rel)).unwrap(), b"dirty");
+    assert_eq!(fs::read(path).unwrap(), b"concurrent");
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    fs::remove_dir_all(backup).unwrap();
+}
+
+#[test]
+fn later_conflict_rolls_back_creation_and_deletion() {
+    let scratch = Scratch::create("fix").unwrap();
+    let root = scratch.path();
+    let original = Path::new("nested/original");
+    let new = Path::new("nested/new");
+    let last = Path::new("last");
+    fs::create_dir(root.join("nested")).unwrap();
+    fs::write(root.join(original), "dirty").unwrap();
+    fs::write(root.join(last), "concurrent").unwrap();
+    let saved = || read_file(&root, original).unwrap();
+    let plan = [
+        (new, None, saved()),
+        (original, saved(), None),
+        (last, None, saved()),
+    ];
+    let error = install(&root, &plan, || panic!("unexpected verification")).unwrap_err();
+    assert!(
+        error.contains("last: concurrent edit") && error.contains("rolled back"),
+        "{error}"
+    );
+    assert_eq!(fs::read(root.join(original)).unwrap(), b"dirty");
+    assert_eq!(fs::read(root.join(last)).unwrap(), b"concurrent");
+    assert_eq!(fs::read_dir(root.join("nested")).unwrap().count(), 1);
 }

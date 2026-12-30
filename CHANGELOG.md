@@ -11,6 +11,11 @@
 - Added recovery for abandoned fix worktrees, rollback for failed local
   writes and isolated draft publication credentials. Refuse nested Git
   metadata and missing or relocated evidence during patch verification.
+- Recheck attributed findings with offline sensors on the isolated baseline
+  and each candidate. Missing coverage requires manual review.
+- Install rehearsed changes with per-file replacement and retain private
+  originals if rollback fails. Preserve Git proxy and CA configuration for
+  pushes and surface redacted publication errors.
 
 ### Review reliability
 

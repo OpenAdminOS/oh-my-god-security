@@ -40,21 +40,25 @@ run with its own approved revision and dispatch bindings for the contracted
 workflow, or export the handoff for manual review. Keep the original lock.
 
 `remediate_with_verifier` trusts the supplied verifier to authorize shipping.
-For an attributed sensor hit, use `ReportVerifier::new` with a trusted source of
-fresh reports for the provided checkout. It checks retained identities across
-line changes and refuses incomplete coverage, missing original files and
-matching issues newly reported elsewhere. The default verifier cannot
-certify a sensor finding without a report source.
+For an attributed sensor hit, the default verifier reruns the offline sensors
+on the isolated baseline and each candidate using disposable private storage.
+Use `ReportVerifier::new` to supply fresh reports for the provided checkout.
+Both paths check retained identities across line changes and refuse incomplete
+coverage, missing original files and matching issues newly reported elsewhere.
 
 Only `VerifiedFixed` results can be applied or published. Inspect the patch
 digest and files in the apply callback. Apply rehearses the patch on copies
-of affected files. A write or readback failure triggers rollback. Inspect
-any reported unrestored paths before retrying, especially after concurrent
-edits or storage failures. Publication also requires confirming
+of affected files and installs synced temporary siblings by rename.
+Read-only inputs are refused. Failed writes, interrupted operations and failed
+checks trigger reverse-order rollback. If restoration fails, inspect the
+reported private backup directory for original bytes before retrying.
+Remove that directory after recovery. Publication also requires confirming
 the GitHub repository, visibility, branches and draft text. The local HEAD
 must already be contained in the selected remote base. Push uses only the
 GitHub CLI credential helper with the same authentication environment as
-draft creation. A local retention failure reports the pushed commit.
+draft creation. Push keeps system and global proxy and CA settings.
+Publication errors include bounded, redacted diagnostics. A local retention
+failure reports the pushed commit.
 After retention the branch survives even if draft creation fails. `Remediation::export`
 includes status and diagnostics and uses the validated handoff when the run
 contains findings. The exported patch may contain sensitive text.
