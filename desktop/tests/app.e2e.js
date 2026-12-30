@@ -1,0 +1,86 @@
+import { spawn } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { createServer } from 'node:net'
+import { once } from 'node:events'
+import { setTimeout as delay } from 'node:timers/promises'
+import assert from 'node:assert/strict'
+import { fixture } from './fixture.js'
+
+async function port() {
+  const server = createServer().listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const value = server.address().port
+  await new Promise((done) => server.close(done))
+  return value
+}
+const root = mkdtempSync(join(tmpdir(), 'omgs-app-'))
+const web = await port()
+let native = await port()
+while (native === web) native = await port()
+const driver = spawn('tauri-driver', ['--port', String(web), '--native-port', String(native)], {
+  detached: true,
+  stdio: 'inherit',
+  env: { ...process.env, OMGS_HOME: root, XDG_DATA_HOME: root, XDG_CONFIG_HOME: root, XDG_CACHE_HOME: root },
+})
+let session
+async function call(path, body, method = 'POST') {
+  const response = await fetch('http://127.0.0.1:' + web + path, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15000),
+  })
+  const { value } = await response.json()
+  if (!response.ok) throw Error(value.message)
+  return value
+}
+async function waitFor(fn) {
+  for (let i = 0; i < 150; i++) {
+    if (await fn()) return
+    await delay(100)
+  }
+  throw Error('The expected app state did not appear.')
+}
+const js = (script, ...args) => call('/session/' + session + '/execute/sync', { script, args })
+try {
+  const { target, run } = fixture(root, 24)
+  await waitFor(() =>
+    call('/status', undefined, 'GET').then(
+      () => true,
+      () => false,
+    ),
+  )
+  const application = resolve(process.env.CARGO_TARGET_DIR || 'src-tauri/target', 'debug/omgs-desktop')
+  session = (await call('/session', { capabilities: { alwaysMatch: { 'tauri:options': { application } } } }))
+    .sessionId
+  await waitFor(() => js('return document.querySelectorAll("option").length > 1'))
+  await js(
+    `const fields=document.querySelectorAll('input')
+    fields[0].value=arguments[0]; fields[1].value=arguments[1]
+    fields[0].dispatchEvent(new Event('input'))
+    document.querySelector('.primary').click()`,
+    run,
+    target,
+  )
+  await waitFor(() => js('return !document.querySelector("#stop").hidden'))
+  await js('document.querySelector("#stop").click()')
+  await waitFor(() => js('return document.querySelector("#message").textContent.includes("Stopped")'))
+  await js('document.querySelector(".primary").click()')
+  await waitFor(() => js('return !!document.querySelector(".row button")'))
+  await js('document.querySelector(".row button").click()')
+  await js('document.querySelector("aside .primary").click()')
+  assert.equal(await js('return document.activeElement.textContent'), 'Cancel')
+  await js('document.querySelector("dialog .primary").click()')
+  await waitFor(() => js('return document.querySelector("#message").textContent.includes("Applied locally")'))
+  assert.equal(readFileSync(join(target, 'note0'), 'utf8'), 'new\n')
+  assert.equal(readFileSync(join(target, 'note1'), 'utf8'), 'old\n')
+} finally {
+  if (session) await call('/session/' + session, undefined, 'DELETE').catch(() => {})
+  if (driver.pid)
+    try {
+      process.kill(-driver.pid, 'SIGTERM')
+    } catch {}
+  rmSync(root, { recursive: true, force: true })
+}
