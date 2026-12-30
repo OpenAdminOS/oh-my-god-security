@@ -26,10 +26,10 @@ if [ "$(uname)" = Darwin ]; then
   sh tests/quit.macos.sh
 fi
 if [ "$(uname)" = Linux ] && command -v xvfb-run >/dev/null &&
-   command -v tauri-driver >/dev/null && command -v WebKitWebDriver >/dev/null; then
+   command -v dbus-run-session >/dev/null && command -v tauri-driver >/dev/null && command -v WebKitWebDriver >/dev/null; then
   xvfb-run -a node tests/app.e2e.js
 else
-  echo 'Skipped native WebDriver test. Requires Linux, xvfb-run, tauri-driver and WebKitWebDriver.'
+  echo 'Skipped native WebDriver test. Requires Linux, xvfb-run, dbus-run-session, tauri-driver and WebKitWebDriver.'
 fi
 cd ..
 cargo clippy --all-targets --locked -- -D warnings

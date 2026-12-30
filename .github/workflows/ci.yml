@@ -271,7 +271,7 @@ jobs:
         run: |
           set -euo pipefail
           export OMGS_HOME="$RUNNER_TEMP/desktop-data" OMGS_SHOTS="$RUNNER_TEMP/shots"
-          sudo apt-get install -y xvfb xauth webkit2gtk-driver
+          sudo apt-get install -y xvfb xauth webkit2gtk-driver dbus
           npx playwright install --with-deps chromium
           npm test
           python3 -B ../packaging/test_verify_draft.py
