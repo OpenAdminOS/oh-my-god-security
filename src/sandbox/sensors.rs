@@ -32,7 +32,17 @@ fn quote(arg: &str) -> Result<String, String> {
     }
 }
 
-pub fn run_sensor(mut req: SensorRequest<'_>) -> Result<(String, i32, Vec<String>), String> {
+pub fn run_sensor(req: SensorRequest<'_>) -> Result<(String, i32, Vec<String>), String> {
+    let scope = Scope::whole(req.target)?;
+    run_scoped_sensor(&scope, req)
+}
+pub(crate) fn run_scoped_sensor(
+    scope: &Scope,
+    mut req: SensorRequest<'_>,
+) -> Result<(String, i32, Vec<String>), String> {
+    if scope.contracted() && overlaps_system(scope.target()) {
+        return Err("readable sandbox root overlaps contracted target".into());
+    }
     crate::scratch::recover()?;
     let located =
         locate_executor().map_err(|_| "pinned MXC unavailable; sensor not run".to_string())?;
@@ -46,7 +56,7 @@ pub fn run_sensor(mut req: SensorRequest<'_>) -> Result<(String, i32, Vec<String
     let runtime = scanner_runtime_roots(&executable, req.semgrep)?;
     let mut readonly = runtime.roots;
     if let Some(python) = runtime.python {
-        let python_grants = python_runtime_grants(&req, &python)?;
+        let python_grants = python_runtime_grants(scope, &req, &python)?;
         let sites: Vec<_> = python_grants
             .iter()
             .filter(|p| p.file_name().is_some_and(|n| n == "site-packages"))
@@ -85,7 +95,7 @@ pub fn run_sensor(mut req: SensorRequest<'_>) -> Result<(String, i32, Vec<String
     })?;
     let root = scratch.path();
     req.readonly = readonly;
-    let result = run_in_scratch(req, &located, &root, list_parents, &nonce, &mut gaps);
+    let result = run_in_scratch(scope, req, &located, &root, list_parents, &nonce, &mut gaps);
     if scratch.cleanup().is_err() {
         return Err("private sensor scratch cleanup failed; raw scanner data may remain in the OMGS data directory".into());
     }
@@ -100,6 +110,7 @@ pub fn run_sensor(mut req: SensorRequest<'_>) -> Result<(String, i32, Vec<String
 }
 
 fn run_in_scratch(
+    scope: &Scope,
     req: SensorRequest<'_>,
     located: &Located,
     root: &Path,
@@ -126,7 +137,7 @@ fn run_in_scratch(
         semgrep: req.semgrep,
         ..Default::default()
     };
-    copy_input(req.target, Path::new(""), &target, &mut budget)?;
+    copy_input(scope, Path::new(""), &target, &mut budget)?;
     if budget.skipped > 0 {
         gaps.push(format!("{} input entries/subtrees skipped; {} manifest records omitted (16 MiB/file, 64 MiB total, 10000 staged files, 100000 enumerated entries, 64 directory levels)", budget.skipped, budget.skipped.saturating_sub(budget.manifest.len())));
         for record in &budget.manifest {
@@ -415,15 +426,15 @@ impl InputBudget {
     }
 }
 fn copy_input(
-    root: &Path,
+    scope: &Scope,
     rel: &Path,
     dest: &Path,
     budget: &mut InputBudget,
 ) -> Result<(), String> {
     let mut files = Vec::new();
-    inventory_input(root, rel, budget, &mut files)?;
+    inventory_input(scope, rel, budget, &mut files)?;
     files.sort_by_key(|(path, _)| {
-        let class = crate::paths::classify_file(root, path);
+        let class = scope.classify(path);
         (
             class != crate::paths::Class::Code,
             !crate::paths::is_source(&crate::paths::display(path)),
@@ -445,7 +456,7 @@ fn copy_input(
             budget.skip(&path, reason);
             continue;
         }
-        match platform::read_bounded_in(root, &path, (16 << 20).min((64 << 20) - budget.bytes)) {
+        match scope.inventory(&path, (16 << 20).min((64 << 20) - budget.bytes)) {
             Ok(bytes) => {
                 if bytes.len() > crate::sensors::SEMGREP_MAX_TARGET_BYTES {
                     budget.semgrep_oversized += 1;
@@ -470,7 +481,7 @@ fn copy_input(
     Ok(())
 }
 fn inventory_input(
-    root: &Path,
+    scope: &Scope,
     rel: &Path,
     budget: &mut InputBudget,
     files: &mut Vec<(PathBuf, u64)>,
@@ -484,7 +495,15 @@ fn inventory_input(
         budget.skip(rel, "enumeration limit; subtree unenumerated");
         return Ok(());
     }
-    let entries = match std::fs::read_dir(root.join(rel)) {
+    if scope.executable() {
+        let meta = std::fs::symlink_metadata(scope.target()).map_err(|e| e.to_string())?;
+        files.push((
+            scope.target().strip_prefix(scope.root()).unwrap().into(),
+            meta.len(),
+        ));
+        return Ok(());
+    }
+    let entries = match scope.directory(&scope.root().join(rel)) {
         Ok(entries) => entries,
         Err(_) => {
             budget.skip(rel, "unreadable directory; subtree unenumerated");
@@ -506,6 +525,10 @@ fn inventory_input(
             continue;
         };
         let path = rel.join(entry.file_name());
+        if !scope.visits(&path) {
+            budget.skip(&path, "outside target scope");
+            continue;
+        }
         let meta = match std::fs::symlink_metadata(entry.path()) {
             Ok(meta) => meta,
             Err(_) => {
@@ -545,7 +568,7 @@ fn inventory_input(
         )
     });
     for dir in dirs {
-        inventory_input(root, &dir, budget, files)?;
+        inventory_input(scope, &dir, budget, files)?;
     }
     Ok(())
 }
@@ -643,6 +666,7 @@ fn read_venv_config(prefix: &Path) -> Result<Vec<u8>, String> {
 }
 
 fn python_runtime_grants(
+    scope: &Scope,
     req: &SensorRequest<'_>,
     python: &PythonRuntime,
 ) -> Result<Vec<PathBuf>, String> {
@@ -661,25 +685,28 @@ fn python_runtime_grants(
         read_venv_config(prefix)?;
     }
     let readonly = python.venv.iter().map(|p| p.join("pyvenv.cfg")).collect();
-    let discovered = run_sensor(SensorRequest {
-        executable: &python.interpreter,
-        args: vec![
-            "-I".into(),
-            "-S".into(),
-            "-c".into(),
-            DISCOVER.into(),
-            mxc_path(&home),
-            mxc_path(&appdata),
-        ],
-        target: req.target,
-        artifacts: req.artifacts,
-        readonly,
-        env: Vec::new(),
-        ignore_files: &[],
-        limits: req.limits.clone(),
-        semgrep: false,
-        config: "",
-    });
+    let discovered = run_scoped_sensor(
+        scope,
+        SensorRequest {
+            executable: &python.interpreter,
+            args: vec![
+                "-I".into(),
+                "-S".into(),
+                "-c".into(),
+                DISCOVER.into(),
+                mxc_path(&home),
+                mxc_path(&appdata),
+            ],
+            target: req.target,
+            artifacts: req.artifacts,
+            readonly,
+            env: Vec::new(),
+            ignore_files: &[],
+            limits: req.limits.clone(),
+            semgrep: false,
+            config: "",
+        },
+    );
     let (output, code, _) = discovered.map_err(|_| {
         "Python runtime not proven: file-only MXC introspection failed; sensor not run"
     })?;
@@ -1051,7 +1078,13 @@ mod bounded_input_tests {
             staged: 9999,
             ..Default::default()
         };
-        copy_input(&input, Path::new(""), &dest, &mut budget).unwrap();
+        copy_input(
+            &Scope::whole(&input).unwrap(),
+            Path::new(""),
+            &dest,
+            &mut budget,
+        )
+        .unwrap();
         assert!(dest.join("public/z.ts").is_file());
         assert!(!dest.join("public/a.png").exists());
         let skipped: serde_json::Value = serde_json::from_str(&budget.manifest[0]).unwrap();
@@ -1066,7 +1099,13 @@ mod bounded_input_tests {
             entries: 100000,
             ..Default::default()
         };
-        inventory_input(&input, Path::new("public"), &mut full, &mut Vec::new()).unwrap();
+        inventory_input(
+            &Scope::whole(&input).unwrap(),
+            Path::new("public"),
+            &mut full,
+            &mut Vec::new(),
+        )
+        .unwrap();
         assert!(full.manifest[0].contains("subtree unenumerated"));
         assert!(full.manifest[0].contains("public"));
     }
@@ -1083,7 +1122,7 @@ mod bounded_input_tests {
         std::os::unix::fs::symlink("/never/read", root.join("input/link")).unwrap();
         let mut budget = InputBudget::default();
         copy_input(
-            &root.join("input"),
+            &Scope::whole(&root.join("input")).unwrap(),
             Path::new(""),
             &root.join("dest"),
             &mut budget,
@@ -1117,7 +1156,13 @@ mod semgrep_input_tests {
             semgrep: true,
             ..Default::default()
         };
-        copy_input(&input, Path::new(""), &dest, &mut budget).unwrap();
+        copy_input(
+            &Scope::whole(&input).unwrap(),
+            Path::new(""),
+            &dest,
+            &mut budget,
+        )
+        .unwrap();
         assert!(dest.join("large.ts").is_file());
         assert_eq!(budget.skipped, 1);
         assert_eq!(budget.semgrep_oversized, 1);
@@ -1125,4 +1170,77 @@ mod semgrep_input_tests {
         assert!(budget.manifest[0].contains("Semgrep target byte limit"));
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn scope_filters_sensor_and_proof_copies_before_descent() {
+    use crate::proof_inputs::{manifest, scoped_manifest, Selection};
+    use std::fs;
+    let d = crate::platform::temp_root()
+        .unwrap()
+        .join(platform::random_nonce().unwrap());
+    let root = d.join("input");
+    fs::create_dir_all(root.join("src/private")).unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    fs::create_dir(root.join(".git")).unwrap();
+    fs::create_dir(root.join("src/.git")).unwrap();
+    for p in [
+        "src/private/hidden",
+        ".git/objects",
+        "src/.git/object",
+        "src/open",
+        "other",
+    ] {
+        fs::write(root.join(p), p).unwrap()
+    }
+    fs::hard_link(root.join("other"), root.join("src/alias")).unwrap();
+    let whole = Scope::whole(&root).unwrap();
+    let all = manifest(&root, None).unwrap();
+    assert_eq!(all, scoped_manifest(&whole, None).unwrap());
+    let mut spec = whole.spec().clone();
+    spec.include = vec![crate::contract::Rule::Path { path: "src".into() }];
+    spec.exclude = vec![crate::contract::Rule::Path {
+        path: "src/private".into(),
+    }];
+    let scope = Scope::pin(&root, spec).unwrap();
+    assert!(scope.inventory(Path::new("src/alias"), 64).is_err());
+    assert!(scope.read("src/alias").is_err());
+    assert_eq!(
+        scope.hash("src/alias").unwrap(),
+        crate::sha256::digest(b"other")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root.join("src/private"), fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let sensor = d.join("sensor");
+    let proof = d.join("proof");
+    let selected = d.join("selected");
+    copy_input(&scope, Path::new(""), &sensor, &mut InputBudget::default()).unwrap();
+    super::copy_scoped(&scope, &proof).unwrap();
+    let selection = Selection {
+        version: 1,
+        paths: vec!["src".into()],
+    };
+    super::copy_selection(&scope, &selected, &selection).unwrap();
+    for dest in [&proof, &sensor, &selected] {
+        assert_eq!(fs::read(dest.join("src/open")).unwrap(), b"src/open");
+        for p in ["src/private", ".git", "src/.git", "other"] {
+            assert!(!dest.join(p).exists())
+        }
+    }
+    assert!(!sensor.join("src/alias").exists());
+    assert_eq!(fs::read(proof.join("src/alias")).unwrap(), b"other");
+    assert_eq!(
+        scoped_manifest(&scope, None).unwrap(),
+        manifest(&proof, None).unwrap()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root.join("src/private"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::remove_dir_all(d).unwrap()
 }

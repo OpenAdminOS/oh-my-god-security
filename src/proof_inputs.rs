@@ -67,6 +67,10 @@ pub(crate) fn check_staging() -> Result<(), String> {
 pub(crate) fn admitted_file(path: &Path) -> Result<AdmittedFile, String> {
     check_staging()?;
     let file = crate::platform::open_regular(path).map_err(|e| e.to_string())?;
+    admit(file)
+}
+pub(crate) fn admit(file: std::fs::File) -> Result<AdmittedFile, String> {
+    check_staging()?;
     let size = file.metadata().map_err(|e| e.to_string())?.len();
     STAGING.with(|state| {
         if let Some((_, used)) = state.borrow_mut().as_mut() {
@@ -123,9 +127,8 @@ impl std::io::Read for AdmittedFile {
         Ok(n)
     }
 }
-pub(crate) fn read_index(path: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn read_index(mut file: AdmittedFile) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let mut file = admitted_file(path)?;
     if file.size > MAX_INDEX_BYTES {
         return Err("Git index exceeds byte limit".into());
     }
@@ -148,10 +151,8 @@ pub fn read_draft(path: &Path) -> Result<(Vec<u8>, std::fs::Permissions), String
     Ok((bytes, permissions))
 }
 
-/// Hash a source through size admission and preparation deadline checks.
-pub fn hash_file(path: &Path) -> Result<String, String> {
+pub(crate) fn hash(mut file: AdmittedFile) -> Result<String, String> {
     use std::io::Read;
-    let mut file = admitted_file(path)?;
     let mut hash = crate::sha256::Sha256::new();
     let mut buf = [0u8; 65536];
     loop {
@@ -239,7 +240,7 @@ pub struct Entry {
 pub struct Manifest {
     pub selection: Option<Selection>,
     pub count: usize,
-    root: std::path::PathBuf,
+    scope: Option<crate::policy::Scope>,
     sha256: String,
     retained: Option<(std::path::PathBuf, std::path::PathBuf)>,
 }
@@ -306,9 +307,10 @@ impl Manifest {
             },
         )?;
         let mut count = 0;
+        let scope = self.scope.as_ref().ok_or("missing source scope")?;
         walk(
-            &self.root,
-            &self.root,
+            scope,
+            scope.root(),
             self.selection.as_ref(),
             &mut count,
             &mut |entry| line(&mut writer, &entry),
@@ -344,9 +346,13 @@ impl Manifest {
                 .map_err(std::io::Error::other)?;
             let mut difference = None;
             let mut count = 0;
+            let scope = other
+                .scope
+                .as_ref()
+                .ok_or_else(|| std::io::Error::other("missing source scope"))?;
             let comparison = walk(
-                &other.root,
-                &other.root,
+                scope,
+                scope.root(),
                 other.selection.as_ref(),
                 &mut count,
                 &mut |entry| {
@@ -534,8 +540,14 @@ pub fn permissions(mode: u32, current: std::fs::Permissions) -> std::fs::Permiss
 /// Hash normalized index bytes as well as all other Git state. The same index
 /// normalization is applied while freshly staging the disposable workspace.
 pub fn manifest(root: &Path, selection: Option<Selection>) -> Result<Manifest, String> {
+    scoped_manifest(&crate::policy::Scope::whole(root)?, selection)
+}
+pub fn scoped_manifest(
+    scope: &crate::policy::Scope,
+    selection: Option<Selection>,
+) -> Result<Manifest, String> {
     let _budget = StagingGuard::begin();
-    let mut manifest = descriptor(root, selection)?;
+    let mut manifest = descriptor(scope, selection)?;
     manifest.sha256 = manifest.stream(std::io::sink())?;
     Ok(manifest)
 }
@@ -547,7 +559,7 @@ pub fn manifest_to(
     path: &Path,
 ) -> Result<Manifest, String> {
     let _budget = StagingGuard::begin();
-    let mut manifest = descriptor(root, selection)?;
+    let mut manifest = descriptor(&crate::policy::Scope::whole(root)?, selection)?;
     let mut digest = String::new();
     crate::runmeta::write_atomic_stream(path, None, |file| {
         digest = manifest
@@ -560,18 +572,21 @@ pub fn manifest_to(
     Ok(manifest)
 }
 
-fn descriptor(root: &Path, selection: Option<Selection>) -> Result<Manifest, String> {
+fn descriptor(
+    scope: &crate::policy::Scope,
+    selection: Option<Selection>,
+) -> Result<Manifest, String> {
     if let Some(s) = &selection {
         s.validate()?;
-        verify_selection(root, s)?;
+        verify_scoped(scope, s)?;
     }
     let mut count = 0;
     // Count first so the canonical header precedes entries. No content is retained.
-    count_paths(root, root, selection.as_ref(), &mut count)?;
+    count_paths(scope, scope.root(), selection.as_ref(), &mut count)?;
     Ok(Manifest {
         selection,
         count,
-        root: root.into(),
+        scope: Some(scope.clone()),
         sha256: String::new(),
         retained: None,
     })
@@ -580,6 +595,24 @@ fn descriptor(root: &Path, selection: Option<Selection>) -> Result<Manifest, Str
 /// Require the literal directory-entry spelling, never a filesystem alias.
 /// Also used on the completed workspace: every selected component must occur
 /// exactly once, and none may have become a link during materialization.
+pub(crate) fn verify_scoped(
+    scope: &crate::policy::Scope,
+    selection: &Selection,
+) -> Result<(), String> {
+    for path in &selection.paths {
+        scope.require(path)?;
+    }
+    check_paths_in(
+        Some(scope),
+        scope.root(),
+        &selection
+            .paths
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        false,
+    )
+}
 pub(crate) fn verify_selection(root: &Path, selection: &Selection) -> Result<(), String> {
     check_paths(
         root,
@@ -594,6 +627,14 @@ pub(crate) fn verify_selection(root: &Path, selection: &Selection) -> Result<(),
 
 /// Group requested components by parent, retaining only requested names.
 pub(crate) fn check_paths(root: &Path, paths: &[&str], harness: bool) -> Result<(), String> {
+    check_paths_in(None, root, paths, harness)
+}
+pub(crate) fn check_paths_in(
+    scope: Option<&crate::policy::Scope>,
+    root: &Path,
+    paths: &[&str],
+    harness: bool,
+) -> Result<(), String> {
     use std::collections::{BTreeMap, BTreeSet};
     let mut parents: BTreeMap<String, BTreeMap<String, bool>> = BTreeMap::new();
     for path in paths {
@@ -620,6 +661,11 @@ pub(crate) fn check_paths(root: &Path, paths: &[&str], harness: bool) -> Result<
         {
             continue;
         }
+        // Draft destinations outside the allow-list already had a metadata-only
+        // collision check. Do not enumerate omitted parents for sibling aliases.
+        if harness && scope.is_some_and(|s| !s.visits(Path::new(&parent))) {
+            continue;
+        }
         let dir = root.join(&parent);
         let lookup: BTreeMap<_, _> = wanted
             .iter()
@@ -637,7 +683,11 @@ pub(crate) fn check_paths(root: &Path, paths: &[&str], harness: bool) -> Result<
         let mut found = BTreeSet::new();
         #[cfg(test)]
         ENUMERATIONS.with(|n| n.set(n.get() + 1));
-        for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
+        let entries = match scope {
+            Some(s) => s.directory(&dir)?,
+            None => std::fs::read_dir(&dir).map_err(|e| e.to_string())?,
+        };
+        for entry in entries {
             check_staging()?;
             admit_entry(&mut scanned)?;
             let entry = entry.map_err(|e| e.to_string())?;
@@ -713,25 +763,32 @@ pub(crate) fn children(
     dir: &Path,
     mut visit: impl FnMut(std::fs::DirEntry) -> Result<(), String>,
 ) -> Result<(), String> {
-    sorted_children(dir, &mut 0, |_| true, |entry, _| visit(entry))
+    sorted_children(
+        std::fs::read_dir(dir).map_err(|e| e.to_string())?,
+        dir,
+        &mut 0,
+        |_| true,
+        |entry, _| visit(entry),
+    )
 }
 
 /// Charge every enumerated sibling, including omitted scoped inputs, to the
 /// shared traversal budget before retaining or sorting selected candidates.
 pub(crate) fn children_selected(
-    root: &Path,
+    scope: &crate::policy::Scope,
     dir: &Path,
     selection: Option<&Selection>,
     count: &mut usize,
     visit: impl FnMut(std::fs::DirEntry, &mut usize) -> Result<(), String>,
 ) -> Result<(), String> {
     let prefix = dir
-        .strip_prefix(root)
+        .strip_prefix(scope.root())
         .map_err(|e| e.to_string())?
         .to_str()
         .ok_or("execution input paths must be UTF-8")?
         .replace(std::path::MAIN_SEPARATOR, "/");
     sorted_children(
+        scope.directory(dir)?,
         dir,
         count,
         |name| {
@@ -740,32 +797,32 @@ pub(crate) fn children_selected(
             } else {
                 format!("{prefix}/{name}")
             };
-            selection.is_none_or(|s| {
-                relative == ".git"
-                    || relative.starts_with(".git/")
-                    || s.paths.iter().any(|p| overlaps(p, &relative))
-            })
+            scope.visits(Path::new(&relative))
+                && selection.is_none_or(|s| {
+                    relative == ".git"
+                        || relative.starts_with(".git/")
+                        || s.paths.iter().any(|p| overlaps(p, &relative))
+                })
         },
         visit,
     )
 }
 
 fn sorted_children(
+    entries: std::fs::ReadDir,
     dir: &Path,
     count: &mut usize,
     include: impl FnMut(&str) -> bool,
     mut visit: impl FnMut(std::fs::DirEntry, &mut usize) -> Result<(), String>,
 ) -> Result<(), String> {
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| e.to_string())?
-        .map(|entry| {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| "execution input paths must be UTF-8")?;
-            Ok((name, entry))
-        });
+    let entries = entries.map(|entry| {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "execution input paths must be UTF-8")?;
+        Ok((name, entry))
+    });
     for (_, entry) in sorted_names(dir, entries, count, DIRECTORY_LIMITS, include)? {
         visit(entry, count)?;
     }
@@ -806,25 +863,25 @@ fn sorted_names<T>(
 }
 
 fn count_paths(
-    root: &Path,
+    scope: &crate::policy::Scope,
     dir: &Path,
     selection: Option<&Selection>,
     count: &mut usize,
 ) -> Result<(), String> {
-    count_paths_budgeted(root, dir, selection, count, &mut 0)
+    count_paths_budgeted(scope, dir, selection, count, &mut 0)
 }
 
 fn count_paths_budgeted(
-    root: &Path,
+    scope: &crate::policy::Scope,
     dir: &Path,
     selection: Option<&Selection>,
     count: &mut usize,
     scanned: &mut usize,
 ) -> Result<(), String> {
-    children_selected(root, dir, selection, scanned, |entry, scanned| {
+    children_selected(scope, dir, selection, scanned, |entry, scanned| {
         let path = entry.path();
         let name = path
-            .strip_prefix(root)
+            .strip_prefix(scope.root())
             .map_err(|e| e.to_string())?
             .to_str()
             .ok_or("execution input paths must be UTF-8")?
@@ -836,34 +893,34 @@ fn count_paths_budgeted(
         }
         admit_entry(count)?;
         if meta.is_dir() && !crate::platform::is_link(&meta) {
-            count_paths_budgeted(root, &path, selection, count, scanned)?;
+            count_paths_budgeted(scope, &path, selection, count, scanned)?;
         }
         Ok(())
     })
 }
 
 fn walk(
-    root: &Path,
+    scope: &crate::policy::Scope,
     dir: &Path,
     selection: Option<&Selection>,
     count: &mut usize,
     emit: &mut impl FnMut(Entry) -> Result<(), String>,
 ) -> Result<(), String> {
-    walk_budgeted(root, dir, selection, count, &mut 0, emit)
+    walk_budgeted(scope, dir, selection, count, &mut 0, emit)
 }
 
 fn walk_budgeted(
-    root: &Path,
+    scope: &crate::policy::Scope,
     dir: &Path,
     selection: Option<&Selection>,
     count: &mut usize,
     scanned: &mut usize,
     emit: &mut impl FnMut(Entry) -> Result<(), String>,
 ) -> Result<(), String> {
-    children_selected(root, dir, selection, scanned, |entry, scanned| {
+    children_selected(scope, dir, selection, scanned, |entry, scanned| {
         check_staging()?;
         let path = entry.path();
-        let rel = path.strip_prefix(root).map_err(|e| e.to_string())?;
+        let rel = path.strip_prefix(scope.root()).map_err(|e| e.to_string())?;
         let name = rel
             .to_str()
             .ok_or("execution input paths must be UTF-8")?
@@ -875,6 +932,7 @@ fn walk_budgeted(
         }
         admit_entry(count)?;
         let (kind, digest) = if crate::platform::is_link(&meta) {
+            scope.check_link(rel)?;
             admit_link(&path)?;
             let link = std::fs::read_link(&path).map_err(|e| e.to_string())?;
             (
@@ -885,11 +943,11 @@ fn walk_budgeted(
             ("dir", crate::sha256::digest(b""))
         } else if meta.is_file() {
             if canonical_git_index(rel) {
-                let bytes = read_index(&path)?;
+                let bytes = read_index(scope.file(rel)?)?;
                 let bytes = normalize_index(&bytes).map_err(|e| format!("{name}: {e}"))?;
                 ("file", crate::sha256::digest(&bytes))
             } else {
-                ("file", hash_file(&path)?)
+                ("file", hash(scope.file(rel)?)?)
             }
         } else {
             return Err(format!("unsupported execution input: {name}"));
@@ -901,7 +959,7 @@ fn walk_budgeted(
             sha256: digest,
         })?;
         if meta.is_dir() && !crate::platform::is_link(&meta) {
-            walk_budgeted(root, &path, selection, count, scanned, emit)?;
+            walk_budgeted(scope, &path, selection, count, scanned, emit)?;
         }
         Ok(())
     })
@@ -911,11 +969,11 @@ fn walk_budgeted(
 /// directory itself so transient membership changes cannot disappear unnoticed.
 /// This guards staging only; replay continues to bind normalized content.
 pub(crate) fn source_stamps(
-    root: &Path,
+    scope: &crate::policy::Scope,
     selection: Option<&Selection>,
 ) -> Result<[u8; 32], String> {
     fn walk_stamps(
-        root: &Path,
+        scope: &crate::policy::Scope,
         path: &Path,
         selection: Option<&Selection>,
         count: &mut usize,
@@ -923,7 +981,7 @@ pub(crate) fn source_stamps(
     ) -> Result<(), String> {
         check_staging()?;
         let rel = path
-            .strip_prefix(root)
+            .strip_prefix(scope.root())
             .map_err(|e| e.to_string())?
             .to_str()
             .ok_or("execution input paths must be UTF-8")?
@@ -938,14 +996,14 @@ pub(crate) fn source_stamps(
         }
         let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
         if meta.is_dir() && !crate::platform::is_link(&meta) {
-            children_selected(root, path, selection, count, |entry, count| {
-                walk_stamps(root, &entry.path(), selection, count, hash)
+            children_selected(scope, path, selection, count, |entry, count| {
+                walk_stamps(scope, &entry.path(), selection, count, hash)
             })?;
         }
         Ok(())
     }
     let mut hash = crate::sha256::Sha256::new();
-    walk_stamps(root, root, selection, &mut 0, &mut hash)?;
+    walk_stamps(scope, scope.root(), selection, &mut 0, &mut hash)?;
     Ok(hash.finish())
 }
 
@@ -1209,12 +1267,7 @@ pub fn retained(
     Ok(Some(Manifest {
         selection: identity.selection.clone(),
         count: 0,
-        root: record
-            .target
-            .as_deref()
-            .map(Path::new)
-            .unwrap_or(Path::new(""))
-            .into(),
+        scope: None,
         sha256: identity.sha256.clone(),
         retained: Some((
             run.into(),
@@ -1274,7 +1327,9 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("staging deadline exceeded"));
-        assert!(hash_file(&d.join("input"))
+        assert!(crate::policy::Scope::whole(&d)
+            .unwrap()
+            .hash("input")
             .unwrap_err()
             .contains("staging deadline exceeded"));
         assert!(read_draft(&d.join("input"))
@@ -1331,13 +1386,19 @@ mod tests {
             std::os::unix::fs::symlink(text, d.join("selected")).unwrap();
             let identity = manifest(&d, None).unwrap();
             let mut found = false;
-            walk(&d, &d, None, &mut 0, &mut |entry| {
-                if entry.path == "selected" {
-                    assert_eq!(entry.sha256, crate::sha256::digest(text.as_bytes()));
-                    found = true;
-                }
-                Ok(())
-            })
+            walk(
+                &crate::policy::Scope::whole(&d).unwrap(),
+                &d,
+                None,
+                &mut 0,
+                &mut |entry| {
+                    if entry.path == "selected" {
+                        assert_eq!(entry.sha256, crate::sha256::digest(text.as_bytes()));
+                        found = true;
+                    }
+                    Ok(())
+                },
+            )
             .unwrap();
             assert!(found);
             assert!(identities.insert(identity.digest().unwrap()), "{text}");
@@ -1437,6 +1498,32 @@ mod tests {
                 .next()
                 .is_err());
         }
+    }
+
+    #[test]
+    fn whole_scope_keeps_version_four_manifest_bytes() {
+        let d = scratch("whole-scope");
+        let target = d.join("target");
+        crate::platform::private_dir(&target).unwrap();
+        let file = target.join("entry");
+        std::fs::write(&file, b"example").unwrap();
+        let mode = mode(&std::fs::metadata(&file).unwrap());
+        let sha = crate::sha256::digest(b"example");
+        let expected = format!(
+            "{{\"version\":4,\"entries\":1,\"selection\":null}}\n{{\"path\":\"entry\",\"kind\":\"file\",\"mode\":{mode},\"sha256\":\"{sha}\"}}\n"
+        );
+        let scope = crate::policy::Scope::whole(&target).unwrap();
+        let snapshot = scoped_manifest(&scope, None).unwrap();
+        snapshot.write_to(&d.join("manifest")).unwrap();
+        assert_eq!(
+            std::fs::read(d.join("manifest")).unwrap(),
+            expected.as_bytes()
+        );
+        assert_eq!(
+            snapshot.digest().unwrap(),
+            crate::sha256::digest(expected.as_bytes())
+        );
+        std::fs::remove_dir_all(d.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -1601,9 +1688,10 @@ mod tests {
         };
         let mut count = 0;
         let mut visited = Vec::new();
+        let scope = crate::policy::Scope::whole(&target).unwrap();
         children_selected(
-            &target,
-            &target,
+            &scope,
+            scope.root(),
             Some(&selection),
             &mut count,
             |entry, _| {

@@ -245,13 +245,13 @@ pub fn charge_proof(run: &Path) -> Result<(), String> {
 }
 
 fn charge_proof_checked(run: &Path, after_check: impl FnOnce()) -> Result<(), String> {
-    charge_proof_admitted(run, after_check, None)
+    charge_proof_admitted(run, after_check, None).map(|_| ())
 }
 fn charge_proof_admitted(
     run: &Path,
     after_check: impl FnOnce(),
     admission: Option<(&str, Option<&Path>, Option<&str>)>,
-) -> Result<(), String> {
+) -> Result<Option<crate::policy::Scope>, String> {
     let run = run_path(run)?;
     let root = original(&run)?;
     runmeta::with_lock(&root, || {
@@ -295,8 +295,9 @@ fn charge_proof_admitted(
             }
             check_fix_parent_locked(&run, &meta, true)?;
             crate::contract::check_proof(&meta)?;
+            let mut scope = None;
             if let Some((token, target, expected_head)) = admission {
-                crate::contract::check_proof_target(&meta, target, expected_head)?;
+                scope = crate::contract::check_proof_target(&meta, target, expected_head)?;
                 let slots = meta
                     .entry("active_proofs")
                     .or_insert_with(|| serde_json::json!({}))
@@ -311,7 +312,8 @@ fn charge_proof_admitted(
             runmeta::write_atomic(
                 &run.join(runmeta::FILE),
                 &serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?,
-            )
+            )?;
+            Ok(scope)
         };
         if run == root {
             update()
@@ -351,6 +353,14 @@ pub fn init_fix(
                 let mut m = read_run(&child)?;
                 if run_id(&m)? != child_id {
                     return Err("linked run identity changed during registration".into());
+                }
+                if parent_meta.contains_key("target") {
+                    let inherited = crate::policy::Scope::for_run(&parent_meta)?;
+                    if crate::policy::Scope::for_run(&m)?.spec() != inherited.spec() {
+                        return Err("fix run must inherit its parent's target scope".into());
+                    }
+                    m.entry("target_scope")
+                        .or_insert_with(|| serde_json::json!(inherited.spec()));
                 }
                 m.insert("fix_parent_id".into(), Value::from(fix_parent_id.clone()));
                 if require_contract {
@@ -547,6 +557,7 @@ pub(crate) fn remaining_locked(run: &Path, m: &Map<String, Value>) -> Result<Opt
 /// An admitted proof holds cleanup closed through preparation, execution and publication.
 /// A process crash or uncertain execution leaves its record active for host investigation.
 pub struct ProofAdmission {
+    pub(crate) scope: Option<crate::policy::Scope>,
     run: std::path::PathBuf,
     token: String,
     expected_head: Option<String>,
@@ -560,8 +571,9 @@ impl ProofAdmission {
         expected_head: Option<&str>,
     ) -> Result<Self, String> {
         let token = crate::platform::random_nonce().map_err(|e| e.to_string())?;
-        charge_proof_admitted(run, || {}, Some((&token, target, expected_head)))?;
+        let scope = charge_proof_admitted(run, || {}, Some((&token, target, expected_head)))?;
         Ok(Self {
+            scope,
             run: run.to_path_buf(),
             token,
             expected_head: expected_head.map(str::to_owned),
@@ -573,7 +585,11 @@ impl ProofAdmission {
     pub fn start(&self, target: Option<&Path>) -> Result<(), String> {
         runmeta::update(&self.run, |m| {
             check_fix_parent_locked(&self.run, m, true)?;
-            crate::contract::check_proof_target(m, target, self.expected_head.as_deref())?;
+            if self.scope
+                != crate::contract::check_proof_target(m, target, self.expected_head.as_deref())?
+            {
+                return Err("proof target scope changed after admission".into());
+            }
             let slot = m
                 .get_mut("active_proofs")
                 .and_then(Value::as_object_mut)

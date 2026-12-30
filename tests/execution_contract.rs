@@ -13,18 +13,20 @@ impl Run {
             omgs::platform::random_nonce().unwrap()
         ));
         omgs::platform::create_private_tree(&p).unwrap();
-        let root = p;
+        let root = std::fs::canonicalize(p).unwrap();
+        let target = root.join("target");
+        std::fs::create_dir(&target).unwrap();
         let p = root.join("run");
         omgs::platform::create_private_dir(&p).unwrap();
         omgs::runmeta::write_atomic(
             &p.join(omgs::runmeta::FILE),
-            &json!({"source_ref":"abc", "budget_agent_calls":12}).to_string(),
+            &json!({"target":target,"source_ref":"abc", "budget_agent_calls":12}).to_string(),
         )
         .unwrap();
         Self(p, root)
     }
     fn contract(&self) -> contract::Contract {
-        contract::decode(json!({"version":1,"source_ref":"abc","scope":["source"],"exclusions":["Windows runtime"],"roles":{"hunter":{"provider":"ollama","model":"local","location":"mini"},"verifier":{"provider":"ollama","model":"local","location":"mini"},"evaluator":{"provider":"ollama","model":"local","location":"mini"}},"verification":"source_only","retention":"reports_only","pilot_call_limit":3,"accepted_by":"owner"})).unwrap()
+        contract::decode(json!({"version":2,"source_ref":"abc","scope":omgs::policy::Scope::whole(&self.1.join("target")).unwrap().spec(),"roles":{"hunter":{"provider":"ollama","model":"local","location":"mini"},"verifier":{"provider":"ollama","model":"local","location":"mini"},"evaluator":{"provider":"ollama","model":"local","location":"mini"}},"verification":"source_only","retention":"reports_only","pilot_call_limit":3,"accepted_by":"owner"})).unwrap()
     }
     fn ready(&self) {
         let checks = ["model", "storage", "source", "validation", "cleanup"]
@@ -387,12 +389,11 @@ fn failed_pilot_is_durable_and_cannot_be_reaccepted() {
 #[test]
 fn proof_admission_rechecks_stop_and_revision_and_holds_cleanup_closed() {
     let r = Run::new();
-    let target = r.0.join("target");
-    std::fs::create_dir(&target).unwrap();
+    let target = r.1.join("target");
     let git = |args: &[&str]| {
         let out = std::process::Command::new("git")
             .arg("-C")
-            .arg(&target)
+            .arg(omgs::platform::mxc_path(&target))
             .args(args)
             .output()
             .unwrap();
@@ -424,7 +425,9 @@ fn proof_admission_rechecks_stop_and_revision_and_holds_cleanup_closed() {
     c.verification = "sandbox_tests".into();
     contract::lock(&r.0, c).unwrap();
     r.ready();
+    assert!(omgs::budget::ProofAdmission::admit(&r.0, Some(&r.1), Some(&a)).is_err());
     let admission = omgs::budget::ProofAdmission::admit(&r.0, Some(&target), Some(&a)).unwrap();
+    assert!(admission.start(Some(&r.1)).unwrap_err().contains("target"));
     assert!(omgs::cleanup::begin(&r.0)
         .unwrap_err()
         .contains("active proofs"));
@@ -481,8 +484,8 @@ fn proof_admission_rechecks_stop_and_revision_and_holds_cleanup_closed() {
 #[test]
 fn cleanup_closes_atomic_proof_admission_without_spending() {
     let r = Run::new();
-    let proof = omgs::budget::ProofAdmission::admit(&r.0, None, None).unwrap();
-    proof.start(None).unwrap();
+    let proof = omgs::budget::ProofAdmission::admit(&r.0, Some(&r.1.join("target")), None).unwrap();
+    proof.start(Some(&r.1.join("target"))).unwrap();
     proof.finish().unwrap();
     omgs::cleanup::begin(&r.0).unwrap();
     let before = omgs::runmeta::read(&r.0).unwrap();
@@ -607,7 +610,7 @@ fn initialize_named_fix(run: &std::path::Path, name: &str) -> Result<PathBuf, St
             omgs::platform::create_private_dir(&child).map_err(|e| e.to_string())?;
             omgs::runmeta::write_atomic(
                 &child.join(omgs::runmeta::FILE),
-                &json!({"run_id":name,"source_ref":"changed","budget_agent_calls":12}).to_string(),
+                &json!({"target":root.parent().unwrap().join("target"),"run_id":name,"source_ref":"changed","budget_agent_calls":12}).to_string(),
             )?;
             Ok(child)
         },
@@ -707,8 +710,8 @@ fn protected_fix_is_marked_and_later_parent_stop_blocks_it() {
 #[test]
 fn stranded_proof_recovery_is_host_attested_and_closes_dispatch() {
     let r = Run::new();
-    let proof = omgs::budget::ProofAdmission::admit(&r.0, None, None).unwrap();
-    proof.start(None).unwrap();
+    let proof = omgs::budget::ProofAdmission::admit(&r.0, Some(&r.1.join("target")), None).unwrap();
+    proof.start(Some(&r.1.join("target"))).unwrap();
     drop(proof);
     let state = omgs::cleanup::show(&r.0).unwrap();
     let token = state["active_proofs"]
@@ -808,8 +811,9 @@ fn cleanup_checks_running_and_uncertain_proofs_across_nested_family() {
     .unwrap();
     let child = initialize_linked_fix(&r.0).unwrap();
     let nested = initialize_named_fix(&child, "nested").unwrap();
-    let proof = omgs::budget::ProofAdmission::admit(&nested, None, None).unwrap();
-    proof.start(None).unwrap();
+    let proof =
+        omgs::budget::ProofAdmission::admit(&nested, Some(&r.1.join("target")), None).unwrap();
+    proof.start(Some(&r.1.join("target"))).unwrap();
     for path in [&r.0, &child] {
         assert!(omgs::cleanup::begin(path)
             .unwrap_err()
@@ -869,8 +873,9 @@ fn legacy_parent_blockers_do_not_disable_fix_execution() {
         Ok(())
     })
     .unwrap();
-    let admission = omgs::budget::ProofAdmission::admit(&child, None, None).unwrap();
-    admission.start(None).unwrap();
+    let admission =
+        omgs::budget::ProofAdmission::admit(&child, Some(&r.1.join("target")), None).unwrap();
+    admission.start(Some(&r.1.join("target"))).unwrap();
     admission.finish().unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"))
         .args(["route", "--role", "hunter", "--run"])
@@ -974,9 +979,11 @@ fn proof_launch_rechecks_sibling_recovery_barrier() {
     })
     .unwrap();
     let child = initialize_linked_fix(&r.0).unwrap();
-    let pending = omgs::budget::ProofAdmission::admit(&r.0, None, None).unwrap();
-    let stranded = omgs::budget::ProofAdmission::admit(&child, None, None).unwrap();
-    stranded.start(None).unwrap();
+    let pending =
+        omgs::budget::ProofAdmission::admit(&r.0, Some(&r.1.join("target")), None).unwrap();
+    let stranded =
+        omgs::budget::ProofAdmission::admit(&child, Some(&r.1.join("target")), None).unwrap();
+    stranded.start(Some(&r.1.join("target"))).unwrap();
     drop(stranded);
     let state = omgs::runmeta::read(&child).unwrap();
     let token = state["active_proofs"]
@@ -1162,4 +1169,409 @@ fn contract_and_cleanup_action_help_include_usage() {
             );
         }
     }
+}
+
+impl Run {
+    fn invoke(&self, args: &[&str], code: i32) -> String {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"))
+            .current_dir(&self.1)
+            .env("OMGS_HOME", self.1.join("home"))
+            .args(args)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(code), "{args:?} {text}");
+        text
+    }
+    fn init_scoped(&self) -> contract::Contract {
+        let root = self.1.join("target");
+        std::fs::create_dir_all(root.join("src/private")).unwrap();
+        std::fs::write(
+            root.join("src/private/manifest.json"),
+            r#"{"manifest_version":3}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("src/test.sh"), "echo visible").unwrap();
+        std::fs::create_dir(root.join("src/.git")).unwrap();
+        std::fs::write(root.join("src/.git/object"), "omitted").unwrap();
+        std::fs::write(root.join("other"), "omitted").unwrap();
+        let mut c = self.contract();
+        c.source_ref = "working tree".into();
+        c.verification = "sandbox_tests".into();
+        c.scope.include = vec![contract::Rule::Path { path: "src".into() }];
+        c.scope.exclude = vec![contract::Rule::Path {
+            path: "src/private".into(),
+        }];
+        omgs::runmeta::write_atomic(
+            &self.1.join("scope.json"),
+            &serde_json::to_string(&c.scope).unwrap(),
+        )
+        .unwrap();
+        self.invoke(
+            &[
+                "audit",
+                "init",
+                "--target",
+                "target",
+                "--out",
+                "scoped",
+                "--scope",
+                "scope.json",
+                "--no-sensors",
+                "--require-contract",
+            ],
+            0,
+        );
+        c
+    }
+}
+
+#[test]
+fn scoped_inventory_cli_lock_and_fix_use_the_same_rules() {
+    let r = Run::new();
+    let c = r.init_scoped();
+    let dir = r.1.join("scoped");
+    let meta = omgs::runmeta::read(&dir).unwrap();
+    assert_eq!(meta["target_scope"], json!(c.scope));
+    assert_eq!(meta["files_total"], 1);
+    assert!(!meta["detected_stacks"]
+        .to_string()
+        .contains("browser-extension"));
+    assert!(meta["inventory_gaps"]
+        .to_string()
+        .contains("outside target scope"));
+    let mut bad = c.clone();
+    bad.scope.exclude.clear();
+    assert!(contract::lock(&dir, bad)
+        .unwrap_err()
+        .contains("target_scope"));
+    let mut bad = c.clone();
+    bad.scope.target.path = r.1.display().to_string();
+    assert!(contract::lock(&dir, bad).is_err());
+    let json = r.1.join("contract.json");
+    omgs::runmeta::write_atomic(&json, &serde_json::to_string(&c).unwrap()).unwrap();
+    r.invoke(
+        &[
+            "contract",
+            "lock",
+            "--run",
+            "scoped",
+            "--from",
+            "contract.json",
+        ],
+        0,
+    );
+    for (op, path, expected) in [
+        ("list", "src", "src/test.sh".to_owned()),
+        ("read", "src/test.sh", "echo visible".into()),
+        ("hash", "src/test.sh", omgs::sha256::digest(b"echo visible")),
+    ] {
+        assert_eq!(
+            r.invoke(&["scope", op, "--run", "scoped", "--path", path], 0)
+                .trim(),
+            expected
+        );
+    }
+    for p in [
+        "src/private/manifest.json",
+        "src/.git/object",
+        "other",
+        "../other",
+        "src\\test.sh",
+        "/src/test.sh",
+    ] {
+        assert!(r
+            .invoke(&["scope", "read", "--run", "scoped", "--path", p], 2)
+            .contains("scope"));
+    }
+    assert!(r
+        .invoke(
+            &[
+                "prove",
+                "--run",
+                "scoped",
+                "--test",
+                "other",
+                "--cmd",
+                "echo other"
+            ],
+            2
+        )
+        .contains("scope"));
+    std::fs::write(
+        r.1.join("selection"),
+        r#"{"version":1,"paths":["src/private"]}"#,
+    )
+    .unwrap();
+    assert!(r
+        .invoke(
+            &[
+                "prove",
+                "--run",
+                "scoped",
+                "--inputs-from",
+                "selection",
+                "--cmd",
+                "echo unused"
+            ],
+            2
+        )
+        .contains("scope"));
+    r.invoke(
+        &[
+            "audit",
+            "init",
+            "--target",
+            "target",
+            "--out",
+            "fix",
+            "--fix-of",
+            "scoped",
+            "--scope",
+            "scope.json",
+            "--no-sensors",
+        ],
+        2,
+    );
+    r.invoke(
+        &[
+            "audit",
+            "init",
+            "--target",
+            "target",
+            "--out",
+            "fix",
+            "--fix-of",
+            "scoped",
+            "--no-sensors",
+        ],
+        0,
+    );
+    let fix = omgs::runmeta::read(&r.1.join("fix")).unwrap();
+    assert_eq!(fix["target_scope"], meta["target_scope"]);
+    assert_eq!(fix["files_total"], 1);
+}
+
+#[test]
+fn old_contracts_and_extra_fields_fail_closed() {
+    let r = Run::new();
+    let old = json!({"version":1,"scope":["all"],"exclusions":[]});
+    assert!(contract::parse(old.clone())
+        .unwrap_err()
+        .contains("new authorized run"));
+    let mut v = json!(r.contract());
+    v["scope"]["include"][0]["unexpected"] = json!(true);
+    assert!(contract::parse(v).is_err());
+    omgs::runmeta::write_atomic(
+        &r.0.join(omgs::runmeta::FILE),
+        &json!({"execution_contract":old}).to_string(),
+    )
+    .unwrap();
+    assert!(r
+        .invoke(&["contract", "show", "--run", "run"], 2)
+        .contains("new authorized run"));
+    assert!(r
+        .dispatch("old", "1")
+        .unwrap_err()
+        .contains("new authorized run"));
+    for args in [
+        &["route", "--run", "run", "--role", "hunter"][..],
+        &["scope", "read", "--run", "run", "--path", "entry"],
+    ] {
+        assert!(r.invoke(args, 2).contains("new authorized run"));
+    }
+    assert!(r
+        .invoke(&["prove", "--run", "run", "--cmd", "echo unused"], 3)
+        .contains("new authorized run"));
+    omgs::cleanup::register(
+        &r.0,
+        omgs::cleanup::Resource {
+            id: "scratch".into(),
+            kind: "scratch".into(),
+            owner: "owner".into(),
+            location: "local".into(),
+            locator: "scratch".into(),
+        },
+    )
+    .unwrap();
+    r.invoke(&["cleanup", "begin", "--run", "run"], 0);
+    omgs::runmeta::write_atomic(
+        &r.1.join("release.json"),
+        r#"{"id":"scratch","actor":"owner","evidence":"removed"}"#,
+    )
+    .unwrap();
+    r.invoke(
+        &[
+            "cleanup",
+            "release",
+            "--run",
+            "run",
+            "--from",
+            "release.json",
+        ],
+        0,
+    );
+    r.invoke(&["cleanup", "finish", "--run", "run"], 0);
+    assert!(r
+        .invoke(&["cleanup", "show", "--run", "run"], 0)
+        .contains("removed"));
+}
+
+#[test]
+fn linked_worktree_records_head_but_cannot_lock() {
+    let r = Run::new();
+    let root = r.1.join("target");
+    let common = r.1.join("common");
+    let git = common.join("worktrees/linked");
+    std::fs::create_dir_all(&git).unwrap();
+    std::fs::create_dir_all(common.join("refs/heads")).unwrap();
+    std::fs::write(root.join(".git"), "gitdir: ../common/worktrees/linked\n").unwrap();
+    std::fs::write(git.join("commondir"), "../..\n").unwrap();
+    std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let head = "a".repeat(40);
+    std::fs::write(common.join("refs/heads/main"), &head).unwrap();
+    r.invoke(
+        &[
+            "audit",
+            "init",
+            "--target",
+            "target",
+            "--out",
+            "linked",
+            "--no-sensors",
+        ],
+        0,
+    );
+    let run = r.1.join("linked");
+    assert_eq!(omgs::runmeta::read(&run).unwrap()["source_ref"], head);
+    let mut c = r.contract();
+    c.source_ref = head;
+    assert!(contract::lock(&run, c)
+        .unwrap_err()
+        .contains("standalone checkout"));
+    std::fs::write(git.join("HEAD"), "ref: refs/../other").unwrap();
+    assert!(omgs::proof::git_head(&root).is_none());
+}
+
+#[test]
+fn local_executable_is_a_single_file_and_never_a_proof_target() {
+    let r = Run::new();
+    let file = r.1.join("target/sample.exe");
+    std::fs::write(&file, b"local").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    r.invoke(
+        &[
+            "audit",
+            "init",
+            "--target",
+            "target/sample.exe",
+            "--out",
+            "binary",
+            "--no-sensors",
+        ],
+        0,
+    );
+    assert_eq!(
+        r.invoke(&["scope", "list", "--run", "binary", "--path", "."], 0)
+            .trim(),
+        "sample.exe"
+    );
+    assert_eq!(
+        r.invoke(
+            &["scope", "read", "--run", "binary", "--path", "sample.exe"],
+            0
+        ),
+        "local"
+    );
+    assert!(r
+        .invoke(&["prove", "--run", "binary", "--cmd", "echo unused"], 3)
+        .contains("proofs of local_executable"));
+}
+
+#[cfg(unix)]
+#[test]
+fn contracted_folder_proof_replays_only_the_selected_scope() {
+    if omgs::sandbox::locate_executor().is_err() {
+        return;
+    }
+    let mut r = Run::new();
+    let c = r.init_scoped();
+    r.0 = r.1.join("scoped");
+    contract::lock(&r.0, c).unwrap();
+    r.ready();
+    let target = r.1.join("target");
+    let link = target.join("src/link");
+    std::os::unix::fs::symlink("private/manifest.json", &link).unwrap();
+    let cmd = [
+        "prove",
+        "--run",
+        "scoped",
+        "--cmd",
+        "test ! -e src/private && test ! -e src/.git && test ! -e other && sh src/test.sh",
+        "--test",
+        "src/test.sh",
+    ];
+    let reason = r.invoke(&cmd, 3);
+    assert!(
+        reason.contains("src/link") && reason.contains("exclude"),
+        "{reason}"
+    );
+    std::fs::remove_file(link).unwrap();
+    r.invoke(&cmd, 0);
+    let record = omgs::proof::load(&r.0, "proofs/1.json").unwrap();
+    assert!(record
+        .enforced
+        .iter()
+        .any(|e| e.contains("structured target scope")));
+    assert!(record.gaps.iter().any(|g| g.contains("nested .git")));
+    std::fs::write(target.join("src/private/manifest.json"), b"changed").unwrap();
+    assert!(omgs::proof::runner_evidence(&r.0, &record).is_empty());
+    r.invoke(&["prove", "--run", "scoped", "--replay", "1"], 0);
+    std::fs::remove_dir_all(&target).unwrap();
+    assert!(omgs::proof::runner_evidence(&r.0, &record).is_empty());
+    r.invoke(&["prove", "--run", "scoped", "--replay", "1"], 2);
+    let mut altered = record;
+    altered
+        .enforced
+        .retain(|e| !e.contains("structured target scope"));
+    assert!(!omgs::proof::runner_evidence(&r.0, &altered).is_empty());
+}
+
+#[test]
+fn uncontracted_evidence_survives_checkout_removal_but_not_target_mismatch() {
+    if omgs::sandbox::locate_executor().is_err() {
+        return;
+    }
+    let r = Run::new();
+    let target = r.1.join("target");
+    std::fs::create_dir(target.join("tests")).unwrap();
+    std::fs::write(target.join("tests/x"), "test").unwrap();
+    let test = if cfg!(windows) { r"tests\x" } else { "tests/x" };
+    r.invoke(
+        &[
+            "prove",
+            "--run",
+            "run",
+            "--test",
+            test,
+            "--cmd",
+            &format!("echo {test}"),
+        ],
+        0,
+    );
+    let mut record = omgs::proof::load(&r.0, "proofs/1.json").unwrap();
+    assert_eq!(record.test.as_deref(), Some("tests/x"));
+    assert!(omgs::proof::runner_evidence(&r.0, &record).is_empty());
+    std::fs::remove_dir_all(target).unwrap();
+    assert!(omgs::proof::runner_evidence(&r.0, &record).is_empty());
+    record.target = Some(r.1.join("another").display().to_string());
+    assert!(!omgs::proof::runner_evidence(&r.0, &record).is_empty());
 }

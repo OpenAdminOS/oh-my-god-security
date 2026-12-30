@@ -502,40 +502,34 @@ pub fn runner_evidence(run: &Path, record: &ProofRecord) -> Vec<String> {
             crate::sandbox::MXC_VERSION
         ));
     }
-    let run_target = match crate::runmeta::read_optional(run) {
-        Ok(meta) => meta.and_then(|m| m.get("target").and_then(|v| v.as_str()).map(String::from)),
-        Err(error) => {
-            errors.push(format!("invalid run metadata: {error}"));
+    let scope = match crate::runmeta::read_optional(run).and_then(|meta| {
+        crate::policy::Scope::evidence(
+            &meta.unwrap_or_default(),
+            record.target.as_deref().map(Path::new),
+            &record.enforced,
+        )
+    }) {
+        Ok(scope) => scope,
+        Err(e) => {
+            errors.push(format!(
+                "target must be present and match this run's target: {e}"
+            ));
             None
         }
     };
-    if let Some(rt) = run_target {
-        let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
-        match &record.target {
-            Some(t) if canon(t) == canon(&rt) => {}
-            _ => errors.push(format!(
-                "target must be present and match this run's target {rt}"
-            )),
-        }
-    }
     if record.target.is_some() && record.target_sha256.as_ref().is_none_or(|d| !is_digest(d)) {
         errors.push("has no valid target snapshot digest".into());
     }
     match crate::proof_inputs::retained(run, record) {
         Ok(Some(manifest)) => {
-            if let Some(target) = &record.target {
-                if Path::new(target).exists() {
-                    match crate::proof_inputs::manifest(
-                        Path::new(target),
-                        manifest.selection.clone(),
-                    ) {
-                        Ok(current) if current == manifest => {}
-                        Ok(current) => errors.push(format!(
-                            "target snapshot differs; {}",
-                            manifest.differences(&current)
-                        )),
-                        Err(e) => errors.push(format!("cannot validate execution inputs: {e}")),
-                    }
+            if let Some(scope) = &scope {
+                match crate::proof_inputs::scoped_manifest(scope, manifest.selection.clone()) {
+                    Ok(current) if current == manifest => {}
+                    Ok(current) => errors.push(format!(
+                        "target snapshot differs; {}",
+                        manifest.differences(&current)
+                    )),
+                    Err(e) => errors.push(format!("cannot validate execution inputs: {e}")),
                 }
             }
         }
@@ -571,18 +565,20 @@ pub fn runner_evidence(run: &Path, record: &ProofRecord) -> Vec<String> {
         }
     }
     if record.test_from.is_none() && record.harness.is_empty() {
-        if let (Some(target), Some(test)) = (&record.target, &record.test) {
-            let rel = test.replace('\\', "/");
+        if let (Some(_), Some(test)) = (&record.target, &record.test) {
+            #[cfg(windows)]
+            let test = test.replace('\\', "/");
+            let rel = test.as_str();
             if Path::new(&rel).is_absolute()
                 || rel.contains(':')
                 || rel.split('/').any(|p| p == "..")
             {
                 errors.push("test must be relative to the recorded target".into());
-            } else if Path::new(target).exists() {
+            } else if let Some(scope) = &scope {
                 // Checkout content deliberately follows the target's symlinks.
                 // Reads are admitted against the preparation byte budget and
                 // deadline; run evidence must instead use run_artifact::read.
-                match crate::proof_inputs::hash_file(&Path::new(target).join(rel)) {
+                match scope.hash(rel) {
                     Ok(digest) if Some(&digest) == record.test_sha256.as_ref() => {}
                     Ok(_) => errors.push(
                         "target test changed or is unreadable; does not match test_sha256".into(),
@@ -889,12 +885,12 @@ fn config_evidence(record: &ProofRecord, config: &serde_json::Value, command: &s
     errors
 }
 
-/// Content identity of the copied target before staging the proof test.
-/// Links are hashed as links, never followed into outside content. All .git
-/// content is included because config and hooks can change execution.
 /// The checkout's commit, read from `.git` as data. Git itself is never run
 /// against the target, since repository config can execute programs.
 pub fn git_head(target: &Path) -> Option<String> {
+    checkout_head(target, false)
+}
+pub(crate) fn checkout_head(target: &Path, contracted: bool) -> Option<String> {
     // Repository metadata is source input, not private proof evidence. Git can
     // create normally shared read ACLs on Windows. Keep bounded no-follow reads
     // without requiring those source files to have the run store's private ACL.
@@ -903,25 +899,35 @@ pub fn git_head(target: &Path) -> Option<String> {
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
     };
-    let mut git = target.join(".git");
-    if git.is_file() {
+    let mut git = if contracted {
+        crate::policy::standalone(target).ok()?
+    } else {
+        target.join(".git")
+    };
+    if !contracted && git.is_file() {
         let text = source_text(target, Path::new(".git"), 1 << 20)?;
-        let p = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
-        git = if p.is_absolute() { p } else { target.join(p) };
+        git = target.join(text.trim().strip_prefix("gitdir:")?.trim());
     }
     let head = source_text(&git, Path::new("HEAD"), 1 << 20)?;
     let head = head.trim();
     let Some(reference) = head.strip_prefix("ref:").map(str::trim) else {
         return is_hex40(head).then(|| head.to_string());
     };
-    if reference.contains("..") {
+    if !reference.starts_with("refs/")
+        || reference.chars().any(char::is_control)
+        || !crate::paths::safe_relative(Path::new(reference))
+        || reference.contains([':', '\\'])
+        || reference.contains("..")
+    {
         return None;
     }
     // Linked worktrees keep branch refs in the common dir.
-    let common = source_text(&git, Path::new("commondir"), 1 << 20)
-        .map(|c| git.join(c.trim()))
-        .unwrap_or_else(|| git.clone());
-    for dir in [&git, &common] {
+    let common = if contracted {
+        None
+    } else {
+        source_text(&git, Path::new("commondir"), 1 << 20).map(|c| git.join(c.trim()))
+    };
+    for dir in std::iter::once(&git).chain(common.as_ref()) {
         if let Some(v) = source_text(dir, Path::new(reference), 1 << 20) {
             let v = v.trim();
             if is_hex40(v) {

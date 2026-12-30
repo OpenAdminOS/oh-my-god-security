@@ -249,19 +249,24 @@ pub fn classify_with_size(path: &str, size: u64) -> Class {
 }
 
 pub fn classify_file(target: &Path, relative: &Path) -> Class {
-    let meta = std::fs::symlink_metadata(target.join(relative))
-        .ok()
-        .filter(|m| m.is_file());
-    #[cfg(unix)]
-    if meta.as_ref().is_some_and(|m| {
-        use std::os::unix::fs::PermissionsExt;
-        m.permissions().mode() & 0o111 != 0
-    }) && classify_with_size(&display(relative), 0) == Class::Asset
-    {
-        return Class::Code;
+    crate::policy::Scope::whole(target)
+        .map(|s| s.classify(relative))
+        .unwrap_or_else(|_| classify_with_size(&display(relative), 0))
+}
+impl crate::policy::Scope {
+    pub fn classify(&self, relative: &Path) -> Class {
+        let meta = self.metadata(relative).filter(|m| m.is_file());
+        #[cfg(unix)]
+        if meta.as_ref().is_some_and(|m| {
+            use std::os::unix::fs::PermissionsExt;
+            m.permissions().mode() & 0o111 != 0
+        }) && classify_with_size(&display(relative), 0) == Class::Asset
+        {
+            return Class::Code;
+        }
+        let size = meta.map_or(0, |m| m.len());
+        classify_with_size(&display(relative), size)
     }
-    let size = meta.map_or(0, |m| m.len());
-    classify_with_size(&display(relative), size)
 }
 
 fn conventional_test_suffix(file: &str) -> bool {
