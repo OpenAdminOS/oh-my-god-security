@@ -119,7 +119,7 @@ fn read(run: &Path, id: &str) -> Result<Option<Patch>> {
     let name = if id == "tests" {
         "proposed-tests.patch".to_owned()
     } else {
-        if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !omgs::model::is_fingerprint(id) {
             return Err("Invalid patch identifier.".into());
         }
         format!("fixes/{id}.patch")
@@ -488,7 +488,7 @@ mod tests {
         let target = root.join("paper");
         let run = root.join("run");
         fs::create_dir_all(run.join("fixes")).unwrap();
-        fs::write(run.join("fixes/abcd.patch"), TEXT).unwrap();
+        fs::write(run.join("fixes/omgs-0123456789abcdef.patch"), TEXT).unwrap();
         fs::create_dir(&target).unwrap();
         let j = Job::default();
         fs::write(target.join("note"), "old\n").unwrap();
@@ -507,7 +507,7 @@ mod tests {
             Request {
                 run,
                 target,
-                ids: vec!["abcd".into()],
+                ids: vec!["omgs-0123456789abcdef".into()],
                 sha256s: vec![digest(TEXT.as_bytes())],
                 action: "apply_patch".into(),
                 confirmed: true,
@@ -529,8 +529,8 @@ mod tests {
         assert!(execute(&j, &r).unwrap_err().contains("restore"));
         fs::write(&path, "old\n").unwrap();
         let second = TEXT.replace("note", "absent");
-        fs::write(r.run.join("fixes/bb.patch"), &second).unwrap();
-        r.ids.push("bb".into());
+        fs::write(r.run.join("fixes/omgs-123456789abcdef0.patch"), &second).unwrap();
+        r.ids.push("omgs-123456789abcdef0".into());
         r.sha256s.push(digest(second.as_bytes()));
         assert!(execute(&j, &r).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "old\n");
