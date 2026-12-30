@@ -112,7 +112,7 @@ pub fn carried(key: &str) -> bool {
         .contains(&key.as_str())
 }
 
-fn bounded(mut cmd: Command, deadline: &Deadline, cap: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn bounded(mut cmd: Command, deadline: &Deadline, cap: u64) -> Result<Vec<u8>, String> {
     let wall_ms = deadline.left(cap)?;
     let result = crate::supervise::run(
         {
@@ -240,7 +240,7 @@ pub fn pin(host: &str, addrs: &[IpAddr]) -> String {
 
 /// A Git command with only the kept host environment, so GIT_CONFIG_*,
 /// GIT_TRACE* and every other Git variable from the caller are dropped.
-fn host_git(git: &Path) -> Command {
+pub(crate) fn host_git(git: &Path) -> Command {
     let mut c = Command::new(git);
     c.env_clear();
     for (key, value) in std::env::vars_os() {

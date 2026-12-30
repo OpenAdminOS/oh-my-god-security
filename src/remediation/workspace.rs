@@ -14,6 +14,7 @@ pub(super) fn git(root: &Path, args: &[&str]) -> Result<String, String> {
         cmd.env_remove(name);
     }
     cmd.current_dir(root)
+        .env("GIT_CEILING_DIRECTORIES", root.parent().unwrap_or(root))
         .stdin(Stdio::null())
         .env("GIT_NO_LAZY_FETCH", "1")
         .args([
@@ -25,11 +26,17 @@ pub(super) fn git(root: &Path, args: &[&str]) -> Result<String, String> {
             "submodule.recurse=false",
         ])
         .args(args);
-    execute(cmd)
+    let cleanup = args.starts_with(&["worktree", "remove"])
+        || args.starts_with(&["update-ref", "--no-deref", "-d"]);
+    execute_inner(cmd, !cleanup)
 }
 
 pub(super) fn execute(cmd: std::process::Command) -> Result<String, String> {
-    let r = supervise::run(
+    execute_inner(cmd, true)
+}
+
+fn execute_inner(cmd: std::process::Command, check_signals: bool) -> Result<String, String> {
+    let r = supervise::run_inner(
         cmd,
         &supervise::Limits {
             wall_ms: 60000,
@@ -40,6 +47,10 @@ pub(super) fn execute(cmd: std::process::Command) -> Result<String, String> {
             tasks: None,
             output_cap_bytes: 8 << 20,
         },
+        None,
+        None,
+        None,
+        check_signals,
         None,
     );
     if r.interrupted {
@@ -181,6 +192,18 @@ impl Workspace {
             ],
         )?;
         if repo {
+            if git(&w.target, &["rev-parse", "--is-shallow-repository"])?.trim() == "true" {
+                let shallow = git(
+                    &w.target,
+                    &[
+                        "rev-parse",
+                        "--path-format=absolute",
+                        "--git-path",
+                        "shallow",
+                    ],
+                )?;
+                fs::copy(shallow.trim_end(), w.scratch.path().join("db/shallow")).map_err(io)?;
+            }
             let objects = git(
                 &w.target,
                 &[
@@ -288,9 +311,10 @@ impl Workspace {
             }
             c.files.push(name.into());
         }
-        if diff("--numstat")?
-            .split('\0')
-            .any(|s| s.starts_with("-\t-\t"))
+        if c.patch.contains('\0')
+            || diff("--numstat")?
+                .split('\0')
+                .any(|s| s.starts_with("-\t-\t"))
         {
             c.violations.push("binary change".into());
         }

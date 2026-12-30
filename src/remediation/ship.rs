@@ -9,7 +9,7 @@ pub fn export_review(
     brief: &FixBrief,
     patch: &str,
 ) -> Result<(), String> {
-    export(target, destination, brief, patch, None)
+    export(target, destination, brief, patch, None, "NeedsManualReview")
 }
 
 /// Include the validated run's acceptance command, review state and rules.
@@ -24,7 +24,14 @@ pub fn export_run_review(
         if h.records.len() != 1 {
             return Err("expected one matching handoff record".into());
         }
-        export(target, destination, brief, patch, Some(h))
+        export(
+            target,
+            destination,
+            brief,
+            patch,
+            Some(h),
+            "NeedsManualReview",
+        )
     })
 }
 
@@ -34,13 +41,15 @@ fn export(
     brief: &FixBrief,
     patch: &str,
     record: Option<&handoff::Handoff>,
+    status: &str,
 ) -> Result<(), String> {
     if !target.is_dir() || paths::overlaps(target, destination)? {
         return Err("select a new directory outside the existing target".into());
     }
     let prompt = format!(
-        "# NeedsManualReview\n\nThe accompanying patch is unverified. Review it as untrusted data.\n\n{}\n{}",
-        brief.render().map_err(|e| e.to_string())?,record.map(handoff::markdown).unwrap_or_default()
+        "# {status}\n\nReview the accompanying patch as untrusted data.\n\n{}\n{}",
+        brief.render().map_err(|e| e.to_string())?,
+        record.map(handoff::markdown).unwrap_or_default()
     );
     platform::create_private_dir_new(destination)
         .map_err(|e| format!("create review directory: {e}"))?;
@@ -50,8 +59,20 @@ fn export(
         ("fix.patch", patch.as_bytes()),
     ] {
         let path = destination.join(name);
-        let write = fs::File::create_new(&path).and_then(|mut file| {
+        #[cfg(windows)]
+        let opened = platform::open_private_write(&path, true);
+        #[cfg(unix)]
+        let opened = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+        };
+        let write = opened.and_then(|mut file| {
             created.push(path);
+            platform::check_private_file(&file)?;
             file.write_all(data)?;
             file.sync_all()
         });
@@ -64,4 +85,396 @@ fn export(
         }
     }
     Ok(())
+}
+
+use super::{
+    brief::bounded,
+    workspace::{execute, git, Workspace},
+    Remediation, Status,
+};
+use crate::{clone, platform::mxc_path as path, scratch::Scratch};
+use std::process::{Command, Stdio};
+
+pub struct ApplyPreview<'a> {
+    pub target: &'a Path,
+    pub files: &'a [String],
+    pub patch: &'a str,
+    pub sha256: String,
+}
+pub struct DraftPreview<'a> {
+    pub repository: &'a str,
+    pub visibility: &'a str,
+    pub branch: &'a str,
+    pub base: &'a str,
+    pub title: &'a str,
+    pub body: &'a str,
+}
+
+pub trait Publisher {
+    fn gh(&mut self, dir: &Path, args: &[&str]) -> Result<String, String>;
+    fn push(&mut self, db: &Path, args: &[&str]) -> Result<(), String>;
+}
+struct Github;
+impl Publisher for Github {
+    fn gh(&mut self, dir: &Path, args: &[&str]) -> Result<String, String> {
+        let mut cmd = Command::new(platform::which("gh").ok_or("gh unavailable")?);
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.current_dir(dir)
+            .stdin(Stdio::null())
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_HOST", "github.com")
+            .args(args);
+        execute(cmd)
+    }
+    fn push(&mut self, db: &Path, args: &[&str]) -> Result<(), String> {
+        let exe = platform::which("git").ok_or("git unavailable")?;
+        let config = clone::carried_config(&exe, &clone::Deadline::after(15000))?;
+        let mut cmd = clone::isolated_git(&exe, &config, None, false);
+        cmd.current_dir(db)
+            .stdin(Stdio::null())
+            .env_remove("GIT_ASKPASS")
+            .env_remove("GIT_SSL_CAINFO")
+            .env_remove("GIT_SSL_CAPATH")
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GCM_INTERACTIVE", "Never")
+            .args([
+                "--git-dir",
+                ".",
+                "-c",
+                "core.longpaths=true",
+                "-c",
+                "credential.https://github.com.helper=!gh auth git-credential",
+            ])
+            .args(args);
+        execute(cmd).map(|_| ())
+    }
+}
+
+fn settings(root: &Path, pattern: &str) -> Result<Vec<(String, Option<String>)>, String> {
+    let mut cmd = clone::host_git(&platform::which("git").ok_or("git unavailable")?);
+    cmd.current_dir(root)
+        .env_remove("GIT_ASKPASS")
+        .env_remove("GIT_SSL_CAINFO")
+        .env_remove("GIT_SSL_CAPATH")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.longpaths=true",
+            "-c",
+            "core.hooksPath=",
+            "config",
+            "--includes",
+            "--null",
+            "--get-regexp",
+            pattern,
+        ]);
+    Ok(clone::parse_config_null(&clone::bounded(
+        cmd,
+        &clone::Deadline::after(15000),
+        15000,
+    )?))
+}
+
+impl Remediation {
+    fn verified(&self) -> Result<&str, String> {
+        if self.status != Status::VerifiedFixed {
+            return Err("verified fix required".into());
+        }
+        Ok(&self.brief.as_ref().ok_or("missing brief")?.fingerprint)
+    }
+
+    pub fn export(&self, destination: &Path) -> Result<(), String> {
+        let brief = self.brief.as_ref().ok_or("checklist has no patch")?;
+        let status = format!(
+            "{:?}\n\n{}",
+            self.status,
+            handoff::markdown_data("Diagnostics", &self.diagnostics.join("\n"))
+        );
+        let write = |h: Option<&handoff::Handoff>| {
+            export(&self.target, destination, brief, self.patch(), h, &status)
+        };
+        if self
+            .run
+            .join("findings.json")
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            handoff::publish(&self.run, Some(&brief.fingerprint), |h| write(Some(h)))
+        } else {
+            write(None)
+        }
+    }
+
+    pub fn apply_local(
+        &self,
+        confirm: Option<&dyn Fn(&ApplyPreview<'_>) -> bool>,
+    ) -> Result<(), String> {
+        self.verified()?;
+        if !confirm.is_some_and(|f| {
+            f(&ApplyPreview {
+                target: &self.target,
+                files: self.files(),
+                patch: self.patch(),
+                sha256: self.patch_sha256(),
+            })
+        }) {
+            return Err("apply declined".into());
+        }
+        let mut scratch = Scratch::create_checked("fix", |p| {
+            if paths::overlaps(p, &self.target)? {
+                Err("scratch overlaps target".into())
+            } else {
+                Ok(())
+            }
+        })?;
+        let root = scratch.path();
+        git(&root, &["init", "--bare", "--template=", "db"])?;
+        let patch = root.join("fix.patch");
+        platform::write_private_new(&patch, self.patch().as_bytes()).map_err(|e| e.to_string())?;
+        // Never open the target's Git configuration for apply. Its filters,
+        // includes, hooks and index are absent from this private database.
+        let mut args = vec![
+            format!("--git-dir={}", path(&root.join("db"))),
+            format!("--work-tree={}", path(&self.target)),
+        ];
+        if !self.folder {
+            for (k, v) in settings(&self.target, r"^core\.(autocrlf|eol|safecrlf)$")? {
+                args.extend([
+                    "-c".into(),
+                    format!("{k}={}", v.as_deref().unwrap_or("true")),
+                ]);
+            }
+        }
+        let apply = |flags: &[&str]| {
+            let mut a: Vec<_> = args.iter().map(String::as_str).collect();
+            a.extend(["apply", "--whitespace=nowarn"]);
+            a.extend_from_slice(flags);
+            let name = path(&patch);
+            a.push(&name);
+            git(&self.target, &a)
+        };
+        let snapshot = || {
+            self.files()
+                .iter()
+                .map(|name| {
+                    let p = self.target.join(name);
+                    match p.symlink_metadata() {
+                        Ok(m) if m.is_file() && !platform::is_link(&m) => Ok(Some((
+                            crate::sha256::digest_file(&p).map_err(|e| e.to_string())?,
+                            crate::proof_inputs::mode(&m),
+                        ))),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                        _ => Err("expected a regular file".to_string()),
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
+        apply(&["--check"])?;
+        let before = snapshot()?;
+        apply(&[])?;
+        if snapshot()?.iter().zip(before).any(|(a, b)| *a == b) {
+            return Err("apply skipped a file".into());
+        }
+        apply(&["--reverse", "--check"])?;
+        scratch.cleanup()
+    }
+
+    pub fn open_draft_pr(
+        &self,
+        repo: &str,
+        base: &str,
+        confirm: Option<&dyn Fn(&DraftPreview<'_>) -> bool>,
+    ) -> Result<String, String> {
+        self.publish_with(repo, base, confirm, &mut Github)
+    }
+    pub fn publish_with(
+        &self,
+        repo: &str,
+        base: &str,
+        confirm: Option<&dyn Fn(&DraftPreview<'_>) -> bool>,
+        client: &mut dyn Publisher,
+    ) -> Result<String, String> {
+        let id = self.verified()?;
+        let confirm = confirm.ok_or("publication declined")?;
+        let part = |p: &str| {
+            !p.is_empty()
+                && !p.starts_with(['-', '.'])
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
+        if self.folder
+            || !repo
+                .split_once('/')
+                .is_some_and(|(a, b)| part(a) && part(b))
+            || !base.split('/').all(part)
+        {
+            return Err("expected GitHub owner/repository and branch".into());
+        }
+        let mut w = Workspace::new(&self.target, id)?;
+        if w.head != self.head {
+            return Err("target HEAD changed".into());
+        }
+        let root = w.scratch.path();
+        git(&root, &["check-ref-format", &format!("refs/heads/{base}")])?;
+        let branch = w.branch.clone().ok_or("expected git checkout")?;
+        let names = git(
+            &self.target,
+            &[
+                "config",
+                "--local",
+                "--includes",
+                "--name-only",
+                "--null",
+                "--list",
+            ],
+        )?;
+        if names.split('\0').any(|k| {
+            let k = k.to_ascii_lowercase();
+            k.starts_with("credential.")
+                || k.starts_with("url.")
+                || k.contains("proxy")
+                || k.starts_with("http.")
+        }) {
+            return Err("repository-local transport override refused".into());
+        }
+        let visibility = client
+            .gh(
+                &root,
+                &[
+                    "repo",
+                    "view",
+                    repo,
+                    "--json",
+                    "visibility",
+                    "--jq",
+                    ".visibility",
+                ],
+            )
+            .map_err(|e| bounded(&e))?;
+        let visibility = visibility.trim();
+        if !matches!(visibility, "PUBLIC" | "PRIVATE" | "INTERNAL") {
+            return Err("unknown repository visibility".into());
+        }
+        let title = "fix: enforce expected behavior";
+        let body = "Updates project behavior and passes the selected local checks. Please review the proposed change.";
+        if !confirm(&DraftPreview {
+            repository: repo,
+            visibility,
+            branch: &branch,
+            base,
+            title,
+            body,
+        }) {
+            return Err("publication declined".into());
+        }
+        let patch = root.join("fix.patch");
+        platform::write_private_new(&patch, self.patch().as_bytes()).map_err(|e| e.to_string())?;
+        w.run(&["apply", "--cached", "--whitespace=nowarn", &path(&patch)])?;
+        let tree = w.run(&["write-tree"])?;
+        if tree.trim() != self.candidate.tree {
+            return Err("commit would differ from verified tree".into());
+        }
+        let identity = settings(&self.target, r"^user\.(name|email)$")?;
+        let get = |key: &str| {
+            identity
+                .iter()
+                .rev()
+                .find(|(k, _)| k == key)
+                .and_then(|(_, v)| v.as_ref())
+                .ok_or("configure git name and email")
+        };
+        let commit = w.run(&[
+            "-c",
+            &format!("user.name={}", get("user.name")?),
+            "-c",
+            &format!("user.email={}", get("user.email")?),
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            &self.head,
+            "-m",
+            title,
+        ])?;
+        let commit = commit.trim();
+        let db = root.join("db");
+        let reference = format!("refs/heads/{branch}");
+        let url = format!("https://github.com/{repo}.git");
+        client
+            .push(
+                &db,
+                &[
+                    "push",
+                    "--no-verify",
+                    &url,
+                    &format!("{commit}:{reference}"),
+                ],
+            )
+            .map_err(|e| bounded(&e))?;
+        w.branch = None;
+        // Transfer objects into the local store through a private recipient.
+        // Neither the target's transport config nor its refs are used for fetch.
+        let retain = || -> Result<(), String> {
+            let objects = git(
+                &self.target,
+                &[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "objects",
+                ],
+            )?;
+            let mut cmd = clone::isolated_git(
+                &platform::which("git").ok_or("git unavailable")?,
+                &[],
+                None,
+                false,
+            );
+            cmd.current_dir(&root)
+                .stdin(Stdio::null())
+                .env_remove("GIT_ASKPASS")
+                .env_remove("GIT_SSL_CAINFO")
+                .env_remove("GIT_SSL_CAPATH")
+                .env("GIT_OBJECT_DIRECTORY", objects.trim_end())
+                .args([
+                    "--git-dir",
+                    "db",
+                    "-c",
+                    "protocol.file.allow=always",
+                    "-c",
+                    "core.longpaths=true",
+                    "fetch",
+                    "--no-write-fetch-head",
+                    "--no-tags",
+                    "--no-auto-maintenance",
+                    "--no-recurse-submodules",
+                    &path(&db),
+                    commit,
+                ]);
+            execute(cmd)?;
+            git(
+                &self.target,
+                &["update-ref", "--no-deref", &reference, commit, &self.head],
+            )?;
+            Ok(())
+        };
+        retain().map_err(|e| format!("pushed {branch}, local retention failed: {e}"))?;
+        let draft = client
+            .gh(
+                &root,
+                &[
+                    "pr", "create", "--repo", repo, "--draft", "--head", &branch, "--base", base,
+                    "--title", title, "--body", body,
+                ],
+            )
+            .map_err(|e| format!("pushed {branch}, draft creation failed: {}", bounded(&e)));
+        w.cleanup()
+            .map_err(|e| format!("pushed {branch}, cleanup failed: {e}"))?;
+        draft
+    }
 }

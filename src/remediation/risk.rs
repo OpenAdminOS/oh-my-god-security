@@ -172,7 +172,7 @@ pub(super) fn siblings(name: &str) -> Option<&'static [&'static str]> {
         .find(|group| group.iter().any(|s| s.eq_ignore_ascii_case(name)))
 }
 
-fn identifies(f: &Finding, h: &crate::sensors::SensorHit) -> bool {
+pub(super) fn identifies(f: &Finding, h: &crate::sensors::SensorHit) -> bool {
     [&f.entry_point, &f.sink, &f.fingerprint].iter().any(|s| {
         !s.is_empty()
             && (**s == h.rule

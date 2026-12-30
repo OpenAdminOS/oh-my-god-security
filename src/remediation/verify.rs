@@ -1,0 +1,230 @@
+use crate::{
+    budget, platform, proof, run_artifact, runmeta,
+    sandbox::{self, ProveOutcome, ProveRequest, Tier},
+    scratch::Scratch,
+    sensors::{SensorHit, SensorsReport},
+    sha256, supervise,
+};
+use std::path::Path;
+
+#[derive(Clone, Copy)]
+pub enum Check<'a> {
+    Regression(&'a proof::ProofRecord),
+    Sensor(&'a [&'a SensorHit]),
+    Build(&'a str),
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Pass,
+    Fail(String),
+    Unavailable(String),
+    Interrupted,
+}
+use Outcome::*;
+
+pub trait Verifier {
+    /// Pass at baseline requires reproduction. Afterwards it requires a clean fix.
+    fn check(&mut self, run: &Path, workspace: &Path, check: Check<'_>, baseline: bool) -> Outcome;
+}
+pub struct SandboxVerifier;
+impl Verifier for SandboxVerifier {
+    fn check(&mut self, run: &Path, workspace: &Path, check: Check<'_>, baseline: bool) -> Outcome {
+        execute(run, workspace, check, baseline).unwrap_or_else(Unavailable)
+    }
+}
+
+/// Supply fresh reports for the exact checkout through a trusted host.
+/// Only retained identities are considered. Project commands still use MXC.
+pub struct ReportVerifier<F>(pub F);
+impl<F> Verifier for ReportVerifier<F>
+where
+    F: FnMut(&Path, &[&SensorHit]) -> Result<SensorsReport, String>,
+{
+    fn check(&mut self, run: &Path, workspace: &Path, check: Check<'_>, baseline: bool) -> Outcome {
+        match check {
+            Check::Sensor(hits) => match (self.0)(workspace, hits) {
+                Ok(report) => check_report(hits, &report, baseline),
+                Err(e) => Unavailable(e),
+            },
+            other => SandboxVerifier.check(run, workspace, other, baseline),
+        }
+    }
+}
+
+/// Compare a fresh trusted report for this exact checkout with retained hits.
+/// One shifted occurrence is enough to keep the fix blocked.
+pub fn check_report(original: &[&SensorHit], fresh: &SensorsReport, baseline: bool) -> Outcome {
+    if original.is_empty() || !fresh.gaps.is_empty() {
+        return Unavailable("incomplete sensor coverage".into());
+    }
+    for old in original {
+        if !fresh.tools_run.contains(&old.tool) || fresh.tools_unavailable.contains(&old.tool) {
+            return Unavailable("required sensor did not complete".into());
+        }
+        let found = fresh.hits.iter().any(|h| {
+            h.tool == old.tool
+                && h.rule == old.rule
+                && h.file.replace('\\', "/") == old.file.replace('\\', "/")
+        });
+        if baseline != found {
+            return Fail(
+                if found {
+                    "known hit remains"
+                } else {
+                    "known hit missing at baseline"
+                }
+                .into(),
+            );
+        }
+    }
+    Pass
+}
+
+fn execute(
+    run: &Path,
+    workspace: &Path,
+    check: Check<'_>,
+    baseline: bool,
+) -> Result<Outcome, String> {
+    let mut scratch = Scratch::create("fix")?;
+    let dir = scratch.path().join("proofs/1");
+    platform::private_dir(&dir).map_err(|e| e.to_string())?;
+    let mut req = ProveRequest {
+        command: String::new(),
+        expect_marker: None,
+        test: None,
+        timeout_ms: 60000,
+        target: Some(workspace.into()),
+        run_dir: dir.clone(),
+        tier: Tier::Test,
+        stage: None,
+        expected_tree_sha256: None,
+        inputs: None,
+        expected_inputs: None,
+        harness: Vec::new(),
+        screenshots: false,
+    };
+    match check {
+        Check::Sensor(_) => return Err("fresh trusted sensor report required".into()),
+        Check::Build(command) => req.command = command.into(),
+        Check::Regression(r) => {
+            let test = r.test.as_deref().ok_or("missing retained test")?;
+            crate::proof_inputs::safe_path(test)?;
+            req.test = r.test.clone();
+            req.command = proof::recorded_command(run, r)?;
+            req.tier = match r.tier.as_str() {
+                "test" => Tier::Test,
+                "local_app" => Tier::LocalApp,
+                _ => return Err("invalid tier".into()),
+            };
+            req.timeout_ms = r.timeout_ms;
+            req.expect_marker = r.contract.expect_marker().map(String::from);
+            req.inputs = r
+                .execution_inputs
+                .as_ref()
+                .and_then(|i| i.selection.clone());
+            let digest = if !r.harness.is_empty() {
+                let h = proof::retained_harness(run, r)?;
+                proof::keep_harness(&dir, &h)?;
+                req.harness = h.files;
+                req.harness
+                    .iter()
+                    .find(|f| f.path == test)
+                    .ok_or("test absent from harness")?
+                    .sha256
+                    .clone()
+            } else if r.test_from.is_some() {
+                let bytes = run_artifact::read(
+                    run,
+                    &Path::new("proofs").join(r.n.to_string()).join("test-draft"),
+                    run_artifact::DRAFT_BYTES,
+                )
+                .map_err(|e| e.to_string())?;
+                let dest = dir.join("test-draft");
+                platform::write_private_new(&dest, &bytes).map_err(|e| e.to_string())?;
+                req.stage = Some((dest, test.into()));
+                sha256::digest(&bytes)
+            } else {
+                sha256::digest(
+                    &platform::read_bounded_in(
+                        workspace,
+                        Path::new(test),
+                        run_artifact::DRAFT_BYTES,
+                    )
+                    .map_err(|e| e.to_string())?,
+                )
+            };
+            if Some(&digest) != r.test_sha256.as_ref() {
+                return Err("test digest changed".into());
+            }
+        }
+    }
+    let guard = runmeta::read_optional(run)?
+        .map(|_| {
+            budget::ProofAdmission::admit(
+                run,
+                Some(workspace),
+                proof::git_head(workspace).as_deref(),
+            )
+        })
+        .transpose()?;
+    let result = match &guard {
+        Some(g) => sandbox::prove_admitted(&req, Some(g)),
+        None => sandbox::prove(&req),
+    };
+    let outcome = match result {
+        ProveOutcome::Blocked { reason } => {
+            if let Some(g) = guard {
+                g.finish()?;
+                budget::release_proof(run)?;
+            }
+            Unavailable(reason)
+        }
+        ProveOutcome::Ran(r) => {
+            let s = &r.run;
+            if s.cleanup_complete {
+                if let Some(g) = guard {
+                    g.finish()?
+                }
+            }
+            if s.interrupted || supervise::check_interrupted().is_err() {
+                Interrupted
+            } else if !s.command_started
+                || !s.command_finished
+                || !s.capture_complete
+                || !s.cleanup_complete
+                || s.executor_error
+                || s.timed_out
+                || s.killed
+                || !s.survivors.is_empty()
+                || (req.test.is_some() && s.test_reachable != Some(true))
+            {
+                Unavailable(format!("incomplete sandbox execution: {}", s.output))
+            } else {
+                let ok = if baseline {
+                    if req.expect_marker.is_some() {
+                        s.exit_code == Some(1)
+                            && s.authorized_control_seen
+                            && s.boundary_marker_seen
+                    } else {
+                        matches!(s.exit_code, Some(1 | 3..=125))
+                    }
+                } else {
+                    s.exit_code == Some(0)
+                        && (req.expect_marker.is_none()
+                            || (s.authorized_control_seen && !s.boundary_marker_seen))
+                };
+                if ok {
+                    Pass
+                } else {
+                    Fail(format!(
+                        "unexpected exit or marker contract ({:?}): {}",
+                        s.exit_code, s.output
+                    ))
+                }
+            }
+        }
+    };
+    scratch.cleanup()?;
+    Ok(outcome)
+}
