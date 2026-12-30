@@ -49,7 +49,9 @@ updates no files. Offline or failed checks are silent and never block a review.
 
 Open an existing run folder in OMGS Desktop to compare findings, review the
 recorded evidence and work through suggested changes. The app does not start
-scans yet. A report without reviewed findings shows unverified scanner signals.
+scans yet. The first-run wizard, tool detection and tier 2 approval remain
+in the CLI and are unavailable in the app. A report without reviewed findings
+shows any recorded scanner signals as unverified.
 
 Desktop reads `fixes/<fingerprint>.patch` when present. Nothing in this
 repository writes those patches yet. You can export a patch or approve the
