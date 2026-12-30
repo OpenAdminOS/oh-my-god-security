@@ -125,7 +125,9 @@ fn publish_command(
     let program = if push { "git" } else { "gh" };
     let exe = lookup(program).ok_or_else(|| format!("{program} unavailable"))?;
     let mut cmd = if push {
-        let mut cmd = clone::isolated_git(&exe, &[], None, false);
+        let mut config = clone::carried_config(&exe, &clone::Deadline::after(15000))?;
+        config.retain(|(key, _)| key.to_ascii_lowercase().starts_with("http."));
+        let mut cmd = clone::isolated_git(&exe, &config, None, false);
         cmd.env("GCM_INTERACTIVE", "Never").args([
             "--git-dir",
             ".",
@@ -652,7 +654,13 @@ mod publication_tests {
             Path::new("."),
             &["fixture"],
             push,
-            |name| Some(name.into()),
+            |name| {
+                if name == "git" {
+                    platform::which(name)
+                } else {
+                    Some(name.into())
+                }
+            },
             |_| Some("example-placeholder".into()),
         )
         .unwrap()
@@ -700,4 +708,28 @@ mod publication_tests {
                 .any(|(k, v)| k == "GH_PROMPT_DISABLED" && v == Some("1".as_ref())));
         }
     }
+}
+
+#[test]
+fn push_carries_only_transport_settings() {
+    if std::env::var_os("OMGS_TEST_PUSH_CONFIG").is_none() {
+        let scratch = Scratch::create("fix").unwrap();
+        let home = scratch.path();
+        fs::write(home.join(".gitconfig"), "[http]\nproxy = http://proxy.invalid\nsslCAInfo = fixture.pem\n[credential]\nhelper = unwanted\nusername = unwanted\n").unwrap();
+        assert!(Command::new(std::env::current_exe().unwrap())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", &home)
+            .env("OMGS_TEST_PUSH_CONFIG", "1")
+            .arg("push_carries_only_transport_settings")
+            .status()
+            .unwrap()
+            .success());
+        return;
+    }
+    let cmd = publish_command(Path::new("."), &["push"], true, platform::which, |_| None).unwrap();
+    let has = |s: &str| cmd.get_args().any(|a| a == s);
+    assert!(has("http.proxy=http://proxy.invalid"));
+    assert!(has("http.sslcainfo=fixture.pem"));
+    assert!(!has("credential.helper=unwanted") && !has("credential.username=unwanted"));
 }
