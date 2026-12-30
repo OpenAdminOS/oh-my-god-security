@@ -125,9 +125,12 @@ metadata have no shared budget.
 
 For one proposed fix, use
 `omgs orchestrate --run RUN --target REPO --fix FINGERPRINT --provider local`.
-Keep the run and output separate from the target. Review `fix-proposal.json`
-and `fix-proposal.md` privately. Credential, secret and generic sensor findings
-get deterministic briefs without sending source. Other proposals use bounded,
+Keep the run and output separate from the target. Review `fix-proposal-<fingerprint>.json`
+and `fix-proposal-<fingerprint>.md` privately. A new proposal attempt clears
+the previous pair for that fingerprint. Locked proposals require target
+HEAD to match the contract revision. Check the working tree separately. Contract
+`scope` and `exclusions` are free text that `--fix` does not enforce.
+Credential, secret and generic sensor findings get deterministic briefs without sending source. Other proposals use bounded,
 redacted excerpts. A secret scanner hit in any scoped file blocks sending source.
 Rotate and remove the secret first. Model text cannot change verdicts, gate decisions or target
 files. Obtain owner approval and verify with `omgs prove` before accepting a fix.

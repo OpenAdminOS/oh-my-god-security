@@ -43,6 +43,16 @@ impl Fixture {
         serde_json::from_slice(&fs::read(self.0.join("run").join(name)).unwrap()).unwrap()
     }
     #[cfg(unix)]
+    fn clean(&self) {
+        for entry in fs::read_dir(self.0.join("run")).unwrap().flatten() {
+            assert!(
+                !entry.path().is_dir() || entry.file_name() == "proofs",
+                "unexpected directory {:?}",
+                entry.path()
+            );
+        }
+    }
+    #[cfg(unix)]
     fn fake(&self, id: &str, body: &str) {
         use std::os::unix::fs::PermissionsExt;
         let p = self.0.join("bin").join(id);
@@ -118,7 +128,9 @@ fn external() {
             .output()
             .unwrap()
     };
-    f.fake("codex",r#"echo '{"summary":"guard","test_idea":"reject invalid input","edits":[{"path":"app/api/a/route.ts","old_text":"return value;","new_text":"return checked;"}]}' > message"#);
+    f.fake("codex",r#"/bin/cat "$HOME/prompt-copy" >&2
+/usr/bin/head -c 70000 /dev/zero >&2
+echo '{"summary":"guard","test_idea":"reject invalid input","edits":[{"path":"app/api/a/route.ts","old_text":"return value;","new_text":"return checked;"}]}' > message"#);
     fs::remove_file(f.0.join("prompt-copy")).unwrap();
     let sensors = f.0.join("run/sensors.json");
     for tool in ["gitleaks", "trufflehog"] {
@@ -135,16 +147,26 @@ fn external() {
         assert!(!f.0.join("prompt-copy").exists());
         assert_eq!(f.read("run-metadata.json")["agent_calls_used"], 1);
     }
-    fs::remove_file(sensors).unwrap();
+    let mut report = f.read("sensors.json");
+    report["hits"][0]["file"] = json!("missing.rs");
+    omgs::runmeta::write_atomic(&sensors, &report.to_string()).unwrap();
     let r = fix();
     assert!(r.status.success(), "{r:?}");
-    assert_eq!(f.read("fix-proposal.json")["proposal"]["summary"], "guard");
+    assert_eq!(
+        f.read("fix-proposal-omgs-d7c7756a1f68ec92.json")["proposal"]["summary"],
+        "guard"
+    );
+    f.clean();
+    let proposal = f.0.join("run/fix-proposal-omgs-d7c7756a1f68ec92.md");
+    assert!(proposal.exists());
     let prompt = fs::read_to_string(f.0.join("prompt-copy")).unwrap();
     assert!(prompt.contains("return value;") && !prompt.contains("SYNTHETIC_SENTINEL"));
     assert_eq!(fs::read_to_string(&source).unwrap(), original);
     fs::rename(&source, target.join("real")).unwrap();
     std::os::unix::fs::symlink(target.join("real"), &source).unwrap();
     assert!(!fix().status.success());
+    assert!(!proposal.exists() && !proposal.with_extension("json").exists());
+    f.clean();
     for body in [
         "exit 2",
         "echo garbage",
@@ -152,7 +174,13 @@ fn external() {
         r#"echo '{"result":"{\"summary\":\"bad\",\"confirmed\":[]}"}'"#,
     ] {
         f.fake("claude", body);
-        assert!(!invoke("claude").output().unwrap().status.success());
+        let r = invoke("claude").output().unwrap();
+        assert!(!r.status.success());
+        if body.contains("100000") {
+            let e = String::from_utf8_lossy(&r.stderr);
+            assert!(e.contains("exceeded output limit") && !e.contains("XXX"));
+        }
+        f.clean();
         assert_eq!(
             f.read("orchestration.json")["confirmed"]
                 .as_array()
@@ -161,25 +189,91 @@ fn external() {
             2
         );
     }
-    f.fake("claude", "echo $$ > \"$HOME/pid\"; exec /bin/sleep 30");
-    let r = invoke("claude")
-        .args(["--timeout-ms", "800"])
-        .output()
-        .unwrap();
-    assert!(
-        String::from_utf8_lossy(&r.stderr).contains("timed out"),
-        "{r:?}"
+    f.fake(
+        "claude",
+        r#"/bin/cat "$HOME/prompt-copy" >&2
+printf '%0900d\npassword=SYNTHETIC_TAIL_SECRET\n\033[31mprovider unavailable\n' 0 >&2
+exit 1"#,
     );
-    let pid = fs::read_to_string(f.0.join("pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
-    assert!(fs::read_dir(f.0.join("run"))
-        .unwrap()
-        .flatten()
-        .all(|e| !e.path().join("prompt").exists()));
+    let r = invoke("claude").output().unwrap();
+    let e = String::from_utf8_lossy(&r.stderr);
+    assert!(
+        e.contains("provider unavailable")
+            && !e.contains("SYNTHETIC_TAIL_SECRET")
+            && !e.contains('\x1b')
+            && !e.contains("omgs-d7c"),
+        "{e}"
+    );
+    f.clean();
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupt_and_timeout_clean_provider_tree() {
+    use std::{
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    for interrupt in [false, true] {
+        let f = Fixture::new();
+        f.fake(
+            "claude",
+            r#"/bin/sleep 30 &
+echo "$!" > "$HOME/pid"
+wait"#,
+        );
+        let child = f
+            .cmd()
+            .env("HOME", &f.0)
+            .args([
+                "--provider",
+                "claude",
+                "--allow-external",
+                "--timeout-ms",
+                if interrupt { "10000" } else { "1200" },
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let pid = loop {
+            if let Some(pid) = fs::read_to_string(f.0.join("pid"))
+                .ok()
+                .and_then(|p| p.trim().parse::<i32>().ok())
+            {
+                break pid;
+            }
+            assert!(start.elapsed() < Duration::from_secs(8));
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        if interrupt {
+            assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+        }
+        let r = child.wait_with_output().unwrap();
+        assert!(
+            !r.status.success()
+                && String::from_utf8_lossy(&r.stderr).contains(if interrupt {
+                    "interrupted"
+                } else {
+                    "timed out"
+                }),
+            "{r:?}"
+        );
+        let start = Instant::now();
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "surviving grandchild {pid}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        f.clean();
+    }
 }
 
 #[cfg(unix)]
@@ -242,4 +336,60 @@ fn admission_precedes_dispatch() {
     let r = invoke();
     assert!(r.status.success(), "{r:?}");
     assert!(!run.join("run-metadata.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn locked_proposal_checks_head_before_charging() {
+    let f = Fixture::new();
+    let target = f.0.join("repo");
+    fs::create_dir_all(target.join("app/api/a")).unwrap();
+    fs::write(target.join("app/api/a/route.ts"), "return value;").unwrap();
+    fs::create_dir(target.join(".git")).unwrap();
+    let head = target.join(".git/HEAD");
+    fs::write(&head, "b".repeat(40)).unwrap();
+    let revision = "a".repeat(40);
+    let role = json!({"provider":"codex","model":"example","location":"hosted"});
+    let mut meta = f.read("run-metadata.json");
+    meta["source_ref"] = json!(revision);
+    meta["contract_required"] = json!(true);
+    meta["execution_contract"] = json!({"version":1,"source_ref":revision,"scope":["app"],"exclusions":[],
+        "roles":{"guard":role,"hunter":role,"verifier":role,"evaluator":role},
+        "verification":"sandbox_tests","retention":"reports_only","pilot_call_limit":3,"accepted_by":"owner"});
+    meta["readiness"] = json!({"source_ref":revision,"checks":{}});
+    for k in ["model", "storage", "source", "validation", "cleanup"] {
+        meta["readiness"]["checks"][k] = json!({"state":"passed","evidence":"fixture"});
+    }
+    meta["pilot"] = json!({"hunter":"red","verifier":"blue","evaluator":"independent","source_accuracy":true,"counterevidence":true,"structured_output":true,"evidence":["source"]});
+    omgs::runmeta::write_atomic(&f.0.join("run/run-metadata.json"), &meta.to_string()).unwrap();
+    f.fake("codex",r#"echo '{"summary":"guard","test_idea":"reject invalid input","edits":[{"path":"app/api/a/route.ts","old_text":"return value;","new_text":"return checked;"}]}' > message"#);
+    let fix = || {
+        f.cmd()
+            .env("HOME", &f.0)
+            .args([
+                "--provider",
+                "codex",
+                "--model",
+                "example",
+                "--allow-external",
+                "--fix",
+                "omgs-d7c7756a1f68ec92",
+                "--target",
+            ])
+            .arg(&target)
+            .output()
+            .unwrap()
+    };
+    let r = fix();
+    assert!(
+        !r.status.success() && String::from_utf8_lossy(&r.stderr).contains("target revision"),
+        "{r:?}"
+    );
+    assert!(!f.0.join("prompt-copy").exists());
+    assert_eq!(f.read("run-metadata.json"), meta);
+    fs::write(&head, revision).unwrap();
+    let r = fix();
+    assert!(r.status.success(), "{r:?}");
+    assert_eq!(f.read("run-metadata.json")["agent_calls_used"], 1);
+    f.clean();
 }

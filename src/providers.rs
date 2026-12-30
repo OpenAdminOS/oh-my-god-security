@@ -434,15 +434,19 @@ impl Request<'_> {
         if r.timed_out {
             return Err("external CLI timed out".into());
         }
-        if !r.success || !r.cleanup_complete || !r.capture_complete || r.output_bytes_total > 65536
-        {
-            return Err(format!(
-                "external CLI failed or exceeded output limit: {}",
-                platform::escape_controls(&crate::proof::redact(&r.output))
-                    .chars()
-                    .take(500)
-                    .collect::<String>()
-            ));
+        if r.interrupted {
+            return Err("external CLI interrupted".into());
+        }
+        // Capture completeness means both pipes drained cleanly. The supervisor
+        // retains a bounded prefix even when the CLI echoes a much larger prompt.
+        if r.output_bytes_total > 65536 && (!codex || !r.success) {
+            return Err("external CLI exceeded output limit".into());
+        }
+        if !r.success || !r.cleanup_complete || !r.capture_complete {
+            let diagnostic = r.output.replace(prompt, "[prompt omitted]");
+            let safe = platform::escape_controls(&crate::proof::redact(&diagnostic));
+            let start = safe.char_indices().rev().nth(499).map_or(0, |(i, _)| i);
+            return Err(format!("external CLI failed: {}", &safe[start..]));
         }
         if codex {
             return String::from_utf8(
@@ -466,7 +470,18 @@ fn err(e: std::io::Error) -> String {
 struct Private(PathBuf);
 impl Drop for Private {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        for attempt in 0..=3 {
+            let _ = std::fs::remove_file(self.0.join("prompt"));
+            match std::fs::remove_dir_all(&self.0) {
+                Ok(()) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Err(e) if attempt == 3 => crate::out::err(&format!(
+                    "warning: could not remove private provider directory {}: {e}",
+                    self.0.display()
+                )),
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
     }
 }
 

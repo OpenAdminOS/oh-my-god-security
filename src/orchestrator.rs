@@ -16,6 +16,7 @@ struct Snapshot {
     totals: Value,
     secret_paths: BTreeSet<String>,
     managed: bool,
+    locked_revision: Option<String>,
 }
 
 fn normalized(path: &str) -> String {
@@ -32,13 +33,13 @@ fn normalized(path: &str) -> String {
     parts.join("/").to_lowercase()
 }
 
-fn load(run: &Path, out: &Path, target: Option<&Path>) -> Result<Snapshot> {
+fn load(
+    run: &Path,
+    out: &Path,
+    target: Option<&Path>,
+    proposal_name: Option<&str>,
+) -> Result<Snapshot> {
     runmeta::with_archive_lock(run, || {
-        let file = crate::shape::findings(&artifact::text(
-            run,
-            Path::new("findings.json"),
-            artifact::FINDINGS_BYTES,
-        )?)?;
         let meta = runmeta::read_optional(run)?;
         let managed = meta.is_some();
         let saved = meta.unwrap_or_default();
@@ -54,6 +55,23 @@ fn load(run: &Path, out: &Path, target: Option<&Path>) -> Result<Snapshot> {
                 }
             }
         }
+        if let Some(name) = proposal_name.filter(|_| out.exists()) {
+            platform::check_private_dir(out).map_err(|e| e.to_string())?;
+            for ext in ["json", "md"] {
+                match std::fs::remove_file(out.join(format!("{name}.{ext}"))) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(format!("cannot clear prior proposal: {e}"))
+                    }
+                    _ => (),
+                }
+            }
+        }
+        let file = crate::shape::findings(&artifact::text(
+            run,
+            Path::new("findings.json"),
+            artifact::FINDINGS_BYTES,
+        )?)?;
+        let locked_revision = crate::contract::load(&saved)?.map(|c| c.source_ref);
         let view = crate::review::View::for_publication_locked(run, &file, &saved)?;
         if let Some(e) = view.validation_errors().first() {
             return Err(format!("invalid findings: {e}"));
@@ -71,7 +89,7 @@ fn load(run: &Path, out: &Path, target: Option<&Path>) -> Result<Snapshot> {
                 report.tools_run.into_iter().map(|t| (t, 0)).collect();
             for hit in report.hits {
                 if matches!(hit.tool.as_str(), "gitleaks" | "trufflehog") {
-                    secret_paths.insert(normalized(&hit.file));
+                    secret_paths.insert(hit.file);
                 }
                 *counts.entry(hit.tool).or_default() += 1;
             }
@@ -83,6 +101,7 @@ fn load(run: &Path, out: &Path, target: Option<&Path>) -> Result<Snapshot> {
             totals,
             secret_paths,
             managed,
+            locked_revision,
         })
     })
 }
@@ -108,6 +127,37 @@ struct Source {
     blocked: Vec<Range<usize>>,
     excerpt: String,
 }
+// Sensor names use display escaping. Keep the original spelling for OS
+// identity checks because Unicode normalization and case folding vary by volume.
+fn check_secrets(target: &Path, files: &[Source], hits: &BTreeSet<String>) -> Result<()> {
+    let refused = "a scoped file may have a secret scanner hit; rotate and remove the secret first";
+    for hit in hits {
+        let text = normalized(hit);
+        let decoded = hit.replace("%5C", "\\").replace("%25", "%");
+        let relative = Path::new(decoded.trim_start_matches("./"));
+        if !paths::safe_relative(relative) || hit.contains(['\\', ':']) {
+            return Err(refused.into());
+        }
+        let candidate = target.join(relative);
+        let exists = candidate.try_exists().map_err(|_| refused)?;
+        if !exists && (!hit.is_ascii() || hit.contains('%')) {
+            return Err(refused.into());
+        }
+        for source in files {
+            let display = platform::escape_controls(&paths::display(Path::new(&source.path)));
+            if text == normalized(&display)
+                || text == normalized(&source.path)
+                || (exists
+                    && paths::overlaps(&candidate, &target.join(&source.path))
+                        .map_err(|_| refused)?)
+            {
+                return Err(refused.into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn sources(f: &Finding, target: &Path) -> Result<Vec<Source>> {
     if f.locations.len() >= 8 {
         return Err("proposal limited to eight locations".into());
@@ -282,23 +332,22 @@ fn enrich(
         return Err("hosted service sends content externally and requires --allow-external".into());
     }
     let records = &snapshot.records;
+    let fix_target = fix.and(target);
+    let initial_head = fix_target.and_then(crate::proof::git_head);
     let (data, files, class) = if let Some(fp) = fix {
         let f = records
             .iter()
             .find(|f| f.fingerprint == fp)
             .ok_or("fix requires a confirmed fingerprint")?;
-        if !sensitive(f)
-            && locations(f).any(|loc| {
-                let display = platform::escape_controls(&paths::display(Path::new(&loc.path)));
-                snapshot.secret_paths.contains(&normalized(&display))
-                    || snapshot.secret_paths.contains(&normalized(&loc.path))
-            })
+        let target = target.ok_or("fix requires --target")?;
+        if snapshot
+            .locked_revision
+            .as_ref()
+            .is_some_and(|revision| initial_head.as_ref() != Some(revision))
         {
-            return Err(
-                "a scoped file has a secret scanner hit; rotate and remove the secret first".into(),
-            );
+            return Err("fix target revision differs from locked source_ref".into());
         }
-        let files = sources(f, target.ok_or("fix requires --target")?)?;
+        let files = sources(f, target)?;
         if sensitive(f) {
             let summary = if f.attack_class == "sensor_hit" {
                 "Review the existing brief. Upgrade affected dependencies to a supported patched version. For exposed credentials rotate and remove them."
@@ -307,6 +356,7 @@ fn enrich(
             };
             return Ok(json!({"deterministic":true,"summary":summary,"edits":[]}));
         }
+        check_secrets(target, &files, &snapshot.secret_paths)?;
         let snippets = files
             .iter()
             .map(|s| json!({"path":s.path,"excerpt":s.excerpt}))
@@ -338,7 +388,13 @@ fn enrich(
         let text = prompt(n, &data, class)?;
         if snapshot.managed {
             runmeta::update(run, |m| {
-                crate::contract::check_remediation(run, m, provider, model)?;
+                crate::contract::check_remediation(
+                    run,
+                    m,
+                    provider,
+                    model,
+                    fix_target.map(|t| (t, initial_head.as_deref())),
+                )?;
                 crate::budget::charge_calls_locked(run, m, 1)
             })?;
         } else {
@@ -355,7 +411,13 @@ fn enrich(
     parse(&raw, &files)
 }
 
-fn publish(out: &Path, name: &str, title: &str, v: &Value) -> Result<()> {
+fn stage(
+    tx: &mut runmeta::Transaction,
+    out: &Path,
+    name: &str,
+    title: &str,
+    v: &Value,
+) -> Result<()> {
     let text = serde_json::to_string_pretty(v).map_err(|e| e.to_string())?;
     let mut md = format!("# {title}\n\n");
     // All untrusted fields are indented code blocks, including multiline text.
@@ -433,8 +495,9 @@ fn publish(out: &Path, name: &str, title: &str, v: &Value) -> Result<()> {
         }
         block("Test idea", &p["test_idea"]);
     }
-    runmeta::write_atomic(&out.join(format!("{name}.json")), &text)?;
-    runmeta::write_atomic(&out.join(format!("{name}.md")), &md)
+    tx.text(out.join(format!("{name}.json")), text);
+    tx.text(out.join(format!("{name}.md")), md);
+    Ok(())
 }
 
 pub fn run(args: &[(&str, Option<&str>)]) -> Result<()> {
@@ -482,7 +545,10 @@ pub fn run(args: &[(&str, Option<&str>)]) -> Result<()> {
         }
     }
     platform::check_private_dir(run).map_err(|e| e.to_string())?;
-    let snapshot = load(run, out, target)?;
+    let proposal_name = fix
+        .filter(|fp| crate::model::is_fingerprint(fp))
+        .map(|fp| format!("fix-proposal-{fp}"));
+    let snapshot = load(run, out, target, proposal_name.as_deref())?;
     let records = &snapshot.records;
     platform::create_private_tree(out).map_err(|e| e.to_string())?;
     let mut report = json!({
@@ -490,6 +556,7 @@ pub fn run(args: &[(&str, Option<&str>)]) -> Result<()> {
         "confirmed": records.iter().map(entry).collect::<Vec<_>>(),
         "unreviewed_sensors": snapshot.totals
     });
+    let mut tx = runmeta::Transaction::default();
     let mut failure = None;
     if let Some(id) = provider {
         let req = Request {
@@ -504,7 +571,13 @@ pub fn run(args: &[(&str, Option<&str>)]) -> Result<()> {
             Ok(v) if fix.is_some() => {
                 let warning = "Unverified proposal. Owner approval and omgs prove required.";
                 let proposal = json!({"schema_version":1,"warning":warning,"fingerprint":fix,"model_written":v["deterministic"]!=true,"proposal":v});
-                publish(out, "fix-proposal", warning, &proposal)?;
+                stage(
+                    &mut tx,
+                    out,
+                    proposal_name.as_deref().ok_or("invalid fingerprint")?,
+                    warning,
+                    &proposal,
+                )?;
                 report["proposal_for"] = json!(fix);
             }
             Ok(v) => report["model_written_unverified"] = v,
@@ -515,12 +588,14 @@ pub fn run(args: &[(&str, Option<&str>)]) -> Result<()> {
             }
         }
     }
-    publish(
+    stage(
+        &mut tx,
         out,
         "orchestration",
         "Confirmed remediation · sensor totals are unreviewed and do not establish safety",
         &report,
     )?;
+    tx.commit()?;
     crate::out::line(&format!(
         "{} confirmed remediation entries. Wrote orchestration.json and orchestration.md.",
         records.len()
@@ -608,6 +683,32 @@ mod tests {
         ] {
             f.location.path = path.into();
             assert!(matches!(sources(&f,&root),Err(e) if e.contains("unsafe")));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn secret_hit_follows_filesystem_normalization() {
+        let root = platform::temp_root()
+            .unwrap()
+            .join(platform::random_nonce().unwrap());
+        platform::create_private_dir_new(&root).unwrap();
+        let nfd = "cafe\u{301}.ts";
+        let nfc = "café.ts";
+        std::fs::write(root.join(nfd), "synthetic").unwrap();
+        let files = [Source {
+            path: nfc.into(),
+            text: String::new(),
+            excerpt: String::new(),
+            range: 0..0,
+            blocked: vec![],
+        }];
+        if root.join(nfc).exists() {
+            assert_ne!(normalized(nfc), normalized(nfd));
+            assert!(check_secrets(&root, &files, &BTreeSet::from([nfd.into()])).is_err());
+        }
+        for unresolved in ["absent-é", "absent%25"] {
+            assert!(check_secrets(&root, &files, &BTreeSet::from([unresolved.into()])).is_err());
         }
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -290,6 +290,7 @@ pub(crate) fn check_remediation(
     m: &Map<String, Value>,
     provider: &str,
     model: Option<&str>,
+    fix: Option<(&Path, Option<&str>)>,
 ) -> Result<(), String> {
     require_if_marked(m)?;
     // Includes the family cleanup barrier and protected parent checks.
@@ -307,6 +308,11 @@ pub(crate) fn check_remediation(
         }
         ready(m)?;
         require_pilot(m)?;
+        // A proposal reads source without executing it. Proof-only conditions
+        // remain in check_proof, while both paths bind to the locked revision.
+        if let Some((target, head)) = fix {
+            check_revision(&c, Some(target), head, "fix")?;
+        }
     }
     Ok(())
 }
@@ -547,12 +553,24 @@ pub fn check_proof_target(
 ) -> Result<(), String> {
     check_proof(m)?;
     if let Some(c) = load(m)? {
-        let head = target.and_then(crate::proof::git_head);
-        if expected_head != Some(c.source_ref.as_str())
-            || head.as_deref() != Some(c.source_ref.as_str())
-        {
-            return Err("proof target revision differs from locked source_ref".into());
-        }
+        check_revision(&c, target, expected_head, "proof")?;
+    }
+    Ok(())
+}
+
+fn check_revision(
+    c: &Contract,
+    target: Option<&Path>,
+    expected_head: Option<&str>,
+    kind: &str,
+) -> Result<(), String> {
+    let head = target.and_then(crate::proof::git_head);
+    if expected_head != Some(c.source_ref.as_str())
+        || head.as_deref() != Some(c.source_ref.as_str())
+    {
+        return Err(format!(
+            "{kind} target revision differs from locked source_ref"
+        ));
     }
     Ok(())
 }
