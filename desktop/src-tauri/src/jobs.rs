@@ -19,6 +19,7 @@ pub struct Jobs {
 pub struct Job {
     cancel: AtomicBool,
     start: u64,
+    excluded: Vec<PathBuf>,
     kind: String,
     app: Option<tauri::AppHandle>,
     #[cfg(test)]
@@ -32,13 +33,26 @@ impl Jobs {
         }
         let job = Arc::new(Job {
             app: Some(app),
+            excluded: [&request.run, &request.target]
+                .into_iter()
+                .filter_map(|path| path.canonicalize().ok())
+                .collect(),
             kind: request.action.clone(),
             start: omgs::runmeta::now_ms(),
             ..Default::default()
         });
         *active = Some(job.clone());
         drop(active);
-        job.emit("running", "Starting");
+        job.emit(
+            "running",
+            match request.action.as_str() {
+                "load_run" => "Reading report",
+                "apply_patch" => "Applying fixes",
+                "open_pull_request" => "Preparing draft",
+                "export_patch" => "Exporting patch",
+                _ => "Reading records",
+            },
+        );
         let result = dispatch(&job, request);
         let mut active = self.active.lock().unwrap();
         let state = match &result {
@@ -118,12 +132,17 @@ impl Job {
             .into_iter()
             .filter(|d| d.is_absolute())
             .filter_map(|d| d.canonicalize().ok())
-            .filter(|d| d.is_dir() && !d.starts_with(dir))
+            .filter(|d| {
+                d.is_dir()
+                    && !d.starts_with(dir)
+                    && !self.excluded.iter().any(|root| d.starts_with(root))
+            })
             .collect();
         let exe = dirs
             .iter()
             .map(|d| d.join(format!("{tool}{}", std::env::consts::EXE_SUFFIX)))
-            .find(|p| p.is_file());
+            .filter_map(|p| p.canonicalize().ok())
+            .find(|p| p.is_file() && !self.excluded.iter().any(|root| p.starts_with(root)));
         #[cfg(test)]
         let exe = if tool == "gh" {
             self.fake_gh.clone()

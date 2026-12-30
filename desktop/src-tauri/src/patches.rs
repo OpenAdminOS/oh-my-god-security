@@ -26,10 +26,19 @@ fn parse(text: String) -> Result<Patch> {
     let (mut changes, mut hunks) = (0, 0);
     let mut files = BTreeMap::new();
     while let Some(header) = lines.next() {
-        let (path, b) = header
-            .strip_prefix("diff --git a/")
-            .and_then(|s| s.split_once(" b/"))
-            .ok_or(INVALID)?;
+        // The core quotes both names in proposed-tests.patch.
+        let quoted = header.starts_with(r#"diff --git "a/"#);
+        let (path, b) = if quoted {
+            header
+                .strip_prefix(r#"diff --git "a/"#)
+                .and_then(|s| s.strip_suffix('"'))
+                .and_then(|s| s.split_once(r#"" "b/"#))
+        } else {
+            header
+                .strip_prefix("diff --git a/")
+                .and_then(|s| s.split_once(" b/"))
+        }
+        .ok_or(INVALID)?;
         if path != b
             || path.len() > 512
             || path.split('/').any(|p| {
@@ -60,13 +69,14 @@ fn parse(text: String) -> Result<Patch> {
                 return Err(INVALID.into());
             }
         }
+        let quote = if quoted { "\"" } else { "" };
         let old = if new {
             "--- /dev/null".to_owned()
         } else {
-            format!("--- a/{path}")
+            format!("--- {quote}a/{path}{quote}")
         };
         if lines.next() != Some(&old)
-            || lines.next() != Some(&format!("+++ b/{path}"))
+            || lines.next() != Some(&format!("+++ {quote}b/{path}{quote}"))
             || files.insert(path.into(), new).is_some()
             || files.len() > 100
         {
@@ -514,6 +524,50 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+    #[test]
+    fn proposed_tests_and_export() {
+        let (tmp, j, mut r) = setup();
+        let text="diff --git \"a/tests/label\" \"b/tests/label\"\nnew file mode 100644\n--- /dev/null\n+++ \"b/tests/label\"\n@@ -0,0 +1,1 @@\n+label\n";
+        fs::write(r.run.join("proposed-tests.patch"), text).unwrap();
+        fs::write(r.run.join("findings.json"), r#"{"findings":[]}"#).unwrap();
+        let view = reports::load(&j, &r).unwrap();
+        assert_eq!(view["rows"][0]["title"], "Add regression tests");
+        assert!(view["rows"][0]["patch"]["error"].is_null());
+        r.ids = vec!["tests".into()];
+        r.sha256s = vec![digest(text.as_bytes())];
+        r.action = "export_patch".into();
+        r.folder = r.target.clone();
+        assert!(execute(&j, &r).is_err());
+        r.folder = tmp.path().join("export");
+        fs::create_dir(&r.folder).unwrap();
+        execute(&j, &r).unwrap();
+        let dest = fs::read_dir(&r.folder)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(
+            fs::read_to_string(dest.join("changes.patch")).unwrap(),
+            text
+        );
+        assert!(dest.join("handoff.md").is_file());
+        r.action = "apply_patch".into();
+        execute(&j, &r).unwrap();
+        assert_eq!(
+            fs::read_to_string(r.target.join("tests/label")).unwrap(),
+            "label\n"
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn no_checkout_links() {
+        let (tmp, j, r) = setup();
+        let path = r.target.join("note");
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), &path).unwrap();
+        assert!(execute(&j, &r).unwrap_err().contains("links"));
     }
     #[test]
     fn atomic() {
