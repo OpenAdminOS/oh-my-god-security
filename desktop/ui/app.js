@@ -1,290 +1,451 @@
-const $ = selector => document.querySelector(selector)
-const main = $('main'), panel = $('aside'), dialog = $('dialog'), runs = $('#runs')
-const {invoke} = window.__TAURI__.core
-const labels = ['Traced','Test proven','Independently checked','Fix re-tested']
-const levels = ['critical','high','medium','low','informational']
-const groups = {safe:'Safe batch-fix',review:'Review-first patch',guided:'Guided checklist'}
-const basename = path => path.split(/[\\/]/).pop()
-const cap = s => s[0].toUpperCase()+s.slice(1)
-const locationOf = l => l ? l.path+(l.line ? ':'+l.line : '') : ''
-const plural = (n,word) => n+' '+word+(n===1?'':'s')
+const $ = (selector) => document.querySelector(selector)
+const main = $('main'),
+  panel = $('aside'),
+  dialog = $('dialog'),
+  runs = $('#runs')
+const { invoke } = window.__TAURI__.core
+const labels = ['Traced', 'Test proven', 'Independently checked', 'Fix re-tested']
+const levels = ['critical', 'high', 'medium', 'low', 'informational']
+const groups = { safe: 'Safe batch-fix', review: 'Review-first patch', guided: 'Guided checklist' }
+const basename = (path) => path.split(/[\\/]/).pop()
+const cap = (s) => s[0].toUpperCase() + s.slice(1)
+const locationOf = (l) => (l ? l.path + (l.line ? ':' + l.line : '') : '')
+const plural = (n, word) => n + ' ' + word + (n === 1 ? '' : 's')
 let report, active, returnFocus
 function el(tag, text, cls, ...children) {
-  const node=document.createElement(tag)
-  if(text!=null) node.textContent=text
-  if(cls) node.className=cls
+  const node = document.createElement(tag)
+  if (text != null) node.textContent = text
+  if (cls) node.className = cls
   node.append(...children)
   return node
 }
-const box=(cls,...children)=>el('div',null,cls,...children)
-const note=text=>el('p',text,'muted')
-const message=text=>$('#message').textContent=String(text)
-function action(text,fn,cls='',disabled=false){
-  const button=el('button',text,cls)
-  button.disabled=!!disabled
-  button.onclick=()=>Promise.resolve().then(fn).catch(message)
+const box = (cls, ...children) => el('div', null, cls, ...children)
+const note = (text) => el('p', text, 'muted')
+const message = (text) => ($('#message').textContent = String(text))
+function action(text, fn, cls = '', disabled = false) {
+  const button = el('button', text, cls)
+  button.disabled = !!disabled
+  button.onclick = () => Promise.resolve().then(fn).catch(message)
   return button
 }
-const choose=()=>invoke('plugin:dialog|open',{options:{directory:true,multiple:false}})
-const request=(action,fields={})=>invoke('request',{input:{action,...fields}})
-function stop(){
-  if(!active)return
-  $('#stop').disabled=true
-  $('#stop').textContent='Stopping…'
+const choose = () => invoke('plugin:dialog|open', { options: { directory: true, multiple: false } })
+const request = (action, fields = {}) => invoke('request', { input: { action, ...fields } })
+function stop() {
+  if (!active) return
+  $('#stop').disabled = true
+  $('#stop').textContent = 'Stopping…'
   invoke('stop_job').catch(message)
 }
-$('#stop').onclick=stop
-function status(){
-  if(!active){$('#status').textContent='Offline';return}
-  const elapsed=Math.max(0,Math.floor((Date.now()-active.start)/1000))
-  $('#status').textContent=active.line+' · '+Math.floor(elapsed/60)+':'+String(elapsed%60).padStart(2,'0')
+$('#stop').onclick = stop
+function status() {
+  if (!active) {
+    $('#status').textContent = 'Offline'
+    return
+  }
+  const elapsed = Math.max(0, Math.floor((Date.now() - active.start) / 1000))
+  $('#status').textContent =
+    active.line + ' · ' + Math.floor(elapsed / 60) + ':' + String(elapsed % 60).padStart(2, '0')
 }
-setInterval(status,1000)
-document.addEventListener('keydown',event=>{
-  if((event.metaKey||event.ctrlKey)&&event.key==='.'){event.preventDefault();stop()}
-  if(event.key==='Escape'&&!dialog.open)closePanel()
+setInterval(status, 1000)
+document.addEventListener('keydown', (event) => {
+  if ((event.metaKey || event.ctrlKey) && event.key === '.') {
+    event.preventDefault()
+    stop()
+  }
+  if (event.key === 'Escape' && !dialog.open) closePanel()
 })
-function closePanel(){
-  panel.hidden=true
+function closePanel() {
+  panel.hidden = true
   panel.replaceChildren()
   returnFocus?.focus()
 }
-function picker(label,value,placeholder){
-  const input=el('input')
-  input.value=value
-  input.placeholder=placeholder
-  input.setAttribute('aria-label',label)
-  const button=action('Choose',async()=>{
-    const path=await choose()
-    if(path){input.value=path;input.dispatchEvent(new Event('input'))}
+function picker(label, value, placeholder) {
+  const input = el('input')
+  input.value = value
+  input.placeholder = placeholder
+  input.setAttribute('aria-label', label)
+  const button = action('Choose', async () => {
+    const path = await choose()
+    if (path) {
+      input.value = path
+      input.dispatchEvent(new Event('input'))
+    }
   })
-  return {input,node:box('',el('label',label),box('line',input,button))}
+  return { input, node: box('', el('label', label), box('line', input, button)) }
 }
-function home(){
+function home() {
   message('')
   closePanel()
-  runs.value=''
-  const run=picker('Report folder',report?.run||'','Path to an existing run')
-  const target=picker('Git checkout (optional)',report?.target||'','Path to the matching repository')
-  const submit=action('Load report',()=>load(run.input.value,target.input.value),'primary')
-  const reason=note('')
-  run.input.oninput=()=>{
-    submit.disabled=!run.input.value.trim()
-    reason.textContent=submit.disabled?'Choose a report folder first.':''
+  runs.value = ''
+  const run = picker('Report folder', report?.run || '', 'Path to an existing run')
+  const target = picker('Git checkout (optional)', report?.target || '', 'Path to the matching repository')
+  const submit = action('Load report', () => load(run.input.value, target.input.value), 'primary')
+  const reason = note('')
+  run.input.oninput = () => {
+    submit.disabled = !run.input.value.trim()
+    reason.textContent = submit.disabled ? 'Choose a report folder first.' : ''
   }
   run.input.oninput()
-  const steps=[
-    ['Open an existing report','Read the recorded decisions and supporting evidence. The report stays unchanged.'],
-    ['Review the findings','Compare confirmed problems and questions that still need an answer.'],
-    ['Choose a fix','Review the diff before applying, exporting or opening a draft pull request.']
+  const steps = [
+    [
+      'Open an existing report',
+      'Read the recorded decisions and supporting evidence. The report stays unchanged.',
+    ],
+    ['Review the findings', 'Compare confirmed problems and questions that still need an answer.'],
+    ['Choose a fix', 'Review the diff before applying, exporting or opening a draft pull request.'],
   ]
-  main.replaceChildren(box('welcome',box('',...steps.map(([title,text],i)=>box('step',el('span',i+1),box('',el('h3',title),note(text))))),
-    el('section',null,'',el('h1','Open a report'),run.node,target.node,note('A checkout is only needed for patch actions.'),box('actions',submit,reason))))
+  main.replaceChildren(
+    box(
+      'welcome',
+      box(
+        '',
+        ...steps.map(([title, text], i) =>
+          box('step', el('span', i + 1), box('', el('h3', title), note(text))),
+        ),
+      ),
+      el(
+        'section',
+        null,
+        '',
+        el('h1', 'Open a report'),
+        run.node,
+        target.node,
+        note('A checkout is only needed for patch actions.'),
+        box('actions', submit, reason),
+      ),
+    ),
+  )
 }
-$('#open').onclick=home
-runs.onchange=()=>runs.value?load(runs.value,'').catch(message):home()
-async function load(run,target){
+$('#open').onclick = home
+runs.onchange = () => (runs.value ? load(runs.value, '').catch(message) : home())
+async function load(run, target) {
   message('')
-  const result=await request('load_run',{run,target})
-  report=result
-  if(!Array.from(runs.options).some(o=>o.value===result.run))runs.add(new Option(result.run,result.run))
-  runs.value=result.run
-  runs.selectedOptions[0].textContent=basename(result.target||result.run)+'  /  '+basename(result.run)
-  runs.title=result.run
+  const result = await request('load_run', { run, target })
+  report = result
+  if (!Array.from(runs.options).some((o) => o.value === result.run))
+    runs.add(new Option(result.run, result.run))
+  runs.value = result.run
+  runs.selectedOptions[0].textContent = basename(result.target || result.run) + '  /  ' + basename(result.run)
+  runs.title = result.run
   closePanel()
   dashboard()
-  main.scrollTop=0
+  main.scrollTop = 0
 }
-function rail(row,large=false){
-  const bar=box(large?'gates':'rail')
-  bar.setAttribute('aria-label','Verification gate')
-  row.gate.forEach(([state,evidence],i)=>{
-    const segment=el(large?'section':'span',large?labels[i]:null,state)
-    segment.title=labels[i]+' · '+state+' · '+evidence
-    segment.setAttribute('aria-label',segment.title)
-    if(large)segment.append(el('small',cap(state)),el('small',evidence))
+function rail(row, large = false) {
+  const bar = box(large ? 'gates' : 'rail')
+  bar.setAttribute('aria-label', 'Verification gate')
+  row.gate.forEach(([state, evidence], i) => {
+    const segment = el(large ? 'section' : 'span', large ? labels[i] : null, state)
+    segment.title = labels[i] + ' · ' + state + ' · ' + evidence
+    segment.setAttribute('aria-label', segment.title)
+    if (large) segment.append(el('small', cap(state)), el('small', evidence))
     bar.append(segment)
   })
   return bar
 }
-function breakdown(){
-  const bar=box('bar'),legend=box('legend')
-  const tip=el('small','Confirmed findings only')
-  for(const key of levels){
-    const count=report.counts[key],text=cap(key)+' '+count
-    const label=el('span',text,'label '+key)
+function breakdown() {
+  const bar = box('bar'),
+    legend = box('legend')
+  const tip = el('small', 'Confirmed findings only')
+  for (const key of levels) {
+    const count = report.counts[key],
+      text = cap(key) + ' ' + count
+    const label = el('span', text, 'label ' + key)
     legend.append(label)
-    if(!count)continue
-    const segment=el('span',null,key)
-    segment.style.flexGrow=String(count)
-    segment.tabIndex=0
-    segment.title=text
-    segment.setAttribute('aria-label',text)
-    segment.onfocus=segment.onmouseenter=()=>tip.textContent=text+' · confirmed findings only'
-    segment.onblur=segment.onmouseleave=()=>tip.textContent='Confirmed findings only'
+    if (!count) continue
+    const segment = el('span', null, key)
+    segment.style.flexGrow = String(count)
+    segment.tabIndex = 0
+    segment.title = text
+    segment.setAttribute('aria-label', text)
+    segment.onfocus = segment.onmouseenter = () => (tip.textContent = text + ' · confirmed findings only')
+    segment.onblur = segment.onmouseleave = () => (tip.textContent = 'Confirmed findings only')
     bar.append(segment)
   }
-  return box('overview',tip,bar,legend)
+  return box('overview', tip, bar, legend)
 }
-function disclosure(title,items){
-  return el('details',null,'',el('summary',title+'  ·  '+items.length),el('ul',null,'',...items.map(t=>el('li',t))))
+function disclosure(title, items) {
+  return el(
+    'details',
+    null,
+    '',
+    el('summary', title + '  ·  ' + items.length),
+    el('ul', null, '', ...items.map((t) => el('li', t))),
+  )
 }
-const severity=row=>el('span',row.severity?cap(row.severity):row.id==='tests'?'Tests':'Needs an answer','label '+(row.severity||'note'))
-function dashboard(){
-  const {rows,confirmed,needs,state,reasons,reviewed,signals}=report
-  const content=box('content')
+const severity = (row) =>
+  el(
+    'span',
+    row.severity ? cap(row.severity) : row.id === 'tests' ? 'Tests' : 'Needs an answer',
+    'label ' + (row.severity || 'note'),
+  )
+function dashboard() {
+  const { rows, confirmed, needs, state, reasons, reviewed, signals } = report
+  const content = box('content')
   main.replaceChildren(content)
-  const title=reviewed?plural(confirmed,'confirmed problem')+', '+needs+(needs===1?' needs':' need')+' your answer':'The scan is done. No findings were reviewed yet.'
-  content.append(el('h1',title))
-  if(reasons.length)content.append(disclosure((state||'Incomplete review').replaceAll('_',' ')+' · '+reasons[0],reasons))
-  else if(state)content.append(note(cap(state.replaceAll('_',' '))))
-  if(reviewed)content.append(breakdown())
-  const next=el('ol')
-  const step=(text,verb,fn)=>next.append(el('li',text,'',action(verb,fn,'link')))
-  if(!report.target&&rows.some(r=>r.patch))step('Connect a checkout to check the patches.','Choose checkout',async()=>{
-    const path=await choose()
-    if(path)await load(report.run,path)
-  })
-  const sections=[]
-  for(const [key,name] of Object.entries(groups)){
-    const list=rows.filter(r=>r.bucket===key)
-    const heading=box('line',el('h3',name,'',el('span',list.length)))
-    const section=box('group',heading)
-    if(list.length&&next.children.length<3){
-      const descriptions={safe:'Review changes that qualify for batch apply.',review:'Inspect the patch and its review notes.',guided:'Work through the remaining questions.'}
-      step(descriptions[key],{safe:'Review fixes',review:'View patch',guided:'View checklist'}[key],()=>detail(list[0]))
+  const title = reviewed
+    ? plural(confirmed, 'confirmed problem') +
+      ', ' +
+      needs +
+      (needs === 1 ? ' needs' : ' need') +
+      ' your answer'
+    : 'The scan is done. No findings were reviewed yet.'
+  content.append(el('h1', title))
+  if (reasons.length)
+    content.append(
+      disclosure((state || 'Incomplete review').replaceAll('_', ' ') + ' · ' + reasons[0], reasons),
+    )
+  else if (state) content.append(note(cap(state.replaceAll('_', ' '))))
+  if (reviewed) content.append(breakdown())
+  const next = el('ol')
+  const step = (text, verb, fn) => next.append(el('li', text, '', action(verb, fn, 'link')))
+  if (!report.target && rows.some((r) => r.patch))
+    step('Connect a checkout to check the patches.', 'Choose checkout', async () => {
+      const path = await choose()
+      if (path) await load(report.run, path)
+    })
+  const sections = []
+  for (const [key, name] of Object.entries(groups)) {
+    const list = rows.filter((r) => r.bucket === key)
+    const heading = box('line', el('h3', name, '', el('span', list.length)))
+    const section = box('group', heading)
+    if (list.length && next.children.length < 3) {
+      const descriptions = {
+        safe: 'Review changes that qualify for batch apply.',
+        review: 'Inspect the patch and its review notes.',
+        guided: 'Work through the remaining questions.',
+      }
+      step(
+        descriptions[key],
+        { safe: 'Review fixes', review: 'View patch', guided: 'View checklist' }[key],
+        () => detail(list[0]),
+      )
     }
-    const selected=new Set()
-    const batch=action('Review 0 fixes',()=>approve([...selected],false),'',true)
-    if(key==='safe'&&list.length)heading.append(batch)
-    for(const row of list){
-      const wrap=box('row')
-      if(key==='safe'){
-        const check=el('input')
-        check.type='checkbox'
-        check.setAttribute('aria-label','Select '+row.title)
-        check.onchange=()=>{
-          if(check.checked)selected.add(row);else selected.delete(row)
-          batch.disabled=!selected.size
-          batch.textContent='Review '+plural(selected.size,'fix').replace('fixs','fixes')
+    const selected = new Set()
+    const batch = action('Review 0 fixes', () => approve([...selected], false), '', true)
+    if (key === 'safe' && list.length) heading.append(batch)
+    for (const row of list) {
+      const wrap = box('row')
+      if (key === 'safe') {
+        const check = el('input')
+        check.type = 'checkbox'
+        check.setAttribute('aria-label', 'Select ' + row.title)
+        check.onchange = () => {
+          if (check.checked) selected.add(row)
+          else selected.delete(row)
+          batch.disabled = !selected.size
+          batch.textContent = 'Review ' + plural(selected.size, 'fix').replace('fixs', 'fixes')
         }
         wrap.append(check)
       }
-      const button=action('',()=>detail(row))
-      button.append(severity(row),el('span',row.title),el('span',locationOf(row.location),'path'),rail(row))
+      const button = action('', () => detail(row))
+      button.append(
+        severity(row),
+        el('span', row.title),
+        el('span', locationOf(row.location), 'path'),
+        rail(row),
+      )
       wrap.append(button)
       section.append(wrap)
     }
     sections.push(section)
   }
-  if(next.children.length)content.append(box('next',el('h3','Next steps'),next))
-  if(reviewed||rows.length)content.append(...sections)
-  const scanner=disclosure('Scanner signals (not verified)',signals.map(h=>h.tool+' · '+h.rule+' · '+locationOf({path:h.file,line:h.line})))
-  scanner.open=!reviewed
+  if (next.children.length) content.append(box('next', el('h3', 'Next steps'), next))
+  if (reviewed || rows.length) content.append(...sections)
+  const scanner = disclosure(
+    'Scanner signals (not verified)',
+    signals.map((h) => h.tool + ' · ' + h.rule + ' · ' + locationOf({ path: h.file, line: h.line })),
+  )
+  scanner.open = !reviewed
   content.append(scanner)
-  if(reviewed)content.append(disclosure('Rejected',rows.filter(r=>r.bucket==='rejected').map(r=>r.title)))
+  if (reviewed)
+    content.append(
+      disclosure(
+        'Rejected',
+        rows.filter((r) => r.bucket === 'rejected').map((r) => r.title),
+      ),
+    )
 }
-function diff(patch){
-  const pre=el('pre',null,'diff')
-  pre.tabIndex=0
-  let old=0,current=0,inHunk=false
-  for(const text of patch.lines){
-    const hunk=text.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)/)
-    if(hunk){old=Number(hunk[1]);current=Number(hunk[2]);inHunk=true}
-    if(text.startsWith('diff --git'))inHunk=false
-    if(!inHunk||hunk||text.startsWith('\\')){pre.append(el('div',text,'file'));continue}
-    const sign=text[0]
-    pre.append(box(sign==='+'?'add':sign==='-'?'remove':'',el('span',sign==='+'?'':old++),el('span',sign==='-'?'':current++),text))
+function diff(patch) {
+  const pre = el('pre', null, 'diff')
+  pre.tabIndex = 0
+  let old = 0,
+    current = 0,
+    inHunk = false
+  for (const text of patch.lines) {
+    const hunk = text.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)/)
+    if (hunk) {
+      old = Number(hunk[1])
+      current = Number(hunk[2])
+      inHunk = true
+    }
+    if (text.startsWith('diff --git')) inHunk = false
+    if (!inHunk || hunk || text.startsWith('\\')) {
+      pre.append(el('div', text, 'file'))
+      continue
+    }
+    const sign = text[0]
+    pre.append(
+      box(
+        sign === '+' ? 'add' : sign === '-' ? 'remove' : '',
+        el('span', sign === '+' ? '' : old++),
+        el('span', sign === '-' ? '' : current++),
+        text,
+      ),
+    )
   }
   return pre
 }
-function payload(rows){
-  return {run:report.run,target:report.target,ids:rows.map(r=>r.id),sha256s:rows.map(r=>r.patch?.sha||''),confirmed:true}
-}
-function detail(row){
-  returnFocus=document.activeElement
-  const p=row.patch
-  panel.className=p?'wide':''
-  panel.replaceChildren(box('line',severity(row),action('Close',closePanel,'link')),el('h1',row.title),el('code',locationOf(row.location)))
-  if(row.gate.length)panel.append(rail(row,true))
-  if(row.evidence)panel.append(el('h3','What is wrong'),el('p',row.evidence))
-  if(row.trace.length)panel.append(el('h3','Trace'),el('ol',null,'',...row.trace.map(s=>el('li',s.note+' ','',el('code',locationOf(s.location))))))
-  panel.append(el('h3',groups[row.bucket]))
-  for(const reason of row.reasons)panel.append(note(reason))
-  if(p){
-    panel.append(note(plural(p.files.length,'file')+' · '+p.changes+' changed lines'),diff(p))
-    if(p.error&&!row.reasons.includes(p.error))panel.append(note(p.error))
-    if(!report.origin)panel.append(note('A GitHub origin is required for a draft pull request.'))
-    if(!report.target)panel.append(note('Choose the checkout before exporting.'))
-    panel.append(box('actions',action('Apply locally',()=>approve([row],false),'primary',p.error),
-      action('Open GitHub PR',()=>approve([row],true),'',p.error||!report.origin),
-      action('Export patch',async()=>{
-        const folder=await choose()
-        if(folder)message(await request('export_patch',{...payload([row]),folder}))
-      },'',!report.target)))
-  }else{
-    const steps=row.steps.filter(Boolean)
-    if(!steps.length)steps.push('Ask the maintainer to confirm the intended behavior before changing code.')
-    for(const text of steps){
-      const input=el('input')
-      input.type='checkbox'
-      panel.append(el('label',null,'step',input,text))
-    }
-    panel.append(box('actions',action('Copy handoff prompt',async()=>{
-      const prompt=await request('handoff_prompt',payload([row]))
-      try{await navigator.clipboard.writeText(prompt);message('Handoff copied.')}
-      catch{
-        const field=el('textarea')
-        field.value=prompt;field.readOnly=true
-        panel.append(field);field.select()
-        message('Use the copy shortcut to copy the selected handoff.')
-      }
-    })))
+function payload(rows) {
+  return {
+    run: report.run,
+    target: report.target,
+    ids: rows.map((r) => r.id),
+    sha256s: rows.map((r) => r.patch?.sha || ''),
+    confirmed: true,
   }
-  panel.hidden=false
-  panel.scrollTop=0
+}
+function detail(row) {
+  returnFocus = document.activeElement
+  const p = row.patch
+  panel.className = p ? 'wide' : ''
+  panel.replaceChildren(
+    box('line', severity(row), action('Close', closePanel, 'link')),
+    el('h1', row.title),
+    el('code', locationOf(row.location)),
+  )
+  if (row.gate.length) panel.append(rail(row, true))
+  if (row.evidence) panel.append(el('h3', 'What is wrong'), el('p', row.evidence))
+  if (row.trace.length)
+    panel.append(
+      el('h3', 'Trace'),
+      el(
+        'ol',
+        null,
+        '',
+        ...row.trace.map((s) => el('li', s.note + ' ', '', el('code', locationOf(s.location)))),
+      ),
+    )
+  panel.append(el('h3', groups[row.bucket]))
+  for (const reason of row.reasons) panel.append(note(reason))
+  if (p) {
+    panel.append(note(plural(p.files.length, 'file') + ' · ' + p.changes + ' changed lines'), diff(p))
+    if (p.error && !row.reasons.includes(p.error)) panel.append(note(p.error))
+    if (!report.origin) panel.append(note('A GitHub origin is required for a draft pull request.'))
+    if (!report.target) panel.append(note('Choose the checkout before exporting.'))
+    panel.append(
+      box(
+        'actions',
+        action('Apply locally', () => approve([row], false), 'primary', p.error),
+        action('Open GitHub PR', () => approve([row], true), '', p.error || !report.origin),
+        action(
+          'Export patch',
+          async () => {
+            const folder = await choose()
+            if (folder) message(await request('export_patch', { ...payload([row]), folder }))
+          },
+          '',
+          !report.target,
+        ),
+      ),
+    )
+  } else {
+    const steps = row.steps.filter(Boolean)
+    if (!steps.length) steps.push('Ask the maintainer to confirm the intended behavior before changing code.')
+    for (const text of steps) {
+      const input = el('input')
+      input.type = 'checkbox'
+      panel.append(el('label', null, 'step', input, text))
+    }
+    panel.append(
+      box(
+        'actions',
+        action('Copy handoff prompt', async () => {
+          const prompt = await request('handoff_prompt', payload([row]))
+          try {
+            await navigator.clipboard.writeText(prompt)
+            message('Handoff copied.')
+          } catch {
+            const field = el('textarea')
+            field.value = prompt
+            field.readOnly = true
+            panel.append(field)
+            field.select()
+            message('Use the copy shortcut to copy the selected handoff.')
+          }
+        }),
+      ),
+    )
+  }
+  panel.hidden = false
+  panel.scrollTop = 0
   panel.querySelector('button').focus()
 }
-function approve(rows,pr){
-  const input=payload(rows)
-  const branch='omgs/fix-'+input.sha256s[0].slice(0,12)
-  const verb=pr?'Open draft PR':'Apply '+plural(rows.length,'fix').replace('fixs','fixes')
-  const heading=el('h2',pr?'Open a draft pull request':verb+' locally')
-  heading.id='dialog-title'
-  const cancel=action('Cancel',()=>dialog.close())
-  dialog.replaceChildren(heading,el('p',pr?'Push '+branch+' to '+report.origin+'. Your checkout stays unchanged.':'Change these files in '+input.target+'. Nothing will be committed or pushed.'))
-  for(const row of rows){
-    dialog.append(el('code',row.patch.files.join(', ')))
-    if(rows.length>1)dialog.append(el('details',null,'',el('summary',row.title),diff(row.patch)))
+function approve(rows, pr) {
+  const input = payload(rows)
+  const branch = 'omgs/fix-' + input.sha256s[0].slice(0, 12)
+  const verb = pr ? 'Open draft PR' : 'Apply ' + plural(rows.length, 'fix').replace('fixs', 'fixes')
+  const heading = el('h2', pr ? 'Open a draft pull request' : verb + ' locally')
+  heading.id = 'dialog-title'
+  const cancel = action('Cancel', () => dialog.close())
+  dialog.replaceChildren(
+    heading,
+    el(
+      'p',
+      pr
+        ? 'Push ' + branch + ' to ' + report.origin + '. Your checkout stays unchanged.'
+        : 'Change these files in ' + input.target + '. Nothing will be committed or pushed.',
+    ),
+  )
+  for (const row of rows) {
+    dialog.append(el('code', row.patch.files.join(', ')))
+    if (rows.length > 1) dialog.append(el('details', null, '', el('summary', row.title), diff(row.patch)))
   }
-  const title=el('input'),body=el('textarea')
-  if(pr){
-    dialog.append(el('p','Visibility is unknown. If this repository is public, the pull request will be visible to everyone.','note'))
-    title.value='Update project files'
-    body.value='Please review these proposed changes.'
-    dialog.append(el('label','Title','',title),el('label','Body','',body))
+  const title = el('input'),
+    body = el('textarea')
+  if (pr) {
+    dialog.append(
+      el(
+        'p',
+        'Visibility is unknown. If this repository is public, the pull request will be visible to everyone.',
+        'note',
+      ),
+    )
+    title.value = 'Update project files'
+    body.value = 'Please review these proposed changes.'
+    dialog.append(el('label', 'Title', '', title), el('label', 'Body', '', body))
   }
-  const confirm=action(verb,async()=>{
-    dialog.close()
-    const result=await request(pr?'open_pull_request':'apply_patch',{...input,branch,origin:report.origin||'',title:title.value,body:body.value})
-    if(!pr)await load(input.run,input.target)
-    message(result)
-  },'primary')
-  title.oninput=()=>confirm.disabled=!title.value.trim()
-  dialog.append(box('actions',cancel,confirm))
+  const confirm = action(
+    verb,
+    async () => {
+      dialog.close()
+      const result = await request(pr ? 'open_pull_request' : 'apply_patch', {
+        ...input,
+        branch,
+        origin: report.origin || '',
+        title: title.value,
+        body: body.value,
+      })
+      if (!pr) await load(input.run, input.target)
+      message(result)
+    },
+    'primary',
+  )
+  title.oninput = () => (confirm.disabled = !title.value.trim())
+  dialog.append(box('actions', cancel, confirm))
   dialog.showModal()
   cancel.focus()
 }
-async function start(){
+async function start() {
   home()
-  await window.__TAURI__.event.listen('job',({payload})=>{
-    active=['running','stopping'].includes(payload.state)?payload:null
-    $('#stop').hidden=!active
-    $('#stop').disabled=active?.state==='stopping'
-    $('#stop').textContent=$('#stop').disabled?'Stopping…':'Stop'
-    main.inert=panel.inert=runs.disabled=$('#open').disabled=!!active
+  await window.__TAURI__.event.listen('job', ({ payload }) => {
+    active = ['running', 'stopping'].includes(payload.state) ? payload : null
+    $('#stop').hidden = !active
+    $('#stop').disabled = active?.state === 'stopping'
+    $('#stop').textContent = $('#stop').disabled ? 'Stopping…' : 'Stop'
+    main.inert = panel.inert = runs.disabled = $('#open').disabled = !!active
     status()
   })
-  for(const path of await request('list_runs'))runs.add(new Option(path,path))
+  for (const path of await request('list_runs')) runs.add(new Option(path, path))
 }
 start().catch(message)
