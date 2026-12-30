@@ -233,7 +233,7 @@ function dashboard() {
     const details = disclosure('Open items', reasons)
     details.querySelector('summary').textContent = plural(reasons.length, 'open item')
     details.open = !reviewed
-    content.append(box('review-state', note(reviewed ? 'Review incomplete: ' + first : ''), details))
+    content.append(reviewed ? box('review-state', note('Review incomplete: ' + first), details) : details)
   } else if (state) content.append(note(cap(state.replaceAll('_', ' '))))
   if (reviewed && !findingsError) content.append(breakdown())
   const next = el('ol')

@@ -323,5 +323,9 @@ for (const [name, fields, headline] of [
       fields.findingsError,
     ].filter(Boolean))
       await expect(page.getByText(text, { exact: false }).first()).toBeVisible()
-    if (name === 'missing tools') await shot(page, 'incomplete-scan')
+    if (name === 'missing tools') {
+      const summary = await page.locator('summary').filter({ hasText: 'open items' }).boundingBox()
+      expect(summary.x).toBe((await page.locator('h1').boundingBox()).x)
+      await shot(page, 'incomplete-scan')
+    }
   })
