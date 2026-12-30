@@ -10,11 +10,17 @@ use serde_json::{json, Value};
 use std::{collections::BTreeSet, ops::Range, path::Path};
 type Result<T> = std::result::Result<T, String>;
 
+#[derive(PartialOrd, Ord, PartialEq, Eq)]
+enum SecretPath {
+    Finding(String),
+    Sensor(String),
+}
+
 #[derive(Default)]
 struct Snapshot {
     records: Vec<Finding>,
     totals: Value,
-    secret_paths: BTreeSet<String>,
+    secret_paths: BTreeSet<SecretPath>,
     managed: bool,
     locked_revision: Option<String>,
 }
@@ -77,9 +83,14 @@ fn load(
             return Err(format!("invalid findings: {e}"));
         }
         let mut records = view.findings.findings;
+        let mut secret_paths: BTreeSet<_> = records
+            .iter()
+            .filter(|f| f.verdict != Verdict::Rejected && sensitive(f))
+            .flat_map(locations)
+            .map(|loc| SecretPath::Finding(loc.path.clone()))
+            .collect();
         records.retain(|f| f.verdict == Verdict::Confirmed);
         records.sort_by_key(|f| (f.severity.map(|s| s as u8), f.fingerprint.clone()));
-        let mut secret_paths = BTreeSet::new();
         let mut totals = Value::Null;
         if let Some(s) =
             artifact::optional_text(run, Path::new("sensors.json"), artifact::SENSORS_BYTES)?
@@ -89,7 +100,7 @@ fn load(
                 report.tools_run.into_iter().map(|t| (t, 0)).collect();
             for hit in report.hits {
                 if matches!(hit.tool.as_str(), "gitleaks" | "trufflehog") {
-                    secret_paths.insert(hit.file);
+                    secret_paths.insert(SecretPath::Sensor(hit.file));
                 }
                 *counts.entry(hit.tool).or_default() += 1;
             }
@@ -110,8 +121,10 @@ fn locations(f: &Finding) -> impl Iterator<Item = &crate::model::Location> {
     std::iter::once(&f.location).chain(&f.locations)
 }
 fn sensitive(f: &Finding) -> bool {
+    // A generic sensor finding can also involve a secret.
+    let alias = crate::classes::replacement(&f.attack_class);
     matches!(
-        f.attack_class.as_str(),
+        alias.as_deref().unwrap_or(&f.attack_class),
         "credential_handling" | "secret_disclosure" | "sensor_hit"
     )
 }
@@ -129,23 +142,30 @@ struct Source {
 }
 // Sensor names use display escaping. Keep the original spelling for OS
 // identity checks because Unicode normalization and case folding vary by volume.
-fn check_secrets(target: &Path, files: &[Source], hits: &BTreeSet<String>) -> Result<()> {
-    let refused = "a scoped file may have a secret scanner hit; rotate and remove the secret first";
-    for hit in hits {
+fn check_secrets(target: &Path, files: &[Source], hits: &BTreeSet<SecretPath>) -> Result<()> {
+    let refused = "a scoped file may contain a secret; rotate and remove the secret first";
+    for path in hits {
+        let (hit, decoded, escaped) = match path {
+            SecretPath::Finding(raw) => (raw, raw.clone(), false),
+            SecretPath::Sensor(display) => (
+                display,
+                display.replace("%5C", "\\").replace("%25", "%"),
+                true,
+            ),
+        };
         let text = normalized(hit);
-        let decoded = hit.replace("%5C", "\\").replace("%25", "%");
         let relative = Path::new(decoded.trim_start_matches("./"));
         if !paths::safe_relative(relative) || hit.contains(['\\', ':']) {
             return Err(refused.into());
         }
         let candidate = target.join(relative);
         let exists = candidate.try_exists().map_err(|_| refused)?;
-        if !exists && (!hit.is_ascii() || hit.contains('%')) {
+        if !exists && (!hit.is_ascii() || (escaped && hit.contains('%'))) {
             return Err(refused.into());
         }
         for source in files {
             let display = platform::escape_controls(&paths::display(Path::new(&source.path)));
-            if text == normalized(&display)
+            if (escaped && text == normalized(&display))
                 || text == normalized(&source.path)
                 || (exists
                     && paths::overlaps(&candidate, &target.join(&source.path))
@@ -551,14 +571,7 @@ pub fn run(args: &[(&str, Option<&str>)]) -> Result<()> {
     let snapshot = load(run, out, target, proposal_name.as_deref())?;
     let records = &snapshot.records;
     platform::create_private_tree(out).map_err(|e| e.to_string())?;
-    let mut report = json!({
-        "schema_version":1,
-        "confirmed": records.iter().map(entry).collect::<Vec<_>>(),
-        "unreviewed_sensors": snapshot.totals
-    });
-    let mut tx = runmeta::Transaction::default();
-    let mut failure = None;
-    if let Some(id) = provider {
+    let result = provider.map(|id| {
         let req = Request {
             id,
             model: get("--model"),
@@ -567,8 +580,20 @@ pub fn run(args: &[(&str, Option<&str>)]) -> Result<()> {
             timeout,
             out,
         };
-        match enrich(&req, run, &snapshot, fix, target) {
-            Ok(v) if fix.is_some() => {
+        enrich(&req, run, &snapshot, fix, target)
+            .map_err(|e| format!("{id}: {}", platform::escape_controls(&redact(&e))))
+    });
+    let publish = |result: Option<Result<Value>>| -> Result<Option<String>> {
+        let mut report = json!({
+            "schema_version":1,
+            "confirmed": records.iter().map(entry).collect::<Vec<_>>(),
+            "unreviewed_sensors": snapshot.totals
+        });
+
+        let mut tx = runmeta::Transaction::default();
+        let mut failure = None;
+        match result {
+            Some(Ok(v)) if fix.is_some() => {
                 let warning = "Unverified proposal. Owner approval and omgs prove required.";
                 let proposal = json!({"schema_version":1,"warning":warning,"fingerprint":fix,"model_written":v["deterministic"]!=true,"proposal":v});
                 stage(
@@ -580,22 +605,36 @@ pub fn run(args: &[(&str, Option<&str>)]) -> Result<()> {
                 )?;
                 report["proposal_for"] = json!(fix);
             }
-            Ok(v) => report["model_written_unverified"] = v,
-            Err(e) => {
-                let e = format!("{id}: {}", platform::escape_controls(&redact(&e)));
+            Some(Ok(v)) => report["model_written_unverified"] = v,
+            Some(Err(e)) => {
                 report["provider_error"] = json!(e);
                 failure = Some(e);
             }
+            None => (),
         }
-    }
-    stage(
-        &mut tx,
-        out,
-        "orchestration",
-        "Confirmed remediation · sensor totals are unreviewed and do not establish safety",
-        &report,
-    )?;
-    tx.commit()?;
+        stage(
+            &mut tx,
+            out,
+            "orchestration",
+            "Confirmed remediation · sensor totals are unreviewed and do not establish safety",
+            &report,
+        )?;
+        tx.commit()?;
+        Ok(failure)
+    };
+    let failure = if snapshot.managed && result.is_some() {
+        // Provider I/O is complete. Serialize admission and publication with
+        // cleanup. Closed runs can still receive a deterministic report.
+        crate::budget::with_family_lock(run, || {
+            let current = runmeta::read(run)?;
+            match crate::budget::check_family_open_locked(run, &current) {
+                Ok(()) => publish(result),
+                Err(e) => publish(Some(Err(format!("provider output discarded: {e}")))),
+            }
+        })
+    } else {
+        publish(result)
+    }?;
     crate::out::line(&format!(
         "{} confirmed remediation entries. Wrote orchestration.json and orchestration.md.",
         records.len()
@@ -703,13 +742,17 @@ mod tests {
             range: 0..0,
             blocked: vec![],
         }];
+        let check = |path| check_secrets(&root, &files, &BTreeSet::from([path]));
         if root.join(nfc).exists() {
             assert_ne!(normalized(nfc), normalized(nfd));
-            assert!(check_secrets(&root, &files, &BTreeSet::from([nfd.into()])).is_err());
+            assert!(check(SecretPath::Sensor(nfd.into())).is_err());
+            assert!(check(SecretPath::Finding(nfd.into())).is_err());
         }
         for unresolved in ["absent-é", "absent%25"] {
-            assert!(check_secrets(&root, &files, &BTreeSet::from([unresolved.into()])).is_err());
+            assert!(check(SecretPath::Sensor(unresolved.into())).is_err());
         }
+        assert!(check(SecretPath::Finding("absent-é".into())).is_err());
+        assert!(check(SecretPath::Finding("absent%25%5C".into())).is_ok());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

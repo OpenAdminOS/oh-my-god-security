@@ -393,3 +393,118 @@ fn locked_proposal_checks_head_before_charging() {
     assert_eq!(f.read("run-metadata.json")["agent_calls_used"], 1);
     f.clean();
 }
+
+#[cfg(unix)]
+fn scoped_fix(f: &Fixture) -> std::process::Output {
+    let target = f.0.join("repo");
+    fs::create_dir_all(target.join("app/api/a")).unwrap();
+    fs::write(
+        target.join("app/api/a/route.ts"),
+        "const opaque = 'synthetic';\nreturn value;",
+    )
+    .unwrap();
+    f.cmd()
+        .env("HOME", &f.0)
+        .args([
+            "--provider",
+            "codex",
+            "--allow-external",
+            "--fix",
+            "omgs-d7c7756a1f68ec92",
+            "--timeout-ms",
+            "10000",
+            "--target",
+        ])
+        .arg(target)
+        .output()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_secret_locations_block_source_unless_rejected() {
+    let f = Fixture::new();
+    let original = f.read("findings.json");
+    let run = f.0.join("run");
+    assert!(!run.join("sensors.json").exists());
+    f.fake("codex",r#"echo '{"summary":"guard","test_idea":"reject invalid input","edits":[{"path":"app/api/a/route.ts","old_text":"return value;","new_text":"return checked;"}]}' > message"#);
+    for (index, class) in [
+        (3, "secret_disclosure"),
+        (2, "credential_handling"),
+        (2, "sensor_hit"),
+        (1, "secret_disclosure"),
+    ] {
+        let first = &original["findings"][0];
+        let mut other = original["findings"][index].clone();
+        other["attack_class"] = json!(class);
+        other["fingerprint"] = json!(omgs::fingerprint(
+            class,
+            other["entry_point"].as_str().unwrap(),
+            other["sink"].as_str().unwrap(),
+            other["boundary"].as_str().unwrap()
+        ));
+        if index == 3 {
+            other["location"] = first["location"].clone();
+            let mut proof = f.read("proofs/2.json");
+            proof["finding"] = other["fingerprint"].clone();
+            omgs::runmeta::write_atomic(&run.join("proofs/2.json"), &proof.to_string()).unwrap();
+        } else {
+            other["locations"] = json!([first["location"]]);
+        }
+        let rejected = other["verdict"] == "rejected";
+        let findings = json!({"findings":[first,other]});
+        omgs::runmeta::write_atomic(&run.join("findings.json"), &findings.to_string()).unwrap();
+        let r = scoped_fix(&f);
+        assert_eq!(r.status.success(), rejected, "{r:?}");
+        assert_eq!(f.0.join("prompt-copy").exists(), rejected);
+        assert_eq!(
+            f.read("run-metadata.json")["agent_calls_used"]
+                .as_u64()
+                .unwrap_or(0),
+            u64::from(rejected)
+        );
+        let report = f.read("orchestration.json");
+        if !rejected {
+            assert!(report["provider_error"]
+                .as_str()
+                .unwrap()
+                .contains("rotate and remove"));
+            assert!(report["confirmed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["fingerprint"] == first["fingerprint"]));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_during_generation_discards_proposal() {
+    let f = Fixture::new();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_omgs"), f.0.join("bin/omgs")).unwrap();
+    f.fake("codex",r#"omgs cleanup begin --run "$HOME/run"
+omgs cleanup finish --run "$HOME/run"
+echo '{"summary":"DISCARDED_MODEL_TEXT","test_idea":"test","edits":[{"path":"app/api/a/route.ts","old_text":"return value;","new_text":"return checked;"}]}' > message"#);
+    let r = scoped_fix(&f);
+    assert!(
+        !r.status.success() && String::from_utf8_lossy(&r.stderr).contains("cleanup"),
+        "{r:?}"
+    );
+    let m = f.read("run-metadata.json");
+    assert!(m["cleanup_receipt"].is_object());
+    assert_eq!(m["agent_calls_used"], 1);
+    let report = f.read("orchestration.json");
+    assert!(report.get("proposal_for").is_none() && report["confirmed"].is_array());
+    for entry in fs::read_dir(f.0.join("run")).unwrap().flatten() {
+        assert!(!entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("fix-proposal"));
+        if entry.path().is_file() {
+            assert!(!String::from_utf8_lossy(&fs::read(entry.path()).unwrap())
+                .contains("DISCARDED_MODEL_TEXT"))
+        }
+    }
+    f.clean();
+}
