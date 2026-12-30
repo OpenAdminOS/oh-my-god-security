@@ -347,6 +347,7 @@ impl Fixture {
             run: &self.run,
             finding: &self.f,
             commands: &self.commands,
+            build_timeout_ms: None,
             additional_paths: &[],
             folder: false,
         }
@@ -373,6 +374,10 @@ impl FixProvider for Writer<'_> {
         self.calls += 1;
         assert!(!p.join(".git").exists());
         if self.calls == 2 {
+            if self.mode == "deleted" {
+                fs::remove_dir_all(p).unwrap();
+                return Ok(());
+            }
             assert!(b.previous_output.is_some());
             assert!(!b
                 .previous_output
@@ -408,14 +413,17 @@ impl Verifier for Gate<'_> {
                 Outcome::Pass
             };
         }
-        if matches!(check, Check::Build(_)) && self.0 == "mutate" {
+        if let Check::Build(_, ms) = check {
+            assert_eq!(ms, if self.0 == "custom" { 75000 } else { 600000 });
+        }
+        if matches!(check, Check::Build(..)) && self.0 == "mutate" {
             fs::write(p.join("mutation"), "unexpected").unwrap()
         }
         match self.0 {
             "offline" => Outcome::Unavailable("offline".into()),
             "interrupt" => Outcome::Interrupted,
             "retry" if self.1 == 2 => Outcome::Fail("API_KEY=example-placeholder".into()),
-            "failed" => Outcome::Fail("failed test".into()),
+            "failed" | "deleted" => Outcome::Fail("failed test".into()),
             _ => Outcome::Pass,
         }
     }
@@ -426,6 +434,7 @@ fn pipeline_gates_and_preserves_attempts() {
     let mut x = Fixture::new("source", false);
     for (mode, n) in [
         ("failed", 2),
+        ("deleted", 2),
         ("offline", 1),
         ("absent", 0),
         ("error", 1),
@@ -436,6 +445,10 @@ fn pipeline_gates_and_preserves_attempts() {
     ] {
         let r = x.run(mode, n);
         assert_eq!(r.status(), Status::NeedsManualReview);
+        if mode == "deleted" {
+            assert!(r.patch().contains("+fixed"));
+            assert!(r.diagnostics().last().unwrap().contains("capture failed"));
+        }
         assert!(r.apply_local(Some(&|_| panic!())).is_err());
         assert!(r
             .open_draft_pr("test/project", "main", Some(&|_| panic!()))
@@ -455,6 +468,20 @@ fn pipeline_gates_and_preserves_attempts() {
     let r = x.run("retry", 2);
     assert_eq!(r.status(), Status::VerifiedFixed);
     assert_eq!(r.diagnostics().len(), 2);
+    let custom = Request {
+        build_timeout_ms: Some(75000),
+        ..x.req()
+    };
+    let r = remediation::remediate_with_verifier(
+        &custom,
+        &mut Writer {
+            calls: 0,
+            mode: "custom",
+        },
+        &mut Gate("custom", 0),
+    )
+    .unwrap();
+    assert_eq!(r.status(), Status::VerifiedFixed);
     let mut p = Writer {
         mode: "ok",
         calls: 0,
@@ -561,6 +588,11 @@ struct Remote {
 }
 impl Publisher for Remote {
     fn gh(&mut self, _: &Path, args: &[&str]) -> Result<String, String> {
+        if args[0] == "api" {
+            assert!(args[1].starts_with("repos/owner/repo/compare/main..."));
+            assert_eq!(&args[2..], ["--jq", ".ahead_by"]);
+            return Ok("0\n".into());
+        }
         if args[0] == "repo" {
             assert_eq!(
                 args,
@@ -654,6 +686,11 @@ fn report_gate_requires_success_and_ignores_line_drift() {
     assert!(matches!(check(&report, false), Outcome::Fail(_)));
     report.hits.clear();
     assert_eq!(check(&report, false), Outcome::Pass);
+    report.gaps.push("gitleaks: not present on PATH".into());
+    assert_eq!(check(&report, false), Outcome::Pass);
+    report.gaps.push("semgrep: skipped inputs".into());
+    assert!(matches!(check(&report, false), Outcome::Unavailable(_)));
+    report.gaps.clear();
     report.gaps.push("skipped".into());
     assert!(matches!(check(&report, false), Outcome::Unavailable(_)));
     report.gaps.clear();
@@ -760,4 +797,102 @@ fn bare_repository_refused() {
     let x = Fixture::new("source", false);
     git(&x.target, &["init", "--bare", "--template="]);
     assert!(Workspace::new(&x.target, ID).is_err());
+}
+
+#[test]
+fn remote_must_contain_local_head() {
+    struct Unknown<'a>(&'a str, &'a str);
+    impl Publisher for Unknown<'_> {
+        fn gh(&mut self, _: &Path, args: &[&str]) -> Result<String, String> {
+            assert_eq!(
+                args,
+                [
+                    "api",
+                    &format!("repos/owner/repo/compare/release%2Fstable...{}", self.0),
+                    "--jq",
+                    ".ahead_by"
+                ]
+            );
+            if self.1 == "unknown" {
+                Err("not found".into())
+            } else {
+                Ok(self.1.into())
+            }
+        }
+        fn push(&mut self, _: &Path, _: &[&str]) -> Result<(), String> {
+            panic!("unexpected push")
+        }
+    }
+    let x = Fixture::new("source", true);
+    let r = x.run("ok", 1);
+    let head = git(&x.target, &["rev-parse", "HEAD"]);
+    for ahead in ["unknown", "1", "null"] {
+        let e = r
+            .publish_with(
+                "owner/repo",
+                "release/stable",
+                Some(&|_| panic!("unexpected confirmation")),
+                &mut Unknown(head.trim(), ahead),
+            )
+            .unwrap_err();
+        assert!(e.contains("push or rebase"));
+    }
+}
+
+#[test]
+fn capture_uses_blob_bytes_and_text_diff() {
+    let x = Fixture::new("package-lock.json", true);
+    fs::write(x.target.join("existing"), b"before\r\n").unwrap();
+    git(&x.target, &["add", "existing"]);
+    fs::write(
+        x.target.join(".gitattributes"),
+        "existing text eol=lf\npackage-lock.json -diff\n",
+    )
+    .unwrap();
+    git(&x.target, &["add", ".gitattributes"]);
+    git(&x.target, &["commit", "-m", "attributes"]);
+    let mut w = Workspace::new(&x.target, ID).unwrap();
+    assert_eq!(fs::read(w.path().join("existing")).unwrap(), b"before\r\n");
+    assert!(w.capture().unwrap().patch.is_empty());
+    fs::write(w.path().join("package-lock.json"), "fixed\n").unwrap();
+    let c = w.capture().unwrap();
+    assert_eq!(c.files, ["package-lock.json"]);
+    assert!(c.patch.contains("+fixed"));
+    assert!(c.violations.is_empty());
+    w.materialize(&c).unwrap();
+    assert_eq!(fs::read(w.path().join("existing")).unwrap(), b"before\r\n");
+}
+
+#[test]
+fn cleanup_warning_preserves_result() {
+    struct Moved<'a>(&'a Path);
+    impl FixProvider for Moved<'_> {
+        fn fix(&mut self, _: &FixBrief, workspace: &Path) -> Result<(), String> {
+            let next = git(
+                self.0,
+                &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "other"],
+            );
+            git(
+                self.0,
+                &[
+                    "update-ref",
+                    &format!("refs/heads/omgs/fix-{ID}"),
+                    next.trim(),
+                ],
+            );
+            fs::write(workspace.join("source"), "fixed\n").unwrap();
+            Ok(())
+        }
+    }
+    let x = Fixture::new("source", true);
+    let r =
+        remediation::remediate_with_verifier(&x.req(), &mut Moved(&x.target), &mut Gate("ok", 0))
+            .unwrap();
+    assert_eq!(r.status(), Status::VerifiedFixed);
+    assert!(r.patch().contains("+fixed"));
+    assert!(r
+        .diagnostics()
+        .last()
+        .unwrap()
+        .contains("cleanup incomplete"));
 }

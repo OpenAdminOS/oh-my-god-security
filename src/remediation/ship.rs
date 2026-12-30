@@ -278,11 +278,16 @@ impl Remediation {
         apply(&["--check"])?;
         let before = snapshot()?;
         apply(&[])?;
-        if snapshot()?.iter().zip(before).any(|(a, b)| *a == b) {
-            return Err("apply skipped a file".into());
+        if snapshot()
+            .map_err(applied)?
+            .iter()
+            .zip(before)
+            .any(|(a, b)| *a == b)
+        {
+            return Err("git apply completed but skipped a file; inspect the working tree".into());
         }
-        apply(&["--reverse", "--check"])?;
-        scratch.cleanup()
+        apply(&["--reverse", "--check"]).map_err(applied)?;
+        scratch.cleanup().map_err(applied)
     }
 
     pub fn open_draft_pr(
@@ -342,6 +347,18 @@ impl Remediation {
                 || k.starts_with("http.")
         }) {
             return Err("repository-local transport override refused".into());
+        }
+        let endpoint = format!(
+            "repos/{repo}/compare/{}...{}",
+            base.replace('/', "%2F"),
+            self.head
+        );
+        let ahead = client.gh(&root, &["api", &endpoint, "--jq", ".ahead_by"]);
+        if !matches!(ahead,Ok(ref n) if n.trim()=="0") {
+            return Err(
+                "cannot confirm local HEAD is contained in the remote base; push or rebase first"
+                    .into(),
+            );
         }
         let visibility = client
             .gh(
@@ -476,5 +493,17 @@ impl Remediation {
         w.cleanup()
             .map_err(|e| format!("pushed {branch}, cleanup failed: {e}"))?;
         draft
+    }
+}
+
+fn applied(error: String) -> String {
+    format!("patch already applied; post-apply check or cleanup failed: {error}")
+}
+
+#[test]
+fn late_apply_errors_warn_against_reapplying() {
+    for reason in ["reverse check", "scratch cleanup"] {
+        let message = applied(reason.into());
+        assert!(message.contains("already applied") && message.contains(reason));
     }
 }

@@ -4333,6 +4333,24 @@ fn remediation_validation_regression() {
     };
     std::fs::write(target.join(name), body).unwrap();
     std::fs::write(target.join("validation.txt"), "accept\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = omgs::clone::git(&omgs::platform::which("git").unwrap(), &[], None)
+            .current_dir(&target)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        out.stdout
+    };
+    git(&["init", "--template="]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "fixture"]);
     let init = omgs(
         &home,
         &[
@@ -4373,12 +4391,15 @@ fn remediation_validation_regression() {
             std::fs::write(workspace.join("validation.txt"), "reject\n").map_err(|e| e.to_string())
         }
     }
+    let head = git(&["rev-parse", "HEAD"]);
+    let index = std::fs::read(target.join(".git/index")).unwrap();
     let result = remediate(
         &Request {
             target: &target,
             run: &run,
             finding: &finding,
             commands: &[cmd.into()],
+            build_timeout_ms: None,
             additional_paths: &[],
             folder: false,
         },
@@ -4395,6 +4416,9 @@ fn remediation_validation_regression() {
         std::fs::read(target.join("validation.txt")).unwrap(),
         b"accept\n"
     );
+    assert_eq!(git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(std::fs::read(target.join(".git/index")).unwrap(), index);
+    assert!(git(&["branch", "--list", "omgs/*"]).is_empty());
     eprintln!("EXECUTED real remediation regression");
     std::fs::remove_dir_all(dir).unwrap();
 }

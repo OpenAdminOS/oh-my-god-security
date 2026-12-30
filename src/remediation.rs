@@ -63,6 +63,8 @@ pub struct Request<'a> {
     pub target: &'a Path,
     pub run: &'a Path,
     pub commands: &'a [String],
+    /// Per project command. None uses 600,000 ms. Recorded tests keep their own timeout.
+    pub build_timeout_ms: Option<u64>,
     pub additional_paths: &'a [String],
     pub folder: bool,
 }
@@ -110,6 +112,17 @@ impl Remediation {
     fn note(&mut self, s: &str) {
         self.diagnostics.push(brief::bounded(s))
     }
+    fn cleanup(&mut self, w: &mut Workspace) {
+        if let Err(e) = w.cleanup() {
+            self.note(&format!(
+                "workspace cleanup incomplete; check for remaining files or refs: {e}"
+            ));
+        }
+    }
+}
+
+fn protected_paths<'a>(paths: impl Iterator<Item = &'a String>) -> BTreeSet<String> {
+    paths.map(|s| s.replace('\\', "/")).collect()
 }
 
 pub fn remediate(req: &Request<'_>, provider: &mut dyn FixProvider) -> Result<Remediation, String> {
@@ -168,8 +181,12 @@ pub fn remediate_with_verifier(
             return Err(errors.join("; "));
         }
         record = proof::load(req.run, f.proof_ref.as_deref().unwrap())?;
-        protected.extend(record.test.iter().cloned());
-        protected.extend(record.harness.iter().map(|h| h.path.clone()));
+        protected = protected_paths(
+            record
+                .test
+                .iter()
+                .chain(record.harness.iter().map(|h| &h.path)),
+        );
         brief = Box::new(brief.with_record(req.run)?);
         Check::Regression(&record)
     } else if f.attack_class == "sensor_hit"
@@ -194,7 +211,7 @@ pub fn remediate_with_verifier(
     if actual.bucket() == RiskBucket::GuidedChecklist {
         result.status = Status::ManualChecklist;
         result.diagnostics = actual.steps().into_iter().map(String::from).collect();
-        w.cleanup()?;
+        result.cleanup(&mut w);
         return Ok(result);
     }
     let managed = runmeta::read_optional(req.run)?.is_some();
@@ -213,6 +230,10 @@ pub fn remediate_with_verifier(
         if req.commands.is_empty() {
             result.note("no project checks supplied");
             return Ok(());
+        }
+        let timeout = req.build_timeout_ms.unwrap_or(600_000);
+        for command in req.commands {
+            crate::sandbox::validate_input(command, timeout)?;
         }
         let baseline = w.capture()?;
         if !baseline.files.is_empty() || !baseline.violations.is_empty() {
@@ -234,21 +255,37 @@ pub fn remediate_with_verifier(
             }
             let dispatch = provider.fix(&brief, w.path());
             interrupted()?;
-            let capture = w.capture();
-            if let Err(e) = dispatch {
+            if let Err(e) = &dispatch {
                 result.note(&format!("attempt {attempt}: provider failed: {e}"));
-                result.candidate = capture.unwrap_or_default();
+            }
+            let workspace_failure = |stage: &str, e: String| -> Result<String, String> {
+                interrupted()?;
+                if e == "interrupted" {
+                    return Err(e);
+                }
+                Ok(format!("attempt {attempt}: {stage} failed: {e}"))
+            };
+            match w.capture() {
+                Ok(candidate) => result.candidate = candidate,
+                Err(e) => {
+                    result.note(&workspace_failure("capture", e)?);
+                    break;
+                }
+            }
+            if dispatch.is_err() {
                 break;
             }
-            result.candidate = capture?;
             let c = &result.candidate;
             let outcome = if let Err(e) = c.check(&brief.allowed_paths, &protected) {
                 Fail(e)
             } else {
-                w.materialize(c)?;
+                if let Err(e) = w.materialize(c) {
+                    result.note(&workspace_failure("materialization", e)?);
+                    break;
+                }
                 let mut outcome = Pass;
-                for gate in
-                    std::iter::once(check).chain(req.commands.iter().map(|s| Check::Build(s)))
+                for gate in std::iter::once(check)
+                    .chain(req.commands.iter().map(|s| Check::Build(s, timeout)))
                 {
                     interrupted()?;
                     outcome = v.check(req.run, w.path(), gate, false);
@@ -256,11 +293,18 @@ pub fn remediate_with_verifier(
                         break;
                     }
                 }
-                if matches!(outcome, Pass) && w.capture()?.tree != c.tree {
-                    Fail("verification changed candidate".into())
-                } else {
-                    outcome
+                if matches!(outcome, Pass) {
+                    match w.capture() {
+                        Ok(after) if after.tree != c.tree => {
+                            outcome = Fail("verification changed candidate".into())
+                        }
+                        Err(e) => {
+                            outcome = Unavailable(workspace_failure("post-check capture", e)?)
+                        }
+                        _ => {}
+                    }
                 }
+                outcome
             };
             interrupted()?;
             match outcome {
@@ -283,8 +327,23 @@ pub fn remediate_with_verifier(
         Ok(())
     };
     let done = run();
-    w.cleanup()?;
+    result.cleanup(&mut w);
     done?;
     result.brief = Some(brief);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn protected_paths_are_portable() {
+        let names = [
+            String::from(r"tests\proof.cmd"),
+            String::from(r"harness\helper"),
+        ];
+        let protected = protected_paths(names.iter());
+        assert!(protected.contains("tests/proof.cmd"));
+        assert!(protected.contains("harness/helper"));
+    }
 }

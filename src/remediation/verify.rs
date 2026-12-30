@@ -11,7 +11,7 @@ use std::path::Path;
 pub enum Check<'a> {
     Regression(&'a proof::ProofRecord),
     Sensor(&'a [&'a SensorHit]),
-    Build(&'a str),
+    Build(&'a str, u64),
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -54,7 +54,13 @@ where
 /// Compare a fresh trusted report for this exact checkout with retained hits.
 /// One shifted occurrence is enough to keep the fix blocked.
 pub fn check_report(original: &[&SensorHit], fresh: &SensorsReport, baseline: bool) -> Outcome {
-    if original.is_empty() || !fresh.gaps.is_empty() {
+    let relevant = |gap: &String| match gap.split_once(": ") {
+        Some((tool @ ("gitleaks" | "trufflehog" | "semgrep" | "osv-scanner"), _)) => {
+            original.iter().any(|h| h.tool == tool)
+        }
+        _ => true,
+    };
+    if original.is_empty() || fresh.gaps.iter().any(relevant) {
         return Unavailable("incomplete sensor coverage".into());
     }
     for old in original {
@@ -93,7 +99,7 @@ fn execute(
         command: String::new(),
         expect_marker: None,
         test: None,
-        timeout_ms: 60000,
+        timeout_ms: 0,
         target: Some(workspace.into()),
         run_dir: dir.clone(),
         tier: Tier::Test,
@@ -106,7 +112,10 @@ fn execute(
     };
     match check {
         Check::Sensor(_) => return Err("fresh trusted sensor report required".into()),
-        Check::Build(command) => req.command = command.into(),
+        Check::Build(command, timeout) => {
+            req.command = command.into();
+            req.timeout_ms = timeout;
+        }
         Check::Regression(r) => {
             let test = r.test.as_deref().ok_or("missing retained test")?;
             crate::proof_inputs::safe_path(test)?;
@@ -189,6 +198,8 @@ fn execute(
             }
             if s.interrupted || supervise::check_interrupted().is_err() {
                 Interrupted
+            } else if s.timed_out && s.cleanup_complete && s.survivors.is_empty() {
+                timeout(baseline, req.timeout_ms, &s.output)
             } else if !s.command_started
                 || !s.command_finished
                 || !s.capture_complete
@@ -227,4 +238,21 @@ fn execute(
     };
     scratch.cleanup()?;
     Ok(outcome)
+}
+
+fn timeout(baseline: bool, ms: u64, output: &str) -> Outcome {
+    let message = format!("sandbox command timed out after {ms} ms: {output}");
+    if baseline {
+        Unavailable(message)
+    } else {
+        Fail(message)
+    }
+}
+
+#[test]
+fn timeout_only_retries_after_dispatch() {
+    assert!(matches!(timeout(true, 10, "waiting"), Unavailable(_)));
+    assert!(
+        matches!(timeout(false,10,"waiting"),Fail(e) if e.contains("10 ms") && e.contains("waiting"))
+    );
 }

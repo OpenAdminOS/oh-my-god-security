@@ -25,7 +25,15 @@ project command. Supply at least one command. A failed candidate gets one
 retry. Missing execution support, exhausted allowances and provider errors
 leave the result in manual review. A locked contract that cannot admit the
 isolated source blocks execution. Managed runs charge each dispatch and
-admit each sandbox command separately.
+admit each sandbox command separately. Project commands default to 600,000 ms
+each. Set `Request::build_timeout_ms` to override that limit. The retained
+test keeps its recorded timeout. Baseline timeouts stop dispatch. A timeout
+after a change can trigger the one retry.
+
+A locked execution contract pins the source revision and dispatch IDs.
+Such a run cannot use this pipeline directly. Create a separate linked fix
+run with its own approved revision and dispatch bindings for the contracted
+workflow, or export the handoff for manual review. Keep the original lock.
 
 `remediate_with_verifier` trusts the supplied verifier to authorize shipping.
 For an attributed sensor hit, use `ReportVerifier` with a trusted source of
@@ -35,7 +43,8 @@ certify a sensor finding without a report source.
 
 Only `VerifiedFixed` results can be applied or published. Inspect the patch
 digest and files in the apply callback. Publication also requires confirming
-the GitHub repository, visibility, branches and draft text. A successful push
+the GitHub repository, visibility, branches and draft text. The local HEAD
+must already be contained in the selected remote base. A successful push
 retains the local branch even if draft creation fails. `Remediation::export`
 includes status and diagnostics and uses the validated handoff when the run
 contains findings. The exported patch may contain sensitive text.
