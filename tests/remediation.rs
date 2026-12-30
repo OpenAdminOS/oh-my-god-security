@@ -1139,3 +1139,27 @@ fn default_sensor_unavailable_blocks_dispatch() {
         r.diagnostics()
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn junction_never_staged() {
+    let x = Fixture::new("source", false);
+    let w = Workspace::new(&x.target, ID).unwrap();
+    let j = w.path().join("j");
+    assert!(std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(&j)
+        .arg(&x.target)
+        .status()
+        .unwrap()
+        .success());
+    for nested in [false, true] {
+        if nested {
+            fs::create_dir(x.target.join(".git")).unwrap();
+        }
+        let c = w.capture().unwrap();
+        assert!(c.patch.is_empty() && c.files.is_empty() && !c.violations.is_empty());
+        assert!(matches!(Workspace::folder(w.path(),ID),Err(e) if e.contains("reparse")));
+    }
+    fs::remove_dir(j).unwrap();
+}

@@ -180,6 +180,10 @@ fn check_metadata(root: &Path) -> Result<(), String> {
             }
             let path = item.path();
             let m = path.symlink_metadata().map_err(io)?;
+            #[cfg(windows)]
+            if platform::is_link(&m) && std::os::windows::fs::MetadataExt::file_attributes(&m) & 16 != 0 {
+                return Err("directory reparse point refused".into());
+            }
             if m.is_dir() && !platform::is_link(&m) {
                 pending.push(path)
             }
