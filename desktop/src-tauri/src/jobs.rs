@@ -25,6 +25,8 @@ pub struct Job {
     app: Option<tauri::AppHandle>,
     #[cfg(test)]
     pub fake_gh: Option<PathBuf>,
+    #[cfg(test)]
+    pub global_config: Option<PathBuf>,
 }
 impl Jobs {
     pub fn run(&self, app: tauri::AppHandle, request: Request) -> Result<Value> {
@@ -205,10 +207,26 @@ impl Job {
                 "core.attributesFile=",
             ]);
         }
+        #[cfg(test)]
+        if let Some(path) = &self.global_config {
+            cmd.env("GIT_CONFIG_GLOBAL", path);
+        }
         Ok(cmd)
     }
     pub fn call(&self, dir: &Path, tool: &str, args: &[&str]) -> Result<String> {
         let mut cmd = self.command(dir, tool)?;
+        if tool == "git" && args[0] == "apply" {
+            cmd.args([
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.eol=lf",
+                "-c",
+                "apply.whitespace=nowarn",
+                "-c",
+                "apply.ignoreWhitespace=false",
+            ]);
+        }
         let output = tempfile::tempfile().map_err(err)?;
         cmd.stdout(output.try_clone().map_err(err)?).args(args);
         #[cfg(unix)]

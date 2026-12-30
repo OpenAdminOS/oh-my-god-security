@@ -153,6 +153,54 @@ pub fn preview(job: &Job, r: &Request, id: &str, remaining: &mut usize) -> Resul
         json!({"files":p.files.keys().collect::<Vec<_>>(),"hunks":p.hunks,"changes":p.changes,"sha":digest(p.text.as_bytes()),"lines":p.text.lines().map(clean).collect::<Vec<_>>(),"error":error,"applied":applied}),
     ))
 }
+// Compare Git's canonical LF representation without running clean filters.
+fn canonical_text<'a>(
+    job: &Job,
+    target: &Path,
+    name: &str,
+    bytes: &'a [u8],
+) -> Result<std::borrow::Cow<'a, [u8]>> {
+    if !bytes.contains(&b'\r') {
+        return Ok(bytes.into());
+    }
+    let normalized = bytes
+        .iter()
+        .copied()
+        .filter(|b| *b != b'\r')
+        .collect::<Vec<_>>();
+    if restore_crlf(&normalized) != bytes {
+        return Err(format!("{name} has mixed or unsupported line endings. Normalize it before applying this patch."));
+    }
+    let eol = job.git(target, &["ls-files", "--eol", "--", name])?;
+    let attrs = eol
+        .split_once("attr/")
+        .map(|(_, a)| a.split('\t').next().unwrap_or("").trim())
+        .unwrap_or("");
+    let automatic = if attrs.is_empty() {
+        matches!(
+            job.git(target, &["config", "--get", "core.autocrlf"])
+                .as_deref(),
+            Ok("true" | "input" | "yes" | "on" | "1")
+        )
+    } else {
+        attrs.starts_with("text") || attrs.starts_with("eol=")
+    };
+    job.check()?;
+    if !automatic || !eol.starts_with("i/lf ") {
+        return Err(format!("{name} uses CRLF without Git LF normalization. Export the patch or normalize the file first."));
+    }
+    Ok(normalized.into())
+}
+fn restore_crlf(bytes: &[u8]) -> Vec<u8> {
+    let mut result = Vec::with_capacity(bytes.len());
+    for &byte in bytes {
+        if byte == b'\n' {
+            result.push(b'\r')
+        }
+        result.push(byte);
+    }
+    result
+}
 // Reverse only in scratch. Match the resulting bytes against both HEAD and the index.
 fn already_applied(job: &Job, target: &Path, p: &Patch) -> Result<()> {
     let temp = outside(target)?;
@@ -167,7 +215,7 @@ fn already_applied(job: &Job, target: &Path, p: &Patch) -> Result<()> {
         }
         let dest = dir.join(name);
         fs::create_dir_all(dest.parent().unwrap()).map_err(err)?;
-        fs::write(dest, data).map_err(err)?;
+        fs::write(dest, canonical_text(job, target, name, &data)?).map_err(err)?;
     }
     fs::write(temp.path().join("changes.patch"), &p.text).map_err(err)?;
     job.git(
@@ -249,7 +297,10 @@ fn prepare(job: &Job, target: &Path, p: &Patch, apply: bool) -> Result<Prepared>
             if size > 64 << 20 {
                 return Err("Touched files exceed 64 MiB.".into());
             }
-            let hash = job.git(target, &["hash-object", "--no-filters", "--", name])?;
+            let dest = tree.join(name);
+            fs::create_dir_all(dest.parent().unwrap()).map_err(err)?;
+            fs::write(&dest, canonical_text(job, target, name, content)?).map_err(err)?;
+            let hash = job.git(&tree, &["hash-object", "--no-filters", "--", name])?;
             let mode = head.split(' ').next().unwrap_or("");
             if !matches!(mode, "100644" | "100755")
                 || head != format!("{mode} blob {hash}\t{name}")
@@ -273,9 +324,6 @@ fn prepare(job: &Job, target: &Path, p: &Patch, apply: bool) -> Result<Prepared>
                     return Err(format!("Restore permissions on {name} first."));
                 }
             }
-            let dest = tree.join(name);
-            fs::create_dir_all(dest.parent().unwrap()).map_err(err)?;
-            fs::write(dest, content).map_err(err)?;
         } else if !index.is_empty() || !head.is_empty() {
             return Err(format!("Restore {name} first."));
         }
@@ -300,7 +348,14 @@ fn prepare(job: &Job, target: &Path, p: &Patch, apply: bool) -> Result<Prepared>
 }
 fn replace(path: &Path, data: &[u8], new: bool) -> Result<()> {
     use std::io::Write;
-    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(err)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".omgs-");
+    #[cfg(unix)]
+    if new {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let mut tmp = builder.tempfile_in(path.parent().unwrap()).map_err(err)?;
     tmp.write_all(data).map_err(err)?;
     if new {
         tmp.persist_noclobber(path).map_err(err)?;
@@ -334,6 +389,11 @@ fn apply(job: &Job, target: &Path, p: &Patch) -> Result<()> {
                 created.push(dir)
             }
             let content = fs::read(ready.temp.path().join("tree").join(name)).map_err(err)?;
+            let content = if old.as_ref().is_some_and(|b| b.contains(&b'\r')) {
+                restore_crlf(&content)
+            } else {
+                content
+            };
             replace(&path, &content, old.is_none())?;
             written.push(name.clone());
         }
@@ -752,6 +812,54 @@ mod tests {
         );
     }
     #[test]
+    fn line_endings() {
+        for eol in ["\n", "\r\n"] {
+            let (tmp, mut j, r) = setup();
+            let config = tmp.path().join("global");
+            fs::write(
+                &config,
+                "[core]\n autocrlf = true\n[apply]\n whitespace = fix\n",
+            )
+            .unwrap();
+            j.global_config = Some(config);
+            let path = r.target.join("note");
+            fs::write(&path, format!("old{eol}")).unwrap();
+            assert!(j
+                .git(
+                    &r.target,
+                    &[
+                        "diff",
+                        "--quiet",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--",
+                        "note"
+                    ]
+                )
+                .is_ok());
+            execute(&j, &r).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), format!("new{eol}").as_bytes());
+            assert_eq!(
+                preview(&j, &r, &r.ids[0], &mut 10000).unwrap().unwrap()["applied"],
+                true
+            );
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn normal_new_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let normal = tmp.path().join("normal");
+        let applied = tmp.path().join("applied");
+        fs::write(&normal, b"").unwrap();
+        replace(&applied, b"test", true).unwrap();
+        assert_eq!(
+            normal.metadata().unwrap().permissions().mode(),
+            applied.metadata().unwrap().permissions().mode()
+        );
+    }
+    #[test]
     fn atomic() {
         let (_tmp, j, mut r) = setup();
         let path = r.target.join("note");
@@ -802,6 +910,9 @@ mod tests {
         .unwrap();
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
         j.fake_gh = Some(fake.clone());
+        let config = root.join("global");
+        fs::write(&config, "[core]\n autocrlf = true\n").unwrap();
+        j.global_config = Some(config);
         r.action = "open_pull_request".into();
         r.title = "Update note".into();
         r.branch = format!("omgs/fix-{}", &r.sha256s[0][..12]);
@@ -840,6 +951,15 @@ mod tests {
             j.git(&remote, &["show", &format!("{}:note", r.branch)])
                 .unwrap(),
             "new"
+        );
+        fs::write(root.join("expected"), "new\n").unwrap();
+        let expected = j
+            .git(&root, &["hash-object", "--no-filters", "expected"])
+            .unwrap();
+        assert_eq!(
+            j.git(&remote, &["rev-parse", &format!("{}:note", r.branch)])
+                .unwrap(),
+            expected
         );
         assert_eq!(fs::read_to_string(r.target.join("note")).unwrap(), "old\n");
         assert!(!Path::new(fs::read_to_string(&marker).unwrap().trim()).exists());
