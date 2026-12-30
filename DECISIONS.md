@@ -362,3 +362,13 @@ absent and deletes private staging. Interruption follows the same cleanup path.
 An absent resource coalition after anchor exit is acceptable only for teardown:
 Darwin cannot reap a resource coalition while it still contains tasks. It never
 substitutes for the live sealed-anchor certificate used by a clean proof.
+
+## 2026-12-30 — Desktop remediation requires explicit approval
+
+This narrows the earlier “No auto fix pull requests” non-goal. Desktop can
+open an existing report and show a patch from `fixes/<fingerprint>.patch`.
+Nothing in this repository produces those files yet. The app does not start
+scans. Applying the exact change to a checkout or opening a draft pull
+request requires the person's approval for that action. No report, job or
+file can trigger automatic application or submission. A local change alone
+does not establish that a fix has passed a retest.

@@ -27,3 +27,24 @@ python3 tests/installers.py --allow-test-verifiers
 
 The explicit test flag belongs to the test harness, not either real installer.
 Fake signatures and fake executor pins are injected into disposable copies only.
+
+## Desktop bundles and the publication gate
+
+The release builds the CLI and desktop from the same commit. The five
+`OMGS-Desktop-` assets are macOS arm64 and x64 disk images, a Windows x64
+NSIS installer, and Linux x64 AppImage and Debian packages. The desktop
+has no updater. Keep the desktop version in sync with `skill/VERSION`.
+
+1. Push a protected version tag. A manual build uses the same tag as the
+   workflow ref and the `tag` input, with `publish` left false.
+2. Wait for the verified draft. Check the commit and release notes, compare
+   its attachments with [assets.txt](assets.txt) plus `SHA256SUMS`, and review
+   the signing, notarization and provenance results. Check the installers
+   before making them public. A tag push never publishes.
+3. To approve, dispatch the release workflow on that same tag with the matching
+   `tag` input and `publish=true`. For example, after reviewing v1.2.3, run
+   `gh workflow run release.yml --ref v1.2.3 -f tag=v1.2.3 -f publish=true`.
+   This verifies the existing draft and publishes it by ID without rebuilding.
+4. If verification fails, leave the draft unpublished and investigate. A new
+   build refuses to replace an existing release. Remove only a confirmed stale
+   draft manually before rebuilding. Use a new version for a different commit.

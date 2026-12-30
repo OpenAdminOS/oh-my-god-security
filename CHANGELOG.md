@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Desktop
+
+- Open existing run reports, inspect verification records and review local
+  patches. Desktop cannot start scans yet. It reads `fixes/<fingerprint>.patch`
+  when supplied, and nothing in the repository writes these files yet.
+- Apply an exact patch locally or open a draft GitHub pull request only after
+  explicit approval. Neither action runs automatically.
+- Tag builds now stop at verified drafts. Publishing requires a separate manual dispatch.
+
 ### Review reliability
 
 - New opt-in execution contracts lock source revision, role provider/model/location, scope,

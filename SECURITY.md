@@ -86,6 +86,22 @@ fake signing tools there. They also execute the real installers with proposed
 bypass variables and assert refusal. On Linux, simulated macOS copies exercise
 publisher rejection while production Linux checks remain checksum and pin based.
 
+## Desktop release verification
+
+A tag push builds a draft only. Desktop installers have the `OMGS-Desktop-`
+prefix and share the CLI release's attested `SHA256SUMS`. Check the digest
+and provenance before installing. macOS requires Developer ID signatures,
+accepted notarization, stapled tickets, the configured Team ID and Gatekeeper
+checks on both disk image and app. Windows requires the configured signing
+subject on the application and NSIS installer. Linux packages use SHA-256
+and provenance attestations.
+
+The operator reviews the verified draft and [publication checklist](packaging/README.md#desktop-bundles-and-the-publication-gate),
+then dispatches the same tag with `publish=true`. The default is false.
+Publication verifies the draft's commit, exact file set and remote digests
+against the attested manifest before checking the tag again. If any check
+fails, keep the draft private and investigate.
+
 ## Release owner configuration
 
 The public publisher identities were configured in the installers: Apple
