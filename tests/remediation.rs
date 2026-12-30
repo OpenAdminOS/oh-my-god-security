@@ -1176,3 +1176,35 @@ fn junction_never_staged() {
     }
     fs::remove_dir(j).unwrap();
 }
+
+#[test]
+fn manifest_changes_are_dependency_only() {
+    for (name, base, bad) in [
+        (
+            "package.json",
+            r#"{"dependencies":{"lib":"1"},"scripts":{"test":"run"}}"#,
+            "run",
+        ),
+        (
+            "Cargo.toml",
+            "[package]\nautotests = true\n[dependencies]\nlib = \"1\"",
+            "true",
+        ),
+    ] {
+        let x = Fixture::new(name, false);
+        fs::write(x.target.join(name), base).unwrap();
+        let w = Workspace::new(&x.target, ID).unwrap();
+        for (text, ok) in [
+            (base.replace('1', "2"), true),
+            (
+                base.replace(bad, if bad == "run" { "exit 0" } else { "false" }),
+                false,
+            ),
+        ] {
+            fs::write(w.path().join(name), text).unwrap();
+            let c = w.capture().unwrap();
+            assert!(!c.patch.is_empty());
+            assert_eq!(c.violations.is_empty(), ok, "{name}");
+        }
+    }
+}

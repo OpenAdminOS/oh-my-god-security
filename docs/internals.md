@@ -34,6 +34,13 @@ each. Set `Request::build_timeout_ms` to override that limit. The retained
 test keeps its recorded timeout. Baseline timeouts stop dispatch. A timeout
 after a change can trigger the one retry.
 
+Manifest edits are checked even for explicitly allowed paths. Only dependency
+keys in package.json and composer.json and assignments in recognized Cargo
+and Poetry dependency tables may change. Ambiguous manifests and executable
+manifests such as Gemfile require manual review. Policy violations get one
+retry and preserve the rejected patch. Lockfiles and plain dependency lists
+remain eligible.
+
 A locked execution contract pins the source revision and dispatch IDs.
 Such a run cannot use this pipeline directly. Create a separate linked fix
 run with its own approved revision and dispatch bindings for the contracted

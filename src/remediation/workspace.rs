@@ -181,7 +181,9 @@ fn check_metadata(root: &Path) -> Result<(), String> {
             let path = item.path();
             let m = path.symlink_metadata().map_err(io)?;
             #[cfg(windows)]
-            if platform::is_link(&m) && std::os::windows::fs::MetadataExt::file_attributes(&m) & 16 != 0 {
+            if platform::is_link(&m)
+                && std::os::windows::fs::MetadataExt::file_attributes(&m) & 16 != 0
+            {
                 return Err("directory reparse point refused".into());
             }
             if m.is_dir() && !platform::is_link(&m) {
@@ -190,6 +192,48 @@ fn check_metadata(root: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+// Compare the non-dependency portions of both immutable Git blobs.
+fn manifest(name: &str, body: &str) -> Option<serde_json::Value> {
+    if name.ends_with(".json") {
+        let mut value: serde_json::Value = serde_json::from_str(body).ok()?;
+        let keys = if name == "composer.json" {
+            "require require-dev"
+        } else {
+            "dependencies devDependencies optionalDependencies peerDependencies overrides resolutions"
+        };
+        for key in keys.split_whitespace() {
+            value.as_object_mut()?.remove(key);
+        }
+        return Some(value);
+    }
+    if body.contains("\"\"\"") || body.contains("'''") {
+        return None;
+    }
+    let mut deps = false;
+    let mut retained = Vec::new();
+    for line in body.lines() {
+        let text = line.trim();
+        if text.starts_with('[') {
+            let table = text.strip_prefix('[')?.strip_suffix(']')?;
+            let (prefix, kind) = table.rsplit_once('.').unwrap_or(("", table));
+            deps = match name {
+                "cargo.toml" => matches!(prefix, "" | "workspace") || prefix.starts_with("target."),
+                _ => {
+                    matches!(prefix, "tool.poetry" | "tool.poetry.dev")
+                        || prefix.starts_with("tool.poetry.group.")
+                }
+            } && matches!(
+                kind,
+                "dependencies" | "dev-dependencies" | "build-dependencies"
+            );
+        }
+        if !deps || !text.contains('=') || text.starts_with('[') {
+            retained.push(line);
+        }
+    }
+    Some(serde_json::json!(retained))
 }
 
 impl Workspace {
@@ -401,6 +445,27 @@ impl Workspace {
                 .all(|m| matches!(m, "000000" | "100644" | "100755"))
             {
                 c.violations.push("symlink or submodule change".into());
+            }
+            let file = name.rsplit('/').next().unwrap().to_ascii_lowercase();
+            let blob = |rev: &str| {
+                self.run(&["cat-file", "blob", &format!("{rev}:{name}")])
+                    .ok()
+            };
+            let safe = match file.as_str() {
+                "package.json" | "composer.json" | "cargo.toml" | "pyproject.toml" => {
+                    blob(&self.baseline).zip(blob(&tree)).is_some_and(|(a, b)| {
+                        manifest(&file, &a)
+                            .zip(manifest(&file, &b))
+                            .is_some_and(|(x, y)| x == y)
+                    })
+                }
+                "gemfile" | "pom.xml" | "pipfile" | "packages.config" | "build.gradle"
+                | "build.gradle.kts" | "setup.py" => false,
+                _ => true,
+            };
+            if !safe {
+                c.violations
+                    .push(format!("only dependency declarations may change in {name}"));
             }
             c.files.push(name.into());
         }

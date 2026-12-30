@@ -67,19 +67,21 @@ pub(super) fn assess(
             let rule = h.rule.to_ascii_lowercase().replace('_', "-");
             matches!(h.tool.as_str(), "gitleaks" | "trufflehog")
                 || (h.tool == "semgrep"
-                    && ((rule.contains("detected-") && (rule.contains("-token") || rule.contains("-key"))) || [
-                        "access-key",
-                        "secret",
-                        "credential",
-                        "password",
-                        "api-key",
-                        "access-token",
-                        "private-key",
-                        "hardcoded-token",
-                        "hard-coded-token",
-                    ]
-                    .iter()
-                    .any(|key| rule.contains(key))))
+                    && ((rule.contains("detected-")
+                        && (rule.contains("-token") || rule.contains("-key")))
+                        || [
+                            "access-key",
+                            "secret",
+                            "credential",
+                            "password",
+                            "api-key",
+                            "access-token",
+                            "private-key",
+                            "hardcoded-token",
+                            "hard-coded-token",
+                        ]
+                        .iter()
+                        .any(|key| rule.contains(key))))
         });
     }
     for file in files(f) {
