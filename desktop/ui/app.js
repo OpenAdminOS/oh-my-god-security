@@ -189,24 +189,53 @@ const severity = (row) =>
     'label ' + (row.severity || 'note'),
   )
 function dashboard() {
-  const { rows, confirmed, needs, state, reasons, reviewed, signals } = report
+  const {
+    rows,
+    confirmed,
+    needs,
+    state,
+    reviewed,
+    signals,
+    findingsError,
+    scan,
+    tools_run = [],
+    tools_unavailable = [],
+    gaps = [],
+  } = report
+  const reasons = [
+    ...new Set([...tools_unavailable.map((t) => t + ' did not run.'), ...gaps, ...report.reasons]),
+  ]
   const content = box('content')
   main.replaceChildren(content)
-  const title = reviewed
-    ? plural(confirmed, 'confirmed problem') +
-      ', ' +
-      needs +
-      (needs === 1 ? ' needs' : ' need') +
-      ' your answer'
-    : 'The scan is done. No findings were reviewed yet.'
+  const title = findingsError
+    ? 'The findings could not be read.'
+    : reviewed
+      ? plural(confirmed, 'confirmed problem') +
+        ', ' +
+        needs +
+        (needs === 1 ? ' needs' : ' need') +
+        ' your answer'
+      : scan === 'done'
+        ? 'The scan is done. No findings were reviewed yet.'
+        : scan === 'incomplete'
+          ? 'The scan is incomplete. ' +
+            (tools_unavailable.length
+              ? plural(tools_unavailable.length, 'scanner') + ' did not run.'
+              : tools_run.length
+                ? 'Coverage gaps were recorded.'
+                : 'No scanner ran.')
+          : 'No scan results are recorded.'
   content.append(el('h1', title))
+  if (findingsError) content.append(note(findingsError))
+  if (tools_run.length) content.append(note('Scanners run: ' + tools_run.join(', ')))
   if (reasons.length) {
     const first = reasons[0].replace(/^One /, 'one ').replace(/\.$/, '')
     const details = disclosure('Open items', reasons)
     details.querySelector('summary').textContent = plural(reasons.length, 'open item')
-    content.append(box('review-state', note('Review incomplete: ' + first), details))
+    details.open = !reviewed
+    content.append(box('review-state', note(reviewed ? 'Review incomplete: ' + first : ''), details))
   } else if (state) content.append(note(cap(state.replaceAll('_', ' '))))
-  if (reviewed) content.append(breakdown())
+  if (reviewed && !findingsError) content.append(breakdown())
   const next = el('ol')
   const step = (text, verb, fn) => next.append(el('li', text, '', action(verb, fn, 'link')))
   if (!report.target && rows.some((r) => r.patch))
@@ -434,7 +463,9 @@ async function approve(rows, pr) {
             remote.base +
             ' (' +
             remote.tip.slice(0, 8) +
-            '). Your checkout stays unchanged at ' + input.target + '.'
+            '). Your checkout stays unchanged at ' +
+            input.target +
+            '.'
         : 'Change these files in ' + input.target + '. Nothing will be committed or pushed.',
     ),
   )

@@ -55,7 +55,11 @@ pub fn prompt(r: &Request) -> Result<String> {
     })
 }
 fn gate(f: &Finding, valid: bool, evaluated: bool) -> Value {
-    let traced = !f.trace.is_empty();
+    let traced = valid
+        && !f.trace.is_empty()
+        && f.trace
+            .iter()
+            .all(|step| !step.location.path.trim().is_empty() && !step.note.trim().is_empty());
     let proof = valid
         && f.verdict == Verdict::Confirmed
         && f.proof_ref.is_some()
@@ -64,7 +68,7 @@ fn gate(f: &Finding, valid: bool, evaluated: bool) -> Value {
         if traced {
             ["passed", "Source steps are recorded."]
         } else {
-            ["not available", "No trace was recorded."]
+            ["not available", "No valid trace is recorded."]
         },
         if proof {
             ["passed", "A validated proof record supports this decision."]
@@ -163,20 +167,39 @@ fn sanitize(value: &mut Value) {
 }
 pub fn load(job: &Job, r: &Request) -> Result<Value> {
     read(&r.run, |v| {
-        let reviewed = omgs::run_artifact::optional_text(
+        let findings = omgs::run_artifact::optional_text(
             &r.run,
             Path::new("findings.json"),
             omgs::run_artifact::FINDINGS_BYTES,
-        )?
-        .is_some();
+        )
+        .and_then(|text| text.as_deref().map(omgs::shape::findings).transpose());
+        let findings_error = findings.as_ref().err().cloned().or_else(|| {
+            v.reasons
+                .iter()
+                .find(|why| why.starts_with("artifact unreadable: findings.json:"))
+                .cloned()
+        });
+        let reviewed = matches!(findings, Ok(Some(_))) && findings_error.is_none();
         let sensors = omgs::sensors::read_report(&r.run)?;
         if !reviewed
+            && findings_error.is_none()
             && sensors.is_none()
             && v.saved.is_empty()
             && !r.run.join("pipeline-status.json").is_file()
         {
             return Err("Choose a run containing a report or scan records.".into());
         }
+        let scan = match &sensors {
+            None => "absent",
+            Some(s)
+                if !s.tools_run.is_empty()
+                    && s.tools_unavailable.is_empty()
+                    && s.gaps.is_empty() =>
+            {
+                "done"
+            }
+            _ => "incomplete",
+        };
         let evaluated = v.adjudication_gaps.is_empty()
             && omgs::adjudication::load(&r.run).ok().flatten().is_some();
         let valid = v.strict_errors.is_empty() && v.decision_errors.values().all(Vec::is_empty);
@@ -184,7 +207,7 @@ pub fn load(job: &Job, r: &Request) -> Result<Value> {
         let mut rows = Vec::new();
         let mut counts = json!({"critical":0,"high":0,"medium":0,"low":0,"informational":0});
         let mut remaining = 8 << 20;
-        for f in &v.findings.findings {
+        for (i, f) in v.findings.findings.iter().enumerate() {
             job.check()?;
             let id = &f.fingerprint;
             if f.verdict == Verdict::Confirmed {
@@ -196,8 +219,11 @@ pub fn load(job: &Job, r: &Request) -> Result<Value> {
             let record = handoff
                 .as_ref()
                 .and_then(|h| h.records.iter().find(|i| i.fingerprint == *id));
-            let decision_ok =
-                v.decision_errors.get(id).is_some_and(Vec::is_empty) && v.strict_errors.is_empty();
+            let decision_ok = v.decision_errors.get(id).is_some_and(Vec::is_empty)
+                && !v
+                    .strict_errors
+                    .iter()
+                    .any(|e| e.starts_with(&format!("findings[{i}] ")));
             let mut row = json!({
                 "id":id,"title":f.title,"location":f.location,
                 "severity":if f.verdict==Verdict::Confirmed{f.severity}else{None},
@@ -237,7 +263,15 @@ pub fn load(job: &Job, r: &Request) -> Result<Value> {
             Ok(None) => {}
         }
         job.check()?;
-        let mut data = json!({"state":v.state,"reasons":reasons,"signals":sensors.map(|s|s.hits).unwrap_or_default(),"counts":counts,"confirmed":v.confirmed,"needs":v.needs_validation,"rejected":v.rejected,"reviewed":reviewed});
+        let mut data = json!({
+            "state":v.state,"reasons":reasons,"counts":counts,"confirmed":v.confirmed,
+            "needs":v.needs_validation,"rejected":v.rejected,"reviewed":reviewed,
+            "findingsError":findings_error,"scan":scan,
+            "tools_run":sensors.as_ref().map(|s|s.tools_run.as_slice()).unwrap_or_default(),
+            "tools_unavailable":sensors.as_ref().map(|s|s.tools_unavailable.as_slice()).unwrap_or_default(),
+            "gaps":sensors.as_ref().map(|s|s.gaps.as_slice()).unwrap_or_default(),
+            "signals":sensors.map(|s|s.hits).unwrap_or_default()
+        });
         sanitize(&mut data);
         data["rows"] = json!(rows);
         data["run"] = json!(r.run);
@@ -272,6 +306,44 @@ mod tests {
         assert_eq!(fs::read_dir(run).unwrap().count(), 1);
     }
     #[test]
+    fn report_states() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = Request {
+            run: tmp.path().canonicalize().unwrap(),
+            ..Default::default()
+        };
+        let snapshot = || load(&Job::default(), &r).unwrap();
+        fs::write(r.run.join("pipeline-status.json"), "{}").unwrap();
+        assert_eq!(snapshot()["scan"], "absent");
+        for (ran, missing, gaps, expected) in [
+            (vec![], vec![], vec![], "incomplete"),
+            (vec![], vec!["one", "two"], vec![], "incomplete"),
+            (vec!["one"], vec!["two"], vec![], "incomplete"),
+            (vec!["one"], vec![], vec!["failed"], "incomplete"),
+            (vec!["one"], vec![], vec![], "done"),
+        ] {
+            fs::write(
+                r.run.join("sensors.json"),
+                json!({"tools_run":ran,"tools_unavailable":missing,"gaps":gaps,"hits":[]})
+                    .to_string(),
+            )
+            .unwrap();
+            let data = snapshot();
+            assert_eq!(data["scan"], expected);
+            assert_eq!(data["tools_run"], json!(ran));
+            assert_eq!(data["tools_unavailable"], json!(missing));
+            assert_eq!(data["gaps"], json!(gaps));
+        }
+        let path = r.run.join("findings.json");
+        fs::write(&path, "{").unwrap();
+        assert!(snapshot()["findingsError"].is_string());
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let data = snapshot();
+        assert!(data["findingsError"].is_string());
+        assert_eq!(data["reviewed"], false);
+    }
+    #[test]
     fn decisions() {
         let mut f = omgs::shape::findings(include_str!(
             "../../../tests/fixtures/report-run/findings.json"
@@ -279,6 +351,13 @@ mod tests {
         .unwrap()
         .findings
         .remove(0);
+        assert_eq!(gate(&f, true, false)[0][0], "passed");
+        assert_ne!(gate(&f, false, false)[0][0], "passed");
+        f.trace[0].note = " ".into();
+        assert_ne!(gate(&f, true, false)[0][0], "passed");
+        f.trace[0].note = "Recorded".into();
+        f.trace[0].location.path = " ".into();
+        assert_ne!(gate(&f, true, false)[0][0], "passed");
         f.verdict = Verdict::Confirmed;
         f.severity = Some(Severity::Medium);
         let mut p = json!({"files":[f.location.path],"changes":40});

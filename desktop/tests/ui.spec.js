@@ -161,7 +161,7 @@ test('report, detail, approvals and export', async ({ page }) => {
   await page.getByLabel('Report folder').fill('/Reports/May')
   await click(page, 'Load report')
   await expect(page.getByText('2 confirmed problems, 1 needs your answer')).toBeVisible()
-  await expect(page.getByText('Confirm archive retention', {exact:true})).toBeInViewport()
+  await expect(page.getByText('Confirm archive retention', { exact: true })).toBeInViewport()
   await shot(page, 'dashboard-light')
   await open(page)
   await expect(page.locator('.diff .add')).toContainText('publicFields')
@@ -227,7 +227,16 @@ test('stop a running job', async ({ page }) => {
 })
 test('unreviewed and empty reports', async ({ page }) => {
   await page.evaluate(() =>
-    Object.assign(report, { reviewed: false, confirmed: 0, needs: 0, rows: [], reasons: [], state: null }),
+    Object.assign(report, {
+      reviewed: false,
+      scan: 'done',
+      tools_run: ['Package inventory'],
+      confirmed: 0,
+      needs: 0,
+      rows: [],
+      reasons: [],
+      state: null,
+    }),
   )
   await load(page)
   await expect(page.getByText(/No findings were reviewed/)).toBeVisible()
@@ -257,3 +266,51 @@ test('same file selection stays outside approval', async ({ page }) => {
   await expect(page.getByRole('alert')).toContainText('Two selected fixes change the same file.')
   await expect(page.locator('dialog')).not.toBeVisible()
 })
+
+for (const [name, fields, headline] of [
+  ['pipeline only', { scan: 'absent' }, 'No scan results are recorded.'],
+  ['empty tools', { scan: 'incomplete' }, 'No scanner ran.'],
+  [
+    'missing tools',
+    {
+      scan: 'incomplete',
+      tools_unavailable: ['Package inventory', 'Source check'],
+      gaps: ['No scanner output was recorded.'],
+    },
+    '2 scanners did not run.',
+  ],
+  [
+    'partial coverage',
+    { scan: 'incomplete', tools_run: ['Inventory'], gaps: ['One source folder was omitted.'] },
+    'Coverage gaps were recorded.',
+  ],
+  [
+    'mixed scanners',
+    { scan: 'incomplete', tools_run: ['Inventory'], tools_unavailable: ['Source check'] },
+    '1 scanner did not run.',
+  ],
+  ['invalid findings', { findingsError: 'Invalid document.' }, 'The findings could not be read.'],
+  ['unreadable findings', { findingsError: 'Read refused.' }, 'The findings could not be read.'],
+])
+  test(name, async ({ page }) => {
+    await page.evaluate(
+      (fields) =>
+        Object.assign(
+          report,
+          { reviewed: false, confirmed: 0, needs: 0, rows: [], signals: [], reasons: [], state: null },
+          fields,
+        ),
+      fields,
+    )
+    await load(page)
+    await expect(page.locator('h1')).toContainText(headline)
+    await expect(page.locator('.overview')).toHaveCount(0)
+    for (const text of [
+      ...(fields.tools_run || []),
+      ...(fields.tools_unavailable || []),
+      ...(fields.gaps || []),
+      fields.findingsError,
+    ].filter(Boolean))
+      await expect(page.getByText(text, { exact: false }).first()).toBeVisible()
+    if (name === 'missing tools') await shot(page, 'incomplete-scan')
+  })
