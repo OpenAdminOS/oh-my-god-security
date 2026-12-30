@@ -126,7 +126,7 @@ fn protected_paths<'a>(paths: impl Iterator<Item = &'a String>) -> BTreeSet<Stri
 }
 
 pub fn remediate(req: &Request<'_>, provider: &mut dyn FixProvider) -> Result<Remediation, String> {
-    remediate_with_verifier(req, provider, &mut SandboxVerifier)
+    remediate_with_verifier(req, provider, &mut SandboxVerifier::default())
 }
 
 /// Trusted integration seam. The supplied verifier decides whether a patch

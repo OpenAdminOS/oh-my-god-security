@@ -26,11 +26,23 @@ pub trait Verifier {
     /// Pass at baseline requires reproduction. Afterwards it requires a clean fix.
     fn check(&mut self, run: &Path, workspace: &Path, check: Check<'_>, baseline: bool) -> Outcome;
 }
-pub struct SandboxVerifier;
-impl Verifier for SandboxVerifier {
-    fn check(&mut self, run: &Path, workspace: &Path, check: Check<'_>, baseline: bool) -> Outcome {
-        execute(run, workspace, check, baseline).unwrap_or_else(Unavailable)
+pub type SandboxVerifier =
+    ReportVerifier<fn(&Path, &[&SensorHit]) -> Result<SensorsReport, String>>;
+
+impl Default for SandboxVerifier {
+    fn default() -> Self {
+        Self::new(|workspace, _| scan(workspace, crate::sensors::run_sensors))
     }
+}
+
+fn scan(
+    workspace: &Path,
+    run: impl FnOnce(&Path, &Path) -> SensorsReport,
+) -> Result<SensorsReport, String> {
+    let mut scratch = Scratch::create("sensor")?;
+    let report = run(workspace, &scratch.path());
+    scratch.cleanup()?;
+    Ok(report)
 }
 
 /// Supply fresh reports for the exact checkout through a trusted host.
@@ -68,7 +80,11 @@ where
                         return Fail("original sensor input is missing or replaced".into());
                     }
                 }
-                let report = match (self.source)(workspace, hits) {
+                let fresh = (self.source)(workspace, hits);
+                if supervise::check_interrupted().is_err() {
+                    return Interrupted;
+                }
+                let report = match fresh {
                     Ok(r) => r,
                     Err(e) => return Unavailable(e),
                 };
@@ -95,7 +111,7 @@ where
                 }
                 Pass
             }
-            other => SandboxVerifier.check(run, workspace, other, baseline),
+            other => execute(run, workspace, other, baseline).unwrap_or_else(Unavailable),
         }
     }
 }
@@ -122,11 +138,11 @@ pub fn check_report(original: &[&SensorHit], fresh: &SensorsReport, baseline: bo
         _ => true,
     };
     if original.is_empty() || fresh.gaps.iter().any(relevant) {
-        return Unavailable("incomplete sensor coverage".into());
+        return Unavailable("sensor unavailable or coverage incomplete".into());
     }
     for old in original {
         if !fresh.tools_run.contains(&old.tool) || fresh.tools_unavailable.contains(&old.tool) {
-            return Unavailable("required sensor did not complete".into());
+            return Unavailable("required sensor unavailable or did not complete".into());
         }
         let found = fresh
             .hits
@@ -171,7 +187,7 @@ fn execute(
         screenshots: false,
     };
     match check {
-        Check::Sensor(_) => return Err("fresh trusted sensor report required".into()),
+        Check::Sensor(_) => return Err("sensor checks require report comparison".into()),
         Check::Build(command, timeout) => {
             req.command = command.into();
             req.timeout_ms = timeout;
@@ -315,4 +331,25 @@ fn timeout_only_retries_after_dispatch() {
     assert!(
         matches!(timeout(false,10,"waiting"),Fail(e) if e.contains("10 ms") && e.contains("waiting"))
     );
+}
+
+#[test]
+fn scan_uses_private_disposable_artifacts() {
+    let workspace = Path::new("checkout");
+    let mut dir = None;
+    let report = scan(workspace, |target, artifacts| {
+        assert_eq!(target, workspace);
+        platform::check_private_dir(artifacts).unwrap();
+        std::fs::write(artifacts.join("output"), "fixture").unwrap();
+        dir = Some(artifacts.to_owned());
+        SensorsReport {
+            tools_run: vec!["fixture".into()],
+            tools_unavailable: vec![],
+            hits: vec![],
+            gaps: vec![],
+        }
+    })
+    .unwrap();
+    assert_eq!(report.tools_run, ["fixture"]);
+    assert!(!dir.unwrap().exists());
 }

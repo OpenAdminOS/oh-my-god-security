@@ -1113,3 +1113,25 @@ fn review_crash_recovery() {
         }
     }
 }
+
+#[test]
+fn default_sensor_unavailable_blocks_dispatch() {
+    let x = Fixture::new("source", false);
+    let path = x.run.join("sensors.json");
+    let report = fs::read_to_string(&path)
+        .unwrap()
+        .replace("semgrep", "absent-tool");
+    fs::write(path, report).unwrap();
+    let mut provider = Writer {
+        calls: 0,
+        mode: "ok",
+    };
+    let r = remediation::remediate(&x.req(), &mut provider).unwrap();
+    assert_eq!(provider.calls, 0);
+    assert_eq!(r.status(), Status::NeedsManualReview);
+    assert!(
+        r.diagnostics().iter().any(|d| d.contains("unavailable")),
+        "{:?}",
+        r.diagnostics()
+    );
+}
