@@ -223,7 +223,7 @@ pub fn preview(job: &Job, r: &Request, id: &str, remaining: &mut usize) -> Resul
     *remaining = remaining
         .checked_sub(p.text.len())
         .ok_or("Report patch previews exceed 8 MiB.")?;
-    let error = prepare(job, &r.target, &p, false).err();
+    let error = prepare(job, &r.target, &p).err();
     let applied = error.is_some()
         && !r.target.as_os_str().is_empty()
         && already_applied(job, &r.target, &p).is_ok();
@@ -350,7 +350,7 @@ struct Prepared {
     temp: tempfile::TempDir,
     originals: BTreeMap<String, Option<Vec<u8>>>,
 }
-fn prepare(job: &Job, target: &Path, p: &Patch, apply: bool) -> Result<Prepared> {
+fn prepare(job: &Job, target: &Path, p: &Patch) -> Result<Prepared> {
     if target.as_os_str().is_empty() {
         return Err("Choose the matching Git checkout to check this patch.".into());
     }
@@ -416,23 +416,17 @@ fn prepare(job: &Job, target: &Path, p: &Patch, apply: bool) -> Result<Prepared>
         originals.insert(name.clone(), bytes);
     }
     fs::write(temp.path().join("changes.patch"), &p.text).map_err(err)?;
-    job.git(
-        &tree,
-        &["apply", "--no-index", "--check", "../changes.patch"],
-    )
-    .map_err(|e| {
-        if e == "Stopped." {
-            e
-        } else {
-            "Patch does not apply to this revision.".into()
-        }
-    })?;
-    if apply {
-        job.git(&tree, &["apply", "--no-index", "../changes.patch"])?;
-        for (name, hash) in approved {
-            if digest(&fs::read(tree.join(name)).map_err(err)?) != hash {
-                return Err(OFFSET.into());
+    job.git(&tree, &["apply", "--no-index", "../changes.patch"])
+        .map_err(|e| {
+            if e == "Stopped." {
+                e
+            } else {
+                "Patch does not apply to this revision.".into()
             }
+        })?;
+    for (name, hash) in approved {
+        if digest(&fs::read(tree.join(name)).map_err(err)?) != hash {
+            return Err(OFFSET.into());
         }
     }
     Ok(Prepared { temp, originals })
@@ -459,7 +453,7 @@ fn replace(path: &Path, data: &[u8], new: bool) -> Result<()> {
     Ok(())
 }
 fn apply(job: &Job, target: &Path, p: &Patch) -> Result<()> {
-    let ready = prepare(job, target, p, true)?;
+    let ready = prepare(job, target, p)?;
     let mut written = Vec::<String>::new();
     let mut created = Vec::new();
     let result = (|| {
@@ -602,7 +596,7 @@ fn draft(job: &Job, r: &Request, p: &Patch) -> Result<Value> {
     if r.origin != url || branch != r.branch || r.title.trim().is_empty() {
         return Err("Check the repository, branch and title again.".into());
     }
-    prepare(job, &r.target, p, false)?;
+    prepare(job, &r.target, p)?;
     let temp = outside(&r.target)?;
     let root = temp.path();
     let bare = root.join("store");
@@ -656,12 +650,16 @@ fn draft(job: &Job, r: &Request, p: &Patch) -> Result<Value> {
     fs::write(root.join("changes.patch"), &p.text).map_err(err)?;
     let mut approved = BTreeMap::new();
     for (name, new) in &p.files {
+        let entry = job.git(&tree, &["ls-files", "--stage", "--", name])?;
         let input = if *new {
-            if !job.git(&tree, &["ls-files", "--", name])?.is_empty() {
+            if !entry.is_empty() {
                 return Err(OFFSET.into());
             }
             Vec::new()
         } else {
+            if !entry.starts_with("100644 ") && !entry.starts_with("100755 ") {
+                return Err(OFFSET.into());
+            }
             job.index_blob(&tree, name)?
         };
         approved.insert(name, digest(&expected(&input, &p.edits[name])?));
@@ -939,6 +937,19 @@ mod tests {
         );
     }
     #[test]
+    fn preview_refuses_the_same_relocated_edit_as_apply() {
+        let (_tmp, j, r) = setup();
+        let original = "a\nx\nb\nx\n";
+        fs::write(r.target.join("note"), original).unwrap();
+        j.git(&r.target, &["commit", "-am", "repeat line"]).unwrap();
+        let text = TEXT.replace("-1 +1", "-2 +2").replace("-old", "-x");
+        fs::write(r.run.join(format!("fixes/{}.patch", r.ids[0])), &text).unwrap();
+        let view = preview(&j, &r, &r.ids[0], &mut 10000).unwrap().unwrap();
+        let error = apply(&j, &r.target, &parse(text).unwrap()).unwrap_err();
+        assert_eq!(view["error"], error);
+        assert_eq!(fs::read_to_string(r.target.join("note")).unwrap(), original);
+    }
+    #[test]
     fn offset_refused() {
         let (_tmp, j, r) = setup();
         fs::write(r.target.join("note"), "one\ntwo\nthree\na\nold\nb\n").unwrap();
@@ -1110,6 +1121,17 @@ mod tests {
         fs::write(r.target.join("note"), "prefix\nold\n").unwrap();
         j.git(&r.target, &["commit", "-am", "move line on remote"])
             .unwrap();
+        j.git(&r.target, &["push", "origin", "HEAD:refs/heads/paper"])
+            .unwrap();
+        r.tip = j.git(&r.target, &["rev-parse", "HEAD"]).unwrap();
+        j.git(&r.target, &["checkout", "--detach", &original_tip])
+            .unwrap();
+        assert_eq!(execute(&j, &r).unwrap_err(), OFFSET);
+        j.git(&remote, &["update-ref", "refs/heads/paper", &original_tip])
+            .unwrap();
+        fs::remove_file(r.target.join("note")).unwrap();
+        std::os::unix::fs::symlink("old\n", r.target.join("note")).unwrap();
+        j.git(&r.target, &["commit", "-am", "remote link"]).unwrap();
         j.git(&r.target, &["push", "origin", "HEAD:refs/heads/paper"])
             .unwrap();
         r.tip = j.git(&r.target, &["rev-parse", "HEAD"]).unwrap();
