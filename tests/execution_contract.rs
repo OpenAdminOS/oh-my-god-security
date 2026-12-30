@@ -1173,7 +1173,13 @@ fn contract_and_cleanup_action_help_include_usage() {
 
 impl Run {
     fn invoke(&self, args: &[&str], code: i32) -> String {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"))
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"));
+        if args.first() == Some(&"prove") {
+            if let Ok(executor) = omgs::sandbox::locate_executor() {
+                command.env("OMGS_MXC_EXEC", executor.path);
+            }
+        }
+        let out = command
             .current_dir(&self.1)
             .env("OMGS_HOME", self.1.join("home"))
             .args(args)
@@ -1547,26 +1553,42 @@ fn contracted_folder_proof_replays_only_the_selected_scope() {
 
 #[test]
 fn uncontracted_evidence_survives_checkout_removal_but_not_target_mismatch() {
-    if omgs::sandbox::locate_executor().is_err() {
-        return;
-    }
+    let executor = match omgs::sandbox::locate_executor() {
+        Ok(executor) => executor,
+        Err(e) if e.contains("executor") && e.contains("not found.") => {
+            eprintln!("skipping: {e}");
+            return;
+        }
+        Err(e) => panic!("executor readiness failed: {e}"),
+    };
+    #[cfg(not(windows))]
+    let _ = executor;
     let r = Run::new();
     let target = r.1.join("target");
     std::fs::create_dir(target.join("tests")).unwrap();
     std::fs::write(target.join("tests/x"), "test").unwrap();
     let test = if cfg!(windows) { r"tests\x" } else { "tests/x" };
-    r.invoke(
-        &[
-            "prove",
-            "--run",
-            "run",
-            "--test",
-            test,
-            "--cmd",
-            &format!("echo {test}"),
-        ],
-        0,
-    );
+    let command = format!("echo {test}");
+    let args = ["prove", "--run", "run", "--test", test, "--cmd", &command];
+    #[cfg(windows)]
+    {
+        let probe = omgs::sandbox::windows_probe(&executor.path).unwrap();
+        if probe.needs_dacl_augmentation == Some(true) {
+            let tier = probe.tier.unwrap();
+            let text = r.invoke(&args, 3);
+            assert!(text.contains("proof harness: tests/x ("), "{text}");
+            assert!(text.contains(&format!(
+                "needs_validation: target code was not executed. Windows MXC tier {tier} requires DACL augmentation"
+            )), "{text}");
+            assert!(
+                text.contains("MXC 1.0.1 leaves changed ACEs on granted folders"),
+                "{text}"
+            );
+            assert!(!r.0.join("proofs/1.json").exists());
+            return;
+        }
+    }
+    r.invoke(&args, 0);
     let mut record = omgs::proof::load(&r.0, "proofs/1.json").unwrap();
     assert_eq!(record.test.as_deref(), Some("tests/x"));
     assert!(omgs::proof::runner_evidence(&r.0, &record).is_empty());

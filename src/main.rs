@@ -5261,20 +5261,15 @@ mod inventory_regressions {
     }
     #[test]
     fn omissions_are_bounded_sorted_and_directory_read_failures_are_recorded() {
-        let root = omgs::platform::temp_root()
-            .unwrap()
-            .join("omgs-nonexistent-inventory-root");
+        let scope = omgs::policy::Scope::whole(&omgs::platform::temp_root().unwrap()).unwrap();
+        let root = scope.root().join("omgs-nonexistent-inventory-root");
         let mut gaps = super::InventoryGaps::default();
         let mut files = Vec::new();
-        super::walk_limited(
-            &omgs::policy::Scope::whole(root.parent().unwrap()).unwrap(),
-            &root.join("missing"),
-            0,
-            &mut files,
-            100,
-            &mut gaps,
-        );
+        super::walk_limited(&scope, &root.join("missing"), 0, &mut files, 100, &mut gaps);
         assert_eq!(gaps.0["read"].count, 1);
+        assert!(gaps.0["read"]
+            .samples
+            .contains("omgs-nonexistent-inventory-root/missing"));
         for n in (0..30).rev() {
             gaps.record("symlink", &root.join(format!("link{n:02}")), &root);
         }
