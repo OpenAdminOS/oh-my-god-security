@@ -4313,3 +4313,88 @@ fn planted_fifo_markers_never_block_the_capture_helper() {
     assert!(omgs::proof::runner_evidence(&run, &record).is_empty());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn remediation_validation_regression() {
+    use omgs::remediation::{remediate, FixBrief, FixProvider, Request, Status};
+    if !mxc_ready() {
+        eprintln!("SKIPPED real remediation regression: no usable pinned executor");
+        return;
+    }
+    let dir = scratch("remediation-validation");
+    let target = dir.join("project");
+    let run = dir.join("run");
+    let home = dir.join("home");
+    std::fs::create_dir(&target).unwrap();
+    let (name, cmd, body) = if cfg!(windows) {
+        ("validate.cmd","cmd.exe /d /c validate.cmd","@echo off\r\nset /p mode=<validation.txt\r\nif \"%mode%\"==\"reject\" exit /b 0\r\nexit /b 1\r\n")
+    } else {
+        ("validate.sh","sh validate.sh","validate() { test \"$1\" = valid || test \"$(cat validation.txt)\" = accept; }\n! validate invalid\n")
+    };
+    std::fs::write(target.join(name), body).unwrap();
+    std::fs::write(target.join("validation.txt"), "accept\n").unwrap();
+    let init = omgs(
+        &home,
+        &[
+            "audit",
+            "init",
+            "--target",
+            target.to_str().unwrap(),
+            "--out",
+            run.to_str().unwrap(),
+            "--no-sensors",
+        ],
+    );
+    assert!(init.status.success(), "{}", text(&init));
+    completed_verifier_fixture(&run, "validation-reviewer");
+    let fp = omgs::fingerprint("input_validation", "input", "validator", "local");
+    let original = omgs(
+        &home,
+        &[
+            "prove",
+            "--run",
+            run.to_str().unwrap(),
+            "--finding",
+            &fp,
+            "--test",
+            name,
+            "--cmd",
+            cmd,
+            "--timeout-ms",
+            "17000",
+        ],
+    );
+    assert_eq!(original.status.code(), Some(1), "{}", text(&original));
+    let finding=serde_json::from_value(serde_json::json!({"fingerprint":fp,"title":"Invalid input accepted","attack_class":"input_validation","verdict":"confirmed","proof_tier":"test_proven","proof_ref":"proofs/1.json","entry_point":"input","sink":"validator","boundary":"local","location":{"path":"validation.txt"}})).unwrap();
+    struct Fix;
+    impl FixProvider for Fix {
+        fn fix(&mut self, brief: &FixBrief, workspace: &Path) -> Result<(), String> {
+            assert!(brief.command.is_some());
+            std::fs::write(workspace.join("validation.txt"), "reject\n").map_err(|e| e.to_string())
+        }
+    }
+    let result = remediate(
+        &Request {
+            target: &target,
+            run: &run,
+            finding: &finding,
+            commands: &[cmd.into()],
+            additional_paths: &[],
+            folder: false,
+        },
+        &mut Fix,
+    )
+    .unwrap();
+    assert_eq!(
+        result.status(),
+        Status::VerifiedFixed,
+        "{:?}",
+        result.diagnostics()
+    );
+    assert_eq!(
+        std::fs::read(target.join("validation.txt")).unwrap(),
+        b"accept\n"
+    );
+    eprintln!("EXECUTED real remediation regression");
+    std::fs::remove_dir_all(dir).unwrap();
+}

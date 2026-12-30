@@ -3,7 +3,7 @@
 Start with the [README](../README.md) for installation and a first review.
 This page preserves the detailed execution and operator contracts.
 
-## Remediation planning
+## Remediation library
 
 `remediation::prepare` takes an existing finding. Supply the target root for
 binary header checks and the retained sensor report for secret attribution.
@@ -18,6 +18,27 @@ not populated. Use `Workspace::folder` explicitly for a non-Git folder nested
 in a repository. Folder copies include ignored files in the baseline.
 Confine writers to the checkout. The private index and administrative data
 outside it must remain trusted. Call `cleanup` to surface removal failures.
+
+`remediation::remediate` checks the original retained regression in MXC before
+dispatch. A patch must pass policy, the same regression and every supplied
+project command. Supply at least one command. A failed candidate gets one
+retry. Missing execution support, exhausted allowances and provider errors
+leave the result in manual review. A locked contract that cannot admit the
+isolated source blocks execution. Managed runs charge each dispatch and
+admit each sandbox command separately.
+
+`remediate_with_verifier` trusts the supplied verifier to authorize shipping.
+For an attributed sensor hit, use `ReportVerifier` with a trusted source of
+fresh reports for the provided checkout. It checks retained identities across
+line changes and refuses incomplete coverage. The default verifier cannot
+certify a sensor finding without a report source.
+
+Only `VerifiedFixed` results can be applied or published. Inspect the patch
+digest and files in the apply callback. Publication also requires confirming
+the GitHub repository, visibility, branches and draft text. A successful push
+retains the local branch even if draft creation fails. `Remediation::export`
+includes status and diagnostics and uses the validated handoff when the run
+contains findings. The exported patch may contain sensitive text.
 
 `remediation::export_review` writes a caller-supplied patch verbatim and a
 manual review prompt to a new directory outside the target. Check the patch

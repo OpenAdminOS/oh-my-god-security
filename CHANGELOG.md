@@ -6,6 +6,8 @@
   review briefs and routing secrets and compiled artifacts to manual checklists.
 - Added isolated Git and folder workspaces with candidate patch checks and
   manual review export.
+- Added sandbox regression and project checks, one retry, and confirmation
+  gates for working-tree application and draft pull requests.
 
 ### Review reliability
 

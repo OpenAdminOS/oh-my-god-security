@@ -295,3 +295,469 @@ fn isolated_checkout_and_folder() {
     assert_eq!(fs::read_to_string(root.join("a file")).unwrap(), "dirty\n");
     fs::remove_dir_all(root).unwrap();
 }
+
+use omgs::remediation::{
+    self, Check, FixBrief, FixProvider, Outcome, Publisher, Request, Status, Verifier,
+};
+use std::path::PathBuf;
+struct Fixture {
+    dir: PathBuf,
+    target: PathBuf,
+    run: PathBuf,
+    f: Finding,
+    commands: Vec<String>,
+}
+impl Fixture {
+    fn new(name: &str, repo: bool) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "review {}",
+            omgs::platform::random_nonce().unwrap()
+        ));
+        let target = dir.join("target");
+        let run = dir.join("run");
+        omgs::platform::private_dir(&dir).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        omgs::platform::private_dir(&run).unwrap();
+        let mut f = finding("sensor_hit", name);
+        f.fingerprint = ID.into();
+        let report = json!({"tools_run":["semgrep"],"tools_unavailable":[],"hits":[{
+            "tool":"semgrep","file":name,"rule":"sink","vendored":false,"class":"code","occurrence":"a".repeat(64),"fingerprint":"example"
+        }]});
+        omgs::platform::write_private_new(&run.join("sensors.json"), report.to_string().as_bytes())
+            .unwrap();
+        fs::write(target.join(name), "original\n").unwrap();
+        if repo {
+            git(&target, &["init", "--template="]);
+            git(&target, &["config", "user.name", "Test"]);
+            git(&target, &["config", "user.email", "test@example.invalid"]);
+            git(&target, &["add", "."]);
+            git(&target, &["commit", "-m", "fixture"]);
+        }
+        Self {
+            dir,
+            target,
+            run,
+            f,
+            commands: vec!["project test".into()],
+        }
+    }
+    fn req(&self) -> Request<'_> {
+        Request {
+            target: &self.target,
+            run: &self.run,
+            finding: &self.f,
+            commands: &self.commands,
+            additional_paths: &[],
+            folder: false,
+        }
+    }
+    fn run(&self, mode: &str, expected: usize) -> remediation::Remediation {
+        let mut p = Writer { calls: 0, mode };
+        let result =
+            remediation::remediate_with_verifier(&self.req(), &mut p, &mut Gate(mode, 0)).unwrap();
+        assert_eq!(p.calls, expected, "{mode}: {:?}", result.diagnostics());
+        result
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+struct Writer<'a> {
+    calls: usize,
+    mode: &'a str,
+}
+impl FixProvider for Writer<'_> {
+    fn fix(&mut self, b: &FixBrief, p: &Path) -> Result<(), String> {
+        self.calls += 1;
+        assert!(!p.join(".git").exists());
+        if self.calls == 2 {
+            assert!(b.previous_output.is_some());
+            assert!(!b
+                .previous_output
+                .as_ref()
+                .unwrap()
+                .contains("example-placeholder"))
+        }
+        if self.mode == "error" {
+            return Err("provider error".into());
+        }
+        if self.mode == "empty" {
+            return Ok(());
+        }
+        let name = &b.locations[0].path;
+        if self.mode == "outside" {
+            fs::write(p.join("other"), "outside").unwrap()
+        }
+        if self.mode == "binary" {
+            fs::write(p.join(name), b"\0invalid").unwrap();
+            return Ok(());
+        }
+        fs::write(p.join(name), "fixed\n").map_err(|e| e.to_string())
+    }
+}
+struct Gate<'a>(&'a str, usize);
+impl Verifier for Gate<'_> {
+    fn check(&mut self, _: &Path, p: &Path, check: Check<'_>, baseline: bool) -> Outcome {
+        self.1 += 1;
+        if baseline {
+            return if self.0 == "absent" {
+                Outcome::Fail("absent".into())
+            } else {
+                Outcome::Pass
+            };
+        }
+        if matches!(check, Check::Build(_)) && self.0 == "mutate" {
+            fs::write(p.join("mutation"), "unexpected").unwrap()
+        }
+        match self.0 {
+            "offline" => Outcome::Unavailable("offline".into()),
+            "interrupt" => Outcome::Interrupted,
+            "retry" if self.1 == 2 => Outcome::Fail("API_KEY=example-placeholder".into()),
+            "failed" => Outcome::Fail("failed test".into()),
+            _ => Outcome::Pass,
+        }
+    }
+}
+
+#[test]
+fn pipeline_gates_and_preserves_attempts() {
+    let mut x = Fixture::new("source", false);
+    for (mode, n) in [
+        ("failed", 2),
+        ("offline", 1),
+        ("absent", 0),
+        ("error", 1),
+        ("mutate", 2),
+        ("empty", 2),
+        ("binary", 2),
+        ("outside", 2),
+    ] {
+        let r = x.run(mode, n);
+        assert_eq!(r.status(), Status::NeedsManualReview);
+        assert!(r.apply_local(Some(&|_| panic!())).is_err());
+        assert!(r
+            .open_draft_pr("test/project", "main", Some(&|_| panic!()))
+            .is_err());
+        if mode == "failed" {
+            assert_eq!(r.diagnostics().len(), 2);
+            let out = x.dir.join("export");
+            r.export(&out).unwrap();
+            assert!(fs::read_to_string(out.join("HANDOFF.md"))
+                .unwrap()
+                .contains("attempt 2"));
+            assert!(fs::read_to_string(out.join("fix.patch"))
+                .unwrap()
+                .contains("+fixed"));
+        }
+    }
+    let r = x.run("retry", 2);
+    assert_eq!(r.status(), Status::VerifiedFixed);
+    assert_eq!(r.diagnostics().len(), 2);
+    let mut p = Writer {
+        mode: "ok",
+        calls: 0,
+    };
+    assert!(
+        remediation::remediate_with_verifier(&x.req(), &mut p, &mut Gate("interrupt", 0)).is_err()
+    );
+    assert_eq!(p.calls, 1);
+    x.commands.clear();
+    assert_eq!(x.run("ok", 0).status(), Status::NeedsManualReview);
+    x.f.attack_class = "secret_disclosure".into();
+    assert_eq!(x.run("ok", 0).status(), Status::ManualChecklist);
+}
+
+#[test]
+fn apply_copy_ignores_enclosing_repository() {
+    let x = Fixture::new("café file", false);
+    git(&x.dir, &["init", "--template="]);
+    let req = Request {
+        folder: true,
+        ..x.req()
+    };
+    let r = remediation::remediate_with_verifier(
+        &req,
+        &mut Writer {
+            calls: 0,
+            mode: "ok",
+        },
+        &mut Gate("ok", 0),
+    )
+    .unwrap();
+    r.apply_local(Some(&|_| true)).unwrap();
+    assert_eq!(
+        fs::read_to_string(x.target.join("café file")).unwrap(),
+        "fixed\n"
+    );
+    assert!(!x.dir.join(".git/index").exists());
+}
+
+#[test]
+fn apply_dirty_crlf_and_conflict() {
+    for attrs in [true, false] {
+        let x = Fixture::new("café file", true);
+        let root = &x.target;
+        let file = root.join("café file");
+        if attrs {
+            fs::write(
+                root.join(".gitattributes"),
+                "* text eol=crlf filter=example\n",
+            )
+            .unwrap();
+            git(root, &["add", ".gitattributes"]);
+            git(root, &["commit", "-m", "attributes"]);
+        } else {
+            git(root, &["config", "core.autocrlf", "true"]);
+        }
+        fs::write(&file, b"original\r\n").unwrap();
+        fs::write(root.join("dirty"), "unrelated").unwrap();
+        git(root, &["add", "dirty"]);
+        if attrs {
+            fs::write(
+                root.join(".git/filter-config"),
+                "[filter \"example\"]\nrequired = true\nclean = exit 1\nsmudge = exit 1\n",
+            )
+            .unwrap();
+            git(root, &["config", "include.path", "filter-config"]);
+        }
+        let index = fs::read(root.join(".git/index")).unwrap();
+        let head = git(root, &["rev-parse", "HEAD"]);
+        for (mode, count) in [("error", 1), ("failed", 2), ("ok", 1)] {
+            let r = x.run(mode, count);
+            assert_eq!(fs::read(&file).unwrap(), b"original\r\n");
+            assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+            assert_eq!(git(root, &["rev-parse", "HEAD"]), head);
+            assert!(git(root, &["branch", "--list", "omgs/*"]).is_empty());
+            if mode != "ok" {
+                continue;
+            }
+            assert!(r.apply_local(None).is_err());
+            assert!(r.apply_local(Some(&|_| false)).is_err());
+            fs::write(&file, "conflict\n").unwrap();
+            assert!(r.apply_local(Some(&|_| true)).is_err());
+            assert_eq!(fs::read(&file).unwrap(), b"conflict\n");
+            fs::write(&file, b"original\r\n").unwrap();
+            r.apply_local(Some(&|preview| {
+                assert_eq!(preview.files, ["café file"]);
+                assert_eq!(
+                    preview.sha256,
+                    omgs::sha256::digest(preview.patch.as_bytes())
+                );
+                true
+            }))
+            .unwrap();
+            assert_eq!(fs::read(&file).unwrap(), b"fixed\r\n");
+            assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+            assert_eq!(fs::read(root.join("dirty")).unwrap(), b"unrelated");
+        }
+    }
+}
+
+struct Remote {
+    pushed: bool,
+    fail: bool,
+}
+impl Publisher for Remote {
+    fn gh(&mut self, _: &Path, args: &[&str]) -> Result<String, String> {
+        if args[0] == "repo" {
+            assert_eq!(
+                args,
+                [
+                    "repo",
+                    "view",
+                    "owner/repo",
+                    "--json",
+                    "visibility",
+                    "--jq",
+                    ".visibility"
+                ]
+            );
+            return Ok("PUBLIC".into());
+        }
+        assert!(self.pushed);
+        assert_eq!(args,["pr","create","--repo","owner/repo","--draft","--head",&format!("omgs/fix-{ID}"),"--base","main","--title","fix: enforce expected behavior","--body","Updates project behavior and passes the selected local checks. Please review the proposed change."]);
+        if self.fail {
+            Err("API_KEY=example-placeholder".into())
+        } else {
+            Ok("draft".into())
+        }
+    }
+    fn push(&mut self, db: &Path, args: &[&str]) -> Result<(), String> {
+        assert!(db.join("objects").is_dir());
+        assert_eq!(args.len(), 4);
+        assert_eq!(
+            &args[..3],
+            ["push", "--no-verify", "https://github.com/owner/repo.git"]
+        );
+        assert!(args[3].ends_with(&format!(":refs/heads/omgs/fix-{ID}")));
+        self.pushed = true;
+        Ok(())
+    }
+}
+#[test]
+fn draft_is_confirmed_and_branch_retained() {
+    for fail in [true, false] {
+        let x = Fixture::new("source", true);
+        if fail {
+            fs::write(
+                x.target.join(".git/shallow"),
+                git(&x.target, &["rev-parse", "HEAD"]),
+            )
+            .unwrap();
+        }
+        let r = x.run("ok", 1);
+        let mut remote = Remote {
+            pushed: false,
+            fail,
+        };
+        assert!(r
+            .publish_with("owner/repo", "main", None, &mut remote)
+            .is_err());
+        assert!(!remote.pushed);
+        let result = r.publish_with(
+            "owner/repo",
+            "main",
+            Some(&|p| {
+                assert_eq!(p.visibility, "PUBLIC");
+                true
+            }),
+            &mut remote,
+        );
+        if fail {
+            let e = result.unwrap_err();
+            assert!(e.contains("draft creation failed"), "{e}");
+            assert!(!e.contains("example-placeholder"));
+        } else {
+            assert_eq!(result.unwrap(), "draft")
+        }
+        assert_eq!(
+            git(&x.target, &["show", &format!("omgs/fix-{ID}:source")]),
+            "fixed\n"
+        );
+        assert_eq!(git(&x.target, &["show", "HEAD:source"]), "original\n");
+    }
+}
+
+#[test]
+fn report_gate_requires_success_and_ignores_line_drift() {
+    let x = Fixture::new("source", false);
+    let mut report = omgs::sensors::read_report(&x.run).unwrap().unwrap();
+    let mut old = report.hits[0].clone();
+    old.line = Some(1);
+    report.hits[0].line = Some(19);
+    let check = |report: &omgs::sensors::SensorsReport, baseline| {
+        remediation::check_report(&[&old], report, baseline)
+    };
+    assert_eq!(check(&report, true), Outcome::Pass);
+    assert!(matches!(check(&report, false), Outcome::Fail(_)));
+    report.hits.clear();
+    assert_eq!(check(&report, false), Outcome::Pass);
+    report.gaps.push("skipped".into());
+    assert!(matches!(check(&report, false), Outcome::Unavailable(_)));
+    report.gaps.clear();
+    report.tools_run.clear();
+    assert!(matches!(check(&report, false), Outcome::Unavailable(_)));
+}
+
+#[test]
+fn budget_exhaustion_blocks_redispatch() {
+    let x = Fixture::new("source", false);
+    omgs::runmeta::write_atomic(
+        &x.run.join(omgs::runmeta::FILE),
+        &json!({"run_id":"example","budget_agent_calls":1,"agent_calls_used":0}).to_string(),
+    )
+    .unwrap();
+    let r = x.run("retry", 1);
+    assert_eq!(r.status(), Status::NeedsManualReview);
+    assert!(r.diagnostics().last().unwrap().contains("budget"));
+    assert_eq!(omgs::runmeta::read(&x.run).unwrap()["agent_calls_used"], 1);
+    assert!(r.patch().contains("+fixed"));
+}
+
+#[test]
+fn moved_branch_is_not_deleted() {
+    let x = Fixture::new("source", true);
+    let mut w = Workspace::new(&x.target, ID).unwrap();
+    let branch = format!("refs/heads/omgs/fix-{ID}");
+    let other = git(
+        &x.target,
+        &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "other"],
+    );
+    git(&x.target, &["update-ref", &branch, other.trim()]);
+    assert!(w.cleanup().is_err());
+    drop(w);
+    assert_eq!(git(&x.target, &["rev-parse", &branch]), other);
+    assert_eq!(
+        git(&x.target, &["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn refuse_overridden_transport_before_remote_access() {
+    let x = Fixture::new("source", true);
+    let r = x.run("ok", 1);
+    let local = x.target.join(".git/extra");
+    fs::write(&local, "[http]\nproxy = http://localhost.invalid\n").unwrap();
+    git(&x.target, &["config", "include.path", "extra"]);
+    let mut remote = Remote {
+        pushed: false,
+        fail: false,
+    };
+    let err = r
+        .publish_with("owner/repo", "main", Some(&|_| panic!()), &mut remote)
+        .unwrap_err();
+    assert!(err.contains("transport"), "{err}");
+    assert!(!remote.pushed);
+}
+
+#[cfg(unix)]
+#[test]
+fn links_are_refused_and_mode_is_preserved() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let x = Fixture::new("script", false);
+    fs::set_permissions(x.target.join("script"), fs::Permissions::from_mode(0o755)).unwrap();
+    let w = Workspace::folder(&x.target, ID).unwrap();
+    assert_ne!(
+        fs::metadata(w.path().join("script"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o111,
+        0
+    );
+    symlink("script", w.path().join("link")).unwrap();
+    assert!(w
+        .capture()
+        .unwrap()
+        .check(&["link".into()].into(), &Default::default())
+        .is_err());
+}
+
+#[test]
+fn submodule_and_metadata_are_not_patchable() {
+    let x = Fixture::new("source", false);
+    let w = Workspace::folder(&x.target, ID).unwrap();
+    let sub = w.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    git(&sub, &["init", "--template="]);
+    git(&sub, &["commit", "--allow-empty", "-m", "initial"]);
+    let mut c = w.capture().unwrap();
+    assert!(c.violations.iter().any(|e| e.contains("submodule")));
+    c.violations.clear();
+    c.files = vec![".git/config".into()];
+    assert!(c
+        .check(&[".git/config".into()].into(), &Default::default())
+        .is_err());
+}
+
+#[test]
+fn bare_repository_refused() {
+    let x = Fixture::new("source", false);
+    git(&x.target, &["init", "--bare", "--template="]);
+    assert!(Workspace::new(&x.target, ID).is_err());
+}
