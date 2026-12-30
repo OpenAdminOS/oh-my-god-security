@@ -1,4 +1,4 @@
-// Linked only into the native test binary. Both requests target this process.
+// Linked only into the native test binary. All requests target this process.
 #import <Cocoa/Cocoa.h>
 
 __attribute__((constructor)) static void observeJob(void) {
@@ -23,8 +23,12 @@ __attribute__((constructor)) static void observeJob(void) {
                 NSInteger i = [menu indexOfItemWithTitle:@"Quit OMGS"];
                 if (i < 0 || ![[menu itemAtIndex:i].keyEquivalent isEqual:@"q"]) abort();
                 [menu performActionForItemAtIndex:i];
-            } else {
+            } else if ([env[@"QUIT"] isEqual:@"terminate"]) {
                 [NSApp terminate:nil];
+            } else {
+                int sig = [env[@"QUIT"] isEqual:@"sigterm"] ? SIGTERM :
+                          [env[@"QUIT"] isEqual:@"sigint"] ? SIGINT : SIGHUP;
+                kill(getpid(), sig);
             }
         }];
     });

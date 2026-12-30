@@ -121,6 +121,20 @@ fn main() {
                 app.exit(0);
             }
         });
+    #[cfg(unix)]
+    let builder = builder.setup(|app| {
+        // The self-pipe wakes a normal thread without blocking signals in Git.
+        // Keep listening if ExitRequested prevents an unconfirmed shutdown.
+        let mut signals =
+            signal_hook::iterator::Signals::new([libc::SIGTERM, libc::SIGINT, libc::SIGHUP])?;
+        let handle = app.handle().clone();
+        std::thread::spawn(move || {
+            for _ in signals.forever() {
+                handle.exit(0);
+            }
+        });
+        Ok(())
+    });
     builder
         .manage(Jobs::default())
         .plugin(tauri_plugin_dialog::init())

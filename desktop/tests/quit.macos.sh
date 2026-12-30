@@ -36,22 +36,41 @@ cp -R ui "$OMGS_HOME/ui"
 cp "$OMGS_HOME/ui-driver.js" "$OMGS_HOME/ui/driver.js"
 sed -i '' 's|<script .*app.js.*|<script type="module" src="driver.js"></script>|' "$OMGS_HOME/ui/index.html"
 mkdir "$OMGS_HOME/bin"
-cat > "$OMGS_HOME/bin/git" <<'GIT'
-#!/bin/sh
-if [ "$WHEN" = helper ]; then
-  sleep 30 &
-  echo "$$ $!" > "$OMGS_HOME/children"
-  touch "$OMGS_HOME/started"
-  wait
-else
-  exec /usr/bin/git "$@"
-fi
+# Inspect the actual exec environment before a shell can alter dispositions.
+clang -x c -o "$OMGS_HOME/bin/git" - <<'GIT'
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  if (strcmp(getenv("WHEN"), "helper") != 0) {
+    execv("/usr/bin/git", argv);
+    return 1;
+  }
+  sigset_t mask;
+  if (sigprocmask(SIG_SETMASK, NULL, &mask)) return 1;
+  int signals[] = {SIGTERM, SIGINT, SIGHUP};
+  for (int i = 0; i < 3; i++) {
+    struct sigaction action;
+    if (sigismember(&mask, signals[i]) || sigaction(signals[i], NULL, &action) ||
+        action.sa_handler != SIG_DFL) return 1;
+  }
+  if (chdir(getenv("OMGS_HOME"))) return 1;
+  pid_t child = fork();
+  if (child < 0) return 1;
+  if (!child) { sleep(30); return 0; }
+  FILE *out = fopen("children", "w");
+  fprintf(out, "%d %d\n", getpid(), child);
+  fclose(out);
+  fclose(fopen("started", "w"));
+  sleep(30);
+}
 GIT
-chmod +x "$OMGS_HOME/bin/git"
 clang -fobjc-arc -c tests/quit.m -o "$OMGS_HOME/quit.o"
 config=$(node -p 'JSON.stringify({build:{frontendDist:process.env.OMGS_HOME+"/ui"}})')
 TAURI_CONFIG="$config" cargo rustc --manifest-path src-tauri/Cargo.toml --locked --bin omgs-desktop -- -C "link-arg=$OMGS_HOME/quit.o"
-for quit in menu terminate; do
+for quit in menu terminate sigterm sigint sighup; do
   for when in helper write; do
     echo "Testing $quit during $when"
     rm -f "$OMGS_HOME/started" "$OMGS_HOME/children" "$OMGS_HOME/quitting"

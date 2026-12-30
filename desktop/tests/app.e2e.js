@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createServer } from 'node:net'
@@ -24,7 +24,14 @@ const args = ['--port', String(web), '--native-port', String(native)]
 const driver = spawn('dbus-run-session', ['--', 'tauri-driver', ...args], {
   detached: true,
   stdio: 'inherit',
-  env: { ...process.env, OMGS_HOME: root, XDG_DATA_HOME: root, XDG_CONFIG_HOME: root, XDG_CACHE_HOME: root },
+  env: {
+    ...process.env,
+    PATH: root + ':' + process.env.PATH,
+    OMGS_HOME: root,
+    XDG_DATA_HOME: root,
+    XDG_CONFIG_HOME: root,
+    XDG_CACHE_HOME: root,
+  },
 })
 let step = 'wait for driver'
 let command
@@ -88,6 +95,20 @@ try {
   await waitFor(() => js('return document.querySelector("#message").textContent.includes("Applied locally")'))
   assert.equal(readFileSync(join(target, 'note0'), 'utf8'), 'new\n')
   assert.equal(readFileSync(join(target, 'note1'), 'utf8'), 'old\n')
+  step = 'terminate during Git'
+  const marker = join(root, 'git-child')
+  writeFileSync(join(root, 'git'), '#!/bin/sh\necho "$PPID $$" > "$OMGS_HOME/git-child"\nexec sleep 30\n', {
+    mode: 0o700,
+  })
+  await js(`window.__TAURI__.core.invoke('request', {
+    input: {action:'load_run', run:arguments[0], target:arguments[1]}
+  }).catch(() => {})`, run, target)
+  await waitFor(() => existsSync(marker) && readFileSync(marker, 'utf8').includes(' '))
+  const [app, child] = readFileSync(marker, 'utf8').trim().split(' ').map(Number)
+  assert.equal(realpathSync('/proc/' + app + '/exe'), realpathSync(application))
+  process.kill(app, 'SIGTERM')
+  await waitFor(() => !existsSync('/proc/' + app + '/exe'))
+  assert.ok(!existsSync('/proc/' + child), 'Git survived SIGTERM')
 } catch (cause) {
   throw new Error(`${step} (${command}) failed`, { cause })
 } finally {
