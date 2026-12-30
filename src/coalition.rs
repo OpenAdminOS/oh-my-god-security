@@ -1323,15 +1323,31 @@ fn xml(value: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
 }
+// Only Cargo harnesses need to redirect to the package executable. A plain
+// installed omgs must keep executing itself, even under a Cargo-like prefix.
+fn harness_binary(current: &Path) -> Option<PathBuf> {
+    let (name, hash) = current.file_name()?.to_str()?.rsplit_once('-')?;
+    if name.is_empty() || hash.len() != 16 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let dir = current.parent()?;
+    let profile = if dir.ends_with("deps") {
+        dir.parent()?
+    } else {
+        let suffix = Path::new("build")
+            .join(env!("CARGO_PKG_NAME"))
+            .join(hash)
+            .join("out");
+        if !dir.ends_with(&suffix) {
+            return None;
+        }
+        dir.ancestors().nth(4)?
+    };
+    Some(profile.join("omgs"))
+}
 fn executable() -> io::Result<PathBuf> {
     let current = std::env::current_exe()?;
-    // Cargo integration tests call the library from a harness in deps. The
-    // sibling binary is the package executable built by Cargo, never PATH.
-    if current.parent().is_some_and(|p| p.ends_with("deps")) {
-        Ok(current.parent().unwrap().parent().unwrap().join("omgs"))
-    } else {
-        Ok(current)
-    }
+    Ok(harness_binary(&current).unwrap_or(current))
 }
 
 fn file_version(meta: &std::fs::Metadata) -> (u64, u64, u64, u64, i64, i64, i64, i64) {
@@ -1778,6 +1794,30 @@ fn wait_for_release(directory: &JobDirectory) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    #[test]
+    fn only_cargo_harnesses_use_the_profile_binary() {
+        let profile = Path::new("/target/debug");
+        let hash = "1234567890abcdef";
+        let new = format!("build/omgs/{hash}/out");
+        for dir in ["deps", &new] {
+            assert_eq!(
+                harness_binary(&profile.join(dir).join(format!("supervise-{hash}"))),
+                Some(profile.join("omgs"))
+            );
+            assert!(harness_binary(&profile.join(dir).join("omgs")).is_none());
+        }
+        for path in [
+            format!("{new}/omgs-0123456789abcdef"),
+            format!("build/other/{hash}/out/omgs-{hash}"),
+            format!("other/omgs/{hash}/out/omgs-{hash}"),
+            format!("build/omgs/{hash}/bin/omgs-{hash}"),
+            "build/omgs/123/out/omgs-123".into(),
+            "build/omgs/1234567890abcdeg/out/omgs-1234567890abcdeg".into(),
+            format!("bin/omgs-{hash}"),
+        ] {
+            assert!(harness_binary(&profile.join(path)).is_none());
+        }
+    }
     struct Chain {
         counts: VecDeque<u64>,
         elapsed: Duration,
