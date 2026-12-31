@@ -168,7 +168,7 @@ impl Candidate {
 /// original administrative link are kept separately in private scratch.
 pub struct Workspace {
     pub(super) scratch: Scratch,
-    target: PathBuf,
+    pub(super) target: PathBuf,
     work: PathBuf,
     baseline: String,
     attr_source: String,

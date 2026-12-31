@@ -3,6 +3,7 @@ use omgs::architecture::{
 };
 use omgs::ledger::{add_unit, coverage_lines, set_status, validate_ledger, Ledger, Unit, STATUSES};
 use omgs::model::{identity, FindingsFile};
+use omgs::policy::Scope;
 use omgs::report::{render_html, render_markdown, render_sarif, ReportMeta};
 use omgs::sandbox::{prove, ProveOutcome, ProveRequest, Tier};
 use omgs::sensors::run_sensors;
@@ -19,6 +20,8 @@ fn boolean_option(name: &str) -> bool {
         "--no-sensors",
         "--require-contract",
         "--screenshots",
+        "--json",
+        "--allow-external",
         "--live",
         "--help",
         "-h",
@@ -120,9 +123,9 @@ fn validate_options(cmd: &str, args: &[String]) -> Result<bool, String> {
         "install-self" => ("--to --staging --binary --binary-sha256 --mxc --mxc-sha256 --license --license-sha256", false),
         "identity" => ("--skill-dir", false),
         "artifact-check" => ("--run --path", false),
-        "review" => ("--require-contract --skill-dir --repo-url --mode --budget --no-sensors --persona --out --clone-root", false),
+        "review" => ("--scope --require-contract --skill-dir --repo-url --mode --budget --no-sensors --persona --out --clone-root", false),
         "audit" if args.first().is_some_and(|a| a == "init") => (
-            "--require-contract --skill-dir --target --base --out --mode --budget --no-sensors --hunter --verifier --persona --fix-of --clone-root",
+            "--scope --require-contract --skill-dir --target --base --out --mode --budget --no-sensors --hunter --verifier --persona --fix-of --clone-root",
             true,
         ),
         "batch" if args.first().is_some_and(|a| a == "init") => {
@@ -161,6 +164,7 @@ fn validate_options(cmd: &str, args: &[String]) -> Result<bool, String> {
             "--run --stage --state --label --parent --detail --counter --log --accounting",
             false,
         ),
+        "scope" if args.first().is_some_and(|s|matches!(s.as_str(),"list"|"read"|"hash")) => ("--run --path",true),
         "contract" | "cleanup" => ("--run --from", true),
         "attempt" => ("--run --event --resolve-blocker --actor --reason --replacement", false),
         "watch" => ("--run --max-ms", false),
@@ -171,10 +175,12 @@ fn validate_options(cmd: &str, args: &[String]) -> Result<bool, String> {
             ("--target --id --answer --source --scope", true)
         }
         "check" => ("--target --out", false),
+        "providers" => ("--json", false),
+        "orchestrate" => ("--run --out --target --fix --provider --model --allow-external --context-tokens --timeout-ms", false),
         "doctor" => ("--live", false),
         "update-check" => ("", false),
         "help" | "--help" | "-h" | "--version" | "-V" => ("", false),
-        "audit" | "batch" | "ledger" | "intent" | "bench" | "findings"
+        "scope" | "audit" | "batch" | "ledger" | "intent" | "bench" | "findings"
             if args == ["--help"] || args == ["-h"] =>
         {
             ("", false)
@@ -298,6 +304,7 @@ fn main() -> ExitCode {
         "critic" => cmd_critic(rest),
         "budget" => cmd_budget(rest),
         "batch" => cmd_batch(rest),
+        "scope" => cmd_scope(rest),
         "contract" => cmd_contract(rest),
         "cleanup" => cmd_cleanup(rest),
         "attempt" => cmd_attempt(rest),
@@ -306,6 +313,8 @@ fn main() -> ExitCode {
         "route" => cmd_route(rest),
         "intent" => cmd_intent(rest),
         "check" => cmd_check(rest),
+        "providers" => cmd_providers(rest),
+        "orchestrate" => cmd_orchestrate(rest),
         "doctor" => cmd_doctor(rest),
         other => Err(format!("unknown command '{other}'")),
     };
@@ -322,6 +331,16 @@ fn main() -> ExitCode {
             }
         }
     }
+}
+
+fn cmd_providers(args: &[String]) -> Result<(), String> {
+    omgs::providers::diagnostics(has(args, "--json"), false);
+    Ok(())
+}
+
+fn cmd_orchestrate(args: &[String]) -> Result<(), String> {
+    omgs::orchestrator::run(&options(args).collect::<Vec<_>>())
+        .map_err(|e| omgs::platform::escape_controls(&e))
 }
 
 fn cmd_identity(args: &[String]) -> Result<(), String> {
@@ -805,6 +824,8 @@ fn cmd_prove(args: &[String]) -> Result<(), String> {
         Some(r) => r.test.clone(),
         None => flag(args, "--test"),
     };
+    #[cfg(windows)]
+    let test = test.map(|path| path.replace('\\', "/"));
     if finding.is_some() && test.is_none() {
         return Err("--finding requires --test <target-relative path>".into());
     }
@@ -869,7 +890,17 @@ fn cmd_prove(args: &[String]) -> Result<(), String> {
             ));
         }
     }
-    let target_head = target.as_deref().and_then(omgs::proof::git_head);
+    let scope = Scope::proof(
+        meta.as_ref().unwrap_or(&Default::default()),
+        target.as_deref(),
+    )
+    .map_err(|reason| {
+        omgs::out::err(&format!(
+            "needs_validation: target code was not executed. {reason}"
+        ));
+        "__EXIT3__"
+    })?;
+    let target_head = scope.as_ref().and_then(Scope::head);
     if let Some(r) = &replay {
         if r.target_head != target_head {
             return Err(
@@ -902,14 +933,17 @@ fn cmd_prove(args: &[String]) -> Result<(), String> {
     let inputs = match (&expected_inputs, flag(args, "--inputs-from")) {
         (Some(manifest), _) => manifest.selection.clone(),
         (None, Some(path)) => {
-            if target.is_none() {
-                return Err("--inputs-from requires a target".into());
-            }
-            let selection = omgs::proof_inputs::read_selection(Path::new(&path))?;
+            let scope = scope.as_ref().ok_or("--inputs-from requires a target")?;
+            let selection = scope.selection(Path::new(&path))?;
             Some(selection)
         }
         _ => None,
     };
+    if let (Some(scope), Some(inputs)) = (&scope, &inputs) {
+        for path in &inputs.paths {
+            scope.require(path)?;
+        }
+    }
     let harness = match &replay {
         Some(r) if !r.harness.is_empty() => {
             Some(omgs::proof::retained_harness(run.as_ref().unwrap(), r)?)
@@ -972,7 +1006,14 @@ fn cmd_prove(args: &[String]) -> Result<(), String> {
         ),
         (None, _) => draft
             .as_ref()
-            .map(|path| omgs::proof_inputs::read_draft(path))
+            .map(|path| {
+                if let Some(base) = &target {
+                    if omgs::paths::overlaps(path,base)? {
+                        return Err("--test-from must be a draft outside the target; drop it to use a test already in the target".into());
+                    }
+                }
+                omgs::proof_inputs::read_draft(path)
+            })
             .transpose()?,
         _ => None,
     };
@@ -982,45 +1023,23 @@ fn cmd_prove(args: &[String]) -> Result<(), String> {
             .map(|f| f.sha256.clone())
     } else {
         match (&test, &draft) {
-            (Some(_), Some(d)) => {
-                let digest = prepared_draft
+            (Some(_), Some(_)) => Some(
+                prepared_draft
                     .as_ref()
                     .map(|(bytes, _)| omgs::sha256::digest(bytes))
-                    .ok_or("missing prepared proof draft")?;
-                let d = std::fs::canonicalize(d)
-                    .map_err(|e| format!("--test-from {}: {e}", d.display()))?;
-                if let Some(base) = &target {
-                    if omgs::paths::overlaps(&d, base)? {
-                        return Err("--test-from must be a draft outside the target; drop it to use a test already in the target".into());
-                    }
-                }
-                if !d.is_file() {
-                    return Err(format!("--test-from {} is not a file", d.display()));
-                }
-                Some(digest)
-            }
+                    .ok_or("missing prepared proof draft")?,
+            ),
             (Some(t), None) => {
-                let base = target
+                let scope = scope
                     .as_ref()
                     .ok_or("--test needs a target to find the test in")?;
-                let path = base.join(t);
-                if !path.is_file() {
-                    return Err(format!(
-                    "--test {t} does not resolve to a regular file at {}; stage a draft with --test-from <file>",
-                    omgs::platform::describe_path(&path)
-                ));
+                let digest = scope.hash(t).map_err(|e| {
+                    format!("--test {t} does not resolve to a regular file in scope: {e}; stage a draft with --test-from <file>")
+                })?;
+                if let Some(description) = scope.link_description(t) {
+                    omgs::out::err(&format!("proof test: {description}"));
                 }
-                if std::fs::symlink_metadata(&path).is_ok_and(|m| omgs::platform::is_link(&m)) {
-                    omgs::out::err(&format!(
-                        "proof test: {}",
-                        omgs::platform::describe_path(&path)
-                    ));
-                }
-                Some(
-                    omgs::proof_inputs::hash_file(&path).map_err(|e| {
-                        format!("read {}: {e}", omgs::platform::describe_path(&path))
-                    })?,
-                )
+                Some(digest)
             }
             (None, _) => None,
         }
@@ -1541,6 +1560,7 @@ fn cmd_doctor_inner(args: &[String], remaining: &mut Vec<String>) -> Result<(), 
         std::env::consts::ARCH
     ));
     omgs::out::line(&format!("data directory: {}", data_dir().display()));
+    omgs::providers::diagnostics(false, true);
     if os == "windows" {
         omgs::out::line(&format!("note: {}", omgs::sandbox::windows_build_report()));
     }
@@ -2531,6 +2551,7 @@ impl InventoryGaps {
 
     fn description(reason: &str, gap: &InventoryGap, limit: usize) -> String {
         let reason = match reason {
+            "scope" => "outside target scope; content not inventoried".into(),
             "depth" => "depth limit of 12 exceeded; subtrees not traversed".into(),
             "symlink" => "symlinks or reparse points skipped; targets not traversed".into(),
             "read" => "directory or entry read failed; content not inventoried".into(),
@@ -2547,10 +2568,10 @@ impl InventoryGaps {
     }
 }
 
-fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn walk(scope: &Scope, depth: usize, out: &mut Vec<PathBuf>) {
     walk_limited(
-        dir,
-        dir,
+        scope,
+        scope.root(),
         depth,
         out,
         omgs::stacks::INVENTORY_LIMIT,
@@ -2559,18 +2580,23 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 }
 
 fn walk_limited(
-    root: &Path,
+    scope: &Scope,
     dir: &Path,
     depth: usize,
     out: &mut Vec<PathBuf>,
     limit: usize,
     gaps: &mut InventoryGaps,
 ) -> bool {
+    let root = scope.root();
+    if scope.executable() {
+        out.push(scope.target().into());
+        return false;
+    }
     if depth > 12 {
         gaps.record("depth", dir, root);
         return false;
     }
-    let entries = match std::fs::read_dir(dir) {
+    let entries = match scope.directory(dir) {
         Ok(entries) => entries,
         Err(_) => {
             gaps.record("read", dir, root);
@@ -2586,6 +2612,10 @@ fn walk_limited(
             }
         };
         let path = entry.path();
+        if !scope.visits(path.strip_prefix(root).unwrap()) {
+            gaps.record("scope", &path, root);
+            continue;
+        }
         if out.len() >= limit {
             gaps.record("limit", &path, root);
             return true;
@@ -2605,7 +2635,7 @@ fn walk_limited(
             if entry.file_name() == ".git" {
                 continue;
             }
-            if walk_limited(root, &path, depth + 1, out, limit, gaps) {
+            if walk_limited(scope, &path, depth + 1, out, limit, gaps) {
                 return true;
             }
         } else if meta.is_file() {
@@ -2726,6 +2756,9 @@ fn audit_init_selected(rest: &[String]) -> Result<PathBuf, String> {
     let Some(parent) = flag(rest, "--fix-of") else {
         return audit_init_limited(rest, omgs::stacks::INVENTORY_LIMIT);
     };
+    if flag(rest, "--scope").is_some() {
+        return Err("--scope cannot be used with --fix-of; scope is inherited".into());
+    }
     if flag(rest, "--budget").is_some() {
         return Err("--fix-of computes the budget; omit --budget".into());
     }
@@ -2786,6 +2819,18 @@ fn audit_init_limited(rest: &[String], inventory_limit: usize) -> Result<PathBuf
     target
         .to_str()
         .ok_or("audit init requires a UTF-8 target path")?;
+    let scope = if let Some(parent) = flag(rest, "--fix-of") {
+        Scope::for_run(&omgs::runmeta::read(Path::new(&parent))?)?
+    } else if let Some(file) = flag(rest, "--scope") {
+        let text =
+            omgs::run_artifact::text_path(Path::new(&file), omgs::run_artifact::METADATA_BYTES)?;
+        Scope::pin(&target, Scope::decode(omgs::shape::strict_json(&text)?)?)?
+    } else {
+        Scope::whole(&target)?
+    };
+    if scope.target() != target {
+        return Err("scope target mismatch".into());
+    }
     let repo = target
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -2956,12 +3001,14 @@ fn audit_init_limited(rest: &[String], inventory_limit: usize) -> Result<PathBuf
         omgs::out::err("warning: run output is under a shared temp directory and describes vulnerabilities. Prefer the default runs directory under your home.");
     }
     save_trusted_policy(&target, &out_abs, &generation, &policy)?;
-    let source_ref = omgs::proof::git_head(&target).unwrap_or_else(|| "working tree".into());
+    let source_ref = scope.head().unwrap_or_else(|| "working tree".into());
+    let initial = serde_json::json!({"target":target,"target_scope":scope.spec(),"source_ref":source_ref,"contract_required":has(rest,"--require-contract")});
+    omgs::runmeta::write_atomic(&out_abs.join(omgs::runmeta::FILE), &initial.to_string())?;
     let mut files = Vec::new();
     let mut omissions = InventoryGaps::default();
     walk_limited(
-        &target,
-        &target,
+        &scope,
+        scope.root(),
         0,
         &mut files,
         inventory_limit,
@@ -2969,7 +3016,7 @@ fn audit_init_limited(rest: &[String], inventory_limit: usize) -> Result<PathBuf
     );
     let native_paths: Vec<PathBuf> = files
         .iter()
-        .filter_map(|f| f.strip_prefix(&target).ok().map(Path::to_path_buf))
+        .filter_map(|f| f.strip_prefix(scope.root()).ok().map(Path::to_path_buf))
         .collect();
     let rel_paths: Vec<String> = native_paths
         .iter()
@@ -2978,7 +3025,7 @@ fn audit_init_limited(rest: &[String], inventory_limit: usize) -> Result<PathBuf
     let classified: Vec<_> = native_paths
         .iter()
         .zip(&rel_paths)
-        .map(|(native, rel)| (rel.clone(), omgs::paths::classify_file(&target, native)))
+        .map(|(native, rel)| (rel.clone(), scope.classify(native)))
         .collect();
     let counts = omgs::architecture::path_counts(&classified);
     let vendored_count = counts
@@ -2992,7 +3039,7 @@ fn audit_init_limited(rest: &[String], inventory_limit: usize) -> Result<PathBuf
         })
         .map(|(path, _)| path.clone())
         .collect();
-    let projects = omgs::stacks::detect(&target, &native_paths);
+    let projects = omgs::stacks::detect_scoped(&scope, &native_paths);
     let stacks: Vec<_> = projects
         .iter()
         .flat_map(|p| p.stacks.iter().copied())
@@ -3017,7 +3064,7 @@ fn audit_init_limited(rest: &[String], inventory_limit: usize) -> Result<PathBuf
             units.push(unit);
         }
     }
-    units.extend(omgs::mapping::native_units(&target, &native_paths));
+    units.extend(omgs::mapping::native_scoped(&scope, &native_paths));
     for project in &projects {
         for stack in &project.stacks {
             let id = if project.root == "." {
@@ -3153,12 +3200,13 @@ fn audit_init_limited(rest: &[String], inventory_limit: usize) -> Result<PathBuf
     };
     ledger
         .extra
-        .insert("scope_root".into(), serde_json::json!(target));
+        .insert("scope_root".into(), serde_json::json!(scope.root()));
     let started_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let mut meta = serde_json::json!({
+        "target_scope":scope.spec(),
         "repo": repo, "target": target.to_string_lossy(), "source_ref": source_ref,
         "run_id": omgs::platform::random_nonce().map_err(|e| e.to_string())?,
         "sandbox": omgs::sandbox::REQUIRED_TEXT,
@@ -3223,7 +3271,7 @@ fn audit_init_limited(rest: &[String], inventory_limit: usize) -> Result<PathBuf
     )
     .map_err(|e| e.to_string())?;
     if !has(rest, "--no-sensors") {
-        let sensors = run_sensors(&target, &out_abs);
+        let sensors = run_sensors(&scope, &out_abs);
         omgs::sensors::seed_units(&sensors, &mut ledger);
         write_out(
             out_abs.join("coverage-ledger.json"),
@@ -3359,7 +3407,8 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
         ));
     }
     let mut files = Vec::new();
-    walk(&target, 0, &mut files);
+    let scope = Scope::whole(&target)?;
+    walk(&scope, 0, &mut files);
     let proofs = files
         .iter()
         .filter(|f| {
@@ -3373,7 +3422,7 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     let artifacts = flag(args, "--out")
         .map(PathBuf::from)
         .unwrap_or_else(|| data_dir().join("prove-scratch"));
-    let sensors = run_sensors(&target, &artifacts);
+    let sensors = run_sensors(&scope, &artifacts);
     for tool in &sensors.tools_run {
         let hits: Vec<_> = sensors.hits.iter().filter(|h| &h.tool == tool).collect();
         let vendored = hits.iter().filter(|h| h.vendored).count();
@@ -3472,7 +3521,7 @@ fn ledger_locked(sub: &str, rest: &[String], path: &str) -> Result<(), String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    omgs::mapping::validate_run_root(&ledger, run)?;
+    omgs::mapping::bind_run(&mut ledger, run)?;
     match sub {
         "migrate" => {
             omgs::mapping::migrate(&mut ledger, run)?;
@@ -3813,7 +3862,11 @@ fn cmd_review(args: &[String]) -> Result<(), String> {
     let dest = clone_target(&url, args)?;
     admit_clone_storage(&root, &dest, &out)?;
     let out = flag(args, "--out").map(PathBuf::from);
-    let run = audit_init(&init_args(&dest, args, out.as_deref()))?;
+    let mut init = init_args(&dest, args, out.as_deref());
+    if let Some(scope) = flag(args, "--scope") {
+        init.extend(["--scope".into(), scope]);
+    }
+    let run = audit_init(&init)?;
     omgs::out::line(&format!("{}", run.display()));
     omgs::out::line(&(brief(&dest, &run)?));
     Ok(())
@@ -4490,6 +4543,22 @@ fn cmd_cleanup(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn cmd_scope(args: &[String]) -> Result<(), String> {
+    let run = flag(args, "--run").ok_or("scope requires --run")?;
+    let path = flag(args, "--path").ok_or("scope requires --path")?;
+    let scope = Scope::for_run(&omgs::runmeta::read(Path::new(&run))?)?;
+    match args[0].as_str() {
+        "list" => omgs::out::lines(&scope.list(&path)?).map_err(|e| e.to_string())?,
+        "read" => omgs::out::text(
+            std::str::from_utf8(&scope.read(&path)?)
+                .map_err(|_| "scope read requires UTF-8 text")?,
+        ),
+        "hash" => omgs::out::line(&scope.hash(&path)?),
+        _ => return Err("scope requires list, read or hash".into()),
+    }
+    Ok(())
+}
+
 fn cmd_contract(args: &[String]) -> Result<(), String> {
     let run = PathBuf::from(flag(args, "--run").ok_or("contract requires --run")?);
     let action = args
@@ -4509,7 +4578,7 @@ fn cmd_contract(args: &[String]) -> Result<(), String> {
     let text = omgs::run_artifact::text_path(Path::new(&path), omgs::run_artifact::METADATA_BYTES)?;
     let value = omgs::shape::strict_json(&text)?;
     match action {
-        "lock" => omgs::contract::lock(&run, omgs::contract::decode(value)?),
+        "lock" => omgs::contract::lock(&run, omgs::contract::parse(value)?),
         "readiness" => omgs::contract::readiness(&run, omgs::contract::decode(value)?),
         "bind" => omgs::contract::bind(&run, omgs::contract::decode(value)?),
         "pilot" => omgs::contract::accept_pilot(&run, omgs::contract::decode(value)?),
@@ -4928,6 +4997,9 @@ mod cli_tests {
         ("ledger", "set"),
         ("critic", ""),
         ("budget", ""),
+        ("scope", "list"),
+        ("scope", "read"),
+        ("scope", "hash"),
         ("contract", "lock"),
         ("contract", "readiness"),
         ("contract", "bind"),
@@ -4947,6 +5019,8 @@ mod cli_tests {
         ("intent", "propose"),
         ("intent", "answer"),
         ("check", ""),
+        ("providers", ""),
+        ("orchestrate", ""),
         ("doctor", ""),
         ("update-check", ""),
     ];
@@ -5206,13 +5280,15 @@ mod inventory_regressions {
     }
     #[test]
     fn omissions_are_bounded_sorted_and_directory_read_failures_are_recorded() {
-        let root = omgs::platform::temp_root()
-            .unwrap()
-            .join("omgs-nonexistent-inventory-root");
+        let scope = omgs::policy::Scope::whole(&omgs::platform::temp_root().unwrap()).unwrap();
+        let root = scope.root().join("omgs-nonexistent-inventory-root");
         let mut gaps = super::InventoryGaps::default();
         let mut files = Vec::new();
-        super::walk_limited(&root, &root.join("missing"), 0, &mut files, 100, &mut gaps);
+        super::walk_limited(&scope, &root.join("missing"), 0, &mut files, 100, &mut gaps);
         assert_eq!(gaps.0["read"].count, 1);
+        assert!(gaps.0["read"]
+            .samples
+            .contains("omgs-nonexistent-inventory-root/missing"));
         for n in (0..30).rev() {
             gaps.record("symlink", &root.join(format!("link{n:02}")), &root);
         }

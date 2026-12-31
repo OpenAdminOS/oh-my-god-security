@@ -67,15 +67,11 @@ jobs:
           if command -v sha256sum >/dev/null; then sum=sha256sum; else sum="shasum -a 256"; fi
           echo "${MXC_ZIP_SHA256}  $zip" | $sum -c -
           mkdir -p "$RUNNER_TEMP/mxc"
-          python3 -I - "$zip" "$member" "$RUNNER_TEMP/mxc/${member##*/}" <<'PY'
-          import shutil, sys, zipfile
-
-          archive, member, destination = sys.argv[1:]
-          with zipfile.ZipFile(archive) as z, z.open(member) as src, open(destination, "wb") as dst:
-              shutil.copyfileobj(src, dst)
-          PY
-          rm -f "$zip"
           exe="$RUNNER_TEMP/mxc/${member##*/}"
+          python3 -I -c 'import sys, zipfile, shutil
+          with zipfile.ZipFile(sys.argv[1]) as archive, archive.open(sys.argv[2]) as src, open(sys.argv[3], "wb") as dst:
+              shutil.copyfileobj(src, dst)' "$zip" "$member" "$exe"
+          rm -f "$zip"
           chmod +x "$exe"
           # omgs checks the executor's own SHA-256 against its pin before use.
           echo "OMGS_MXC_EXEC=$exe" >> "$GITHUB_ENV"
@@ -163,9 +159,11 @@ jobs:
           curl -fsSL -o "$zip" https://github.com/microsoft/mxc/releases/download/v1.0.1/mxc-release-binaries.zip
           echo "$MXC_ZIP_SHA256  $zip" | shasum -a 256 -c -
           mkdir -p "$RUNNER_TEMP/mxc"
-          unzip -j "$zip" arm64/mxc-exec-mac -d "$RUNNER_TEMP/mxc"
-          rm "$zip"
           exe="$RUNNER_TEMP/mxc/mxc-exec-mac"
+          python3 -I -c 'import sys, zipfile, shutil
+          with zipfile.ZipFile(sys.argv[1]) as archive, archive.open(sys.argv[2]) as src, open(sys.argv[3], "wb") as dst:
+              shutil.copyfileobj(src, dst)' "$zip" arm64/mxc-exec-mac "$exe"
+          rm "$zip"
           echo "$MXC_EXEC_SHA256  $exe" | shasum -a 256 -c -
           chmod +x "$exe"
           echo "OMGS_MXC_EXEC=$exe" >> "$GITHUB_ENV"

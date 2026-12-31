@@ -15,7 +15,7 @@
 
 OMGS is an open source security review suite for codebases built with AI coding agents. Your agent hunts for real trust boundary violations, a fresh verifier tries to disprove every candidate, a separate evaluator adjudicates each verdict, and surviving findings must earn proof: a failing test, or a locally built copy of the app exercised inside an OS enforced sandbox. What remains becomes regression tests in your repo, so fixed stays fixed.
 
-No OMGS cloud. No telemetry. Your code goes only where your agent already sends it.
+No OMGS cloud or telemetry. Your agent and any remediation provider you select may receive code context.
 
 ## Quickstart
 
@@ -57,9 +57,14 @@ regression tests enter your repository only through an approved change.
 
 ## What the binary does and never does
 
-The binary makes no model calls and sends no telemetry. There is no OMGS account
+The binary is deterministic by default. Only `omgs orchestrate --provider` can request model output. There is no OMGS account
 or hosted service. Your chosen agent still sends code context to its configured
 provider unless it runs locally.
+
+Use `--scope FILE` with `audit init` or `review` to restrict the target before inventory.
+The [version 2 execution agreement](skill/EXECUTION-CONTRACT.md) must match that scope.
+The default covers the whole target. Linked fixes inherit the same rules. Use
+`omgs scope list --run DIR --path .`, `scope read` and `scope hash` for scoped access.
 
 Network use is specific: `review` and `batch init` use `git clone` over HTTPS;
 `update-check` makes one Git protocol request to GitHub when invoked, using
@@ -88,6 +93,59 @@ account. A configured proxy resolves the host itself, so the address check canno
 cover proxied clones. Because redirects are refused, use the canonical repository URL
 (for example with `.git` when the host redirects without it). This needs Git 2.42 or later.
 The update lookup carries none of your git configuration and disables credential helpers and prompts.
+
+## Confirmed remediation
+
+Run `omgs orchestrate --run RUN` on a private review directory with a validated
+`findings.json`. This offline command writes `orchestration.json` and
+`orchestration.md` in RUN or a separate private `--out DIR`. Entries include
+confirmed findings in severity order, affected locations, existing fix briefs
+and a handoff command. Replace `<run-dir>` with your quoted run path.
+Optional sensor totals, unavailable tools and gaps are unreviewed. Zero hits
+cannot establish safety. A sensor-only directory needs review results first.
+
+`omgs providers [--json]` reports installed coding CLIs, local runtime health,
+memory and suggested pull commands. It never downloads models. `omgs doctor`
+includes a shorter informational check. Both query loopback for model lists
+without launching coding CLIs. Only use services and executables you trust.
+
+| Provider ID | Connection and selection |
+| --- | --- |
+| `local` | First usable local runtime below with a matching model |
+| `ollama` | 127.0.0.1 port 11434, excluding cloud tags and remote entries |
+| `lm-studio` | 127.0.0.1 port 1234, loaded chat models where the API exposes state |
+| `claude`, `codex` | External coding CLI using existing sign-in, requires `--allow-external` |
+
+Add `--provider local` for an unverified summary, optionally with `--model NAME`.
+Local HTTP uses no proxy or redirect. Check the service configuration because
+loopback alone cannot guarantee how a service handles prompts. Hosted services
+receive confirmed remediation details and, for proposals, selected source excerpts.
+Redaction is best effort. Use external providers only with permission to share
+that material. There is no automatic retry with another provider after generation
+fails. The command records the error alongside deterministic results and exits nonzero.
+Managed runs charge one call against the shared budget at dispatch. Locked runs
+require readiness, a passed pilot and an exact guard provider and model match.
+For a hosted guard, supply `--model` explicitly. Standalone archives without run
+metadata have no shared budget. Managed runs discard provider output if either
+`findings.json` or `sensors.json` changes during generation. Standalone archives
+use the initial snapshot without this publication check.
+
+For one proposed fix, use
+`omgs orchestrate --run RUN --target REPO --fix FINGERPRINT --provider local`.
+Keep the run and output separate from the target. Review `fix-proposal-<fingerprint>.json`
+and `fix-proposal-<fingerprint>.md` privately. A new proposal attempt clears
+the previous pair for that fingerprint. Locked proposals require target
+HEAD to match the contract revision. Check the working tree separately. Contract
+`scope` and `exclusions` are free text that `--fix` does not enforce.
+Credential, secret and generic sensor findings get deterministic briefs without
+sending source. Other proposals use bounded excerpts with best-effort redaction.
+Gitleaks and TruffleHog hits in any scoped file block sending source. Semgrep
+hits block it only when the rule name indicates a secret. Other rule names
+do not trigger this protection.
+Rotate and remove the secret first. Model text cannot change verdicts, gate decisions or target
+files. Obtain owner approval and verify with `omgs prove` before accepting a fix.
+The default `--context-tokens` is 8192 (maximum 262144) including a 2048-token
+output reserve. The default `--timeout-ms` is 180000 (range 1–600000).
 
 ## Why a binary at all?
 
@@ -326,6 +384,8 @@ secrets are listed separately in [SECURITY.md](SECURITY.md#release-owner-configu
 | `OMGS_SCREENSHOT` | Set inside `prove --screenshots` workloads to the capture helper in scratch. |
 | `OMGS_SEMGREP_CONFIG` | Existing local Semgrep rules file or directory. Registry shorthand and URL values do not enable fetching; download rules separately before scanning if needed. |
 | `HOME`, `USERPROFILE` | Host home discovery; HOME wins, then USERPROFILE on Windows. Sandboxed values point to scratch. |
+| `HOME`, `USERPROFILE`, `USER`, `LOGNAME`, `TMP`, `TEMP`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `APPDATA`, `LOCALAPPDATA`, `SystemRoot` | External CLI process environment alongside PATH. Windows hardware utilities also receive SystemRoot. |
+| `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR` | Existing sign-in and configuration directories for explicitly selected coding CLIs. OMGS never forwards API key or token variables. |
 | `PATH`, `PATHEXT` | Host tool lookup, absolute entries only. Sandboxed PATH is rebuilt; Windows PATHEXT is explicit. |
 | `SYSTEMROOT`, `SystemRoot`, `WINDIR` | Windows host helpers and MXC bootstrap. SYSTEMROOT defaults to `C:\Windows` where applicable; never a target-controlled grant. |
 | `TEMP`, `TMP`, `TMPDIR` | OS-selected internal temporary storage, resolved to its physical root before admission. Installer executable staging ignores these settings. Replaced with scratch in proof workloads. |

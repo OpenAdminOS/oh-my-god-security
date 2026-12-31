@@ -25,13 +25,27 @@ use Outcome::*;
 pub trait Verifier {
     /// Pass at baseline requires reproduction. Afterwards it requires a clean fix.
     fn check(&mut self, run: &Path, workspace: &Path, check: Check<'_>, baseline: bool) -> Outcome;
+    fn check_workspace(
+        &mut self,
+        run: &Path,
+        workspace: &super::Workspace,
+        check: Check<'_>,
+        baseline: bool,
+    ) -> Outcome {
+        self.check(run, workspace.path(), check, baseline)
+    }
 }
 pub type SandboxVerifier =
     ReportVerifier<fn(&Path, &[&SensorHit]) -> Result<SensorsReport, String>>;
 
 impl Default for SandboxVerifier {
     fn default() -> Self {
-        Self::new(|workspace, _| scan(workspace, crate::sensors::run_sensors))
+        Self::new(|workspace, _| {
+            let scope = crate::policy::Scope::whole(workspace)?;
+            scan(workspace, |_, artifacts| {
+                crate::sensors::run_sensors(&scope, artifacts)
+            })
+        })
     }
 }
 
@@ -63,6 +77,25 @@ impl<F> Verifier for ReportVerifier<F>
 where
     F: FnMut(&Path, &[&SensorHit]) -> Result<SensorsReport, String>,
 {
+    fn check_workspace(
+        &mut self,
+        run: &Path,
+        workspace: &super::Workspace,
+        check: Check<'_>,
+        baseline: bool,
+    ) -> Outcome {
+        match check {
+            Check::Sensor(_) => self.check(run, workspace.path(), check, baseline),
+            other => execute(
+                run,
+                workspace.path(),
+                Some(&workspace.target),
+                other,
+                baseline,
+            )
+            .unwrap_or_else(Unavailable),
+        }
+    }
     fn check(&mut self, run: &Path, workspace: &Path, check: Check<'_>, baseline: bool) -> Outcome {
         match check {
             Check::Sensor(hits) => {
@@ -111,7 +144,7 @@ where
                 }
                 Pass
             }
-            other => execute(run, workspace, other, baseline).unwrap_or_else(Unavailable),
+            other => execute(run, workspace, None, other, baseline).unwrap_or_else(Unavailable),
         }
     }
 }
@@ -165,6 +198,7 @@ pub fn check_report(original: &[&SensorHit], fresh: &SensorsReport, baseline: bo
 fn execute(
     run: &Path,
     workspace: &Path,
+    original: Option<&Path>,
     check: Check<'_>,
     baseline: bool,
 ) -> Result<Outcome, String> {
@@ -176,7 +210,7 @@ fn execute(
         expect_marker: None,
         test: None,
         timeout_ms: 0,
-        target: Some(workspace.into()),
+        target: Some(workspace.canonicalize().map_err(|e| e.to_string())?),
         run_dir: dir.clone(),
         tier: Tier::Test,
         stage: None,
@@ -246,6 +280,9 @@ fn execute(
     }
     let guard = runmeta::read_optional(run)?
         .map(|_| {
+            if let Some(target) = original {
+                return budget::ProofAdmission::admit_isolated_copy(run, target, workspace);
+            }
             budget::ProofAdmission::admit(
                 run,
                 Some(workspace),

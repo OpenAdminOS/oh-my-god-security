@@ -12,11 +12,42 @@ pub struct Execution {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TargetScope {
+    pub target: Target,
+    pub include: Vec<Rule>,
+    pub exclude: Vec<Rule>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Target {
+    #[serde(rename = "type")]
+    pub kind: TargetKind,
+    pub path: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetKind {
+    GitRepo,
+    LocalFolder,
+    LocalExecutable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Rule {
+    Repo {},
+    Path { path: String },
+    File { path: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Contract {
     pub version: u8,
     pub source_ref: String,
-    pub scope: Vec<String>,
-    pub exclusions: Vec<String>,
+    pub scope: TargetScope,
     pub roles: BTreeMap<String, Execution>,
     pub verification: String,
     pub retention: String,
@@ -69,32 +100,48 @@ fn nonblank(s: &str) -> Result<(), String> {
 pub fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
     serde_json::from_value(value).map_err(|e| e.to_string())
 }
+pub fn parse(value: Value) -> Result<Contract, String> {
+    if value.get("version") == Some(&json!(1)) {
+        return Err(
+            "version 1 execution contracts cannot be enforced; start a new authorized run".into(),
+        );
+    }
+    if !value["scope"]["target"].is_object()
+        || !value["roles"]
+            .as_object()
+            .is_some_and(|roles| roles.values().all(Value::is_object))
+    {
+        return Err("contract requires structured scope, target and role objects".into());
+    }
+    let c: Contract = decode(value)?;
+    if c.version != 2 {
+        return Err("unsupported execution contract version".into());
+    }
+    Ok(c)
+}
 pub fn load(meta: &Map<String, Value>) -> Result<Option<Contract>, String> {
-    meta.get("execution_contract")
-        .cloned()
-        .map(decode)
-        .transpose()
+    crate::policy::Scope::recorded(meta).map(|(contract, _)| contract)
 }
 fn require(meta: &Map<String, Value>) -> Result<Contract, String> {
     load(meta)?.ok_or("lock an execution contract first".into())
 }
 pub fn lock(run: &Path, c: Contract) -> Result<(), String> {
-    if c.version != 1
+    if c.version == 1 {
+        return Err(
+            "version 1 execution contracts cannot be enforced; start a new authorized run".into(),
+        );
+    }
+    if c.version != 2
         || !["source_only", "sandbox_tests"].contains(&c.verification.as_str())
         || !["reports_only", "evidence"].contains(&c.retention.as_str())
         || !(3..=12).contains(&c.pilot_call_limit)
-        || c.scope.is_empty()
     {
         return Err(
             "invalid contract version, verification, retention, scope or pilot limit (3..12)"
                 .into(),
         );
     }
-    for s in [&c.source_ref, &c.accepted_by]
-        .into_iter()
-        .chain(&c.scope)
-        .chain(&c.exclusions)
-    {
+    for s in [&c.source_ref, &c.accepted_by] {
         nonblank(s)?;
     }
     for role in ["hunter", "verifier", "evaluator"] {
@@ -118,6 +165,12 @@ pub fn lock(run: &Path, c: Contract) -> Result<(), String> {
             } else {
                 Err("execution contract is immutable; make a separately authorized run to change it".into())
             };
+        }
+        let scope = crate::policy::Scope::for_run(m)?;
+        if scope.spec() != &c.scope {
+            return Err(
+                "contract scope must equal the initialized target_scope and run target".into(),
+            );
         }
         if !crate::attempts::history(m)?.is_empty() {
             return Err("lock contract before registering attempts".into());
@@ -152,10 +205,12 @@ pub fn lock(run: &Path, c: Contract) -> Result<(), String> {
         {
             return Err("remaining family budget cannot fund pilot plus three reserved verification/reporting calls".into());
         }
+        m.entry("target_scope").or_insert_with(|| json!(c.scope));
         m.insert(
             "execution_contract".into(),
             serde_json::to_value(c).map_err(|e| e.to_string())?,
         );
+        crate::policy::Scope::for_run(m)?;
         if let Some(saved) = m.get("models") {
             let labels = saved.as_object().ok_or("models must be an object")?;
             for (role, value) in labels {
@@ -262,6 +317,69 @@ pub fn bind(run: &Path, b: Binding) -> Result<(), String> {
         Ok(())
     })
 }
+fn check_blockers(m: &Map<String, Value>) -> Result<(), String> {
+    if m.contains_key("pilot_failure") {
+        return Err("pilot failed; further calls require a new authorized run".into());
+    }
+    if !crate::attempts::active_blockers(m)?.is_empty() {
+        return Err("active blocker prevents dispatch".into());
+    }
+    Ok(())
+}
+fn check_stops(states: &BTreeMap<String, crate::attempts::Attempt>) -> Result<(), String> {
+    // A refusal never selects another model. Recovery remains a separate host-policy decision.
+    if states
+        .values()
+        .any(|a| a.state == "stopped" && a.replacement.is_none())
+    {
+        return Err(
+            "unresolved safety stop: dispatch blocked; no automatic retry or fallback".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Remediation is a guard call outside the pilot. Caller holds the family lock.
+pub(crate) fn check_remediation(
+    run: &Path,
+    m: &Map<String, Value>,
+    provider: &str,
+    model: Option<&str>,
+    fix: Option<(&Path, Option<&str>)>,
+) -> Result<(), String> {
+    require_if_marked(m)?;
+    // Includes the family cleanup barrier and protected parent checks.
+    crate::budget::check_fix_parent_locked(run, m, true)?;
+    check_blockers(m)?;
+    check_stops(&crate::attempts::states(&crate::attempts::history(m)?)?)?;
+    if let Some(c) = load(m)? {
+        let guard = c
+            .roles
+            .get("guard")
+            .ok_or("locked contract has no guard role")?;
+        let model = model.ok_or("locked guard requires an explicit --model for hosted calls")?;
+        if guard.provider != provider || guard.model != model {
+            return Err("selected provider or model differs from locked guard execution".into());
+        }
+        ready(m)?;
+        require_pilot(m)?;
+        // A proposal reads source without executing it. Proof-only conditions
+        // remain in check_proof, while both paths bind to the locked revision.
+        if let Some((target, head)) = fix {
+            check_revision(&c, crate::proof::git_head(target).as_deref(), head, "fix")?;
+        }
+    }
+    Ok(())
+}
+fn require_pilot(m: &Map<String, Value>) -> Result<(), String> {
+    let _: Pilot = decode(
+        m.get("pilot")
+            .cloned()
+            .ok_or("pilot has not passed; scaled dispatch refused")?,
+    )?;
+    Ok(())
+}
+
 pub fn check_dispatch(run: &Path, m: &Map<String, Value>, id: &str) -> Result<(), String> {
     crate::budget::check_fix_parent_locked(run, m, true)?;
     let Some(c) = load(m)? else {
@@ -271,12 +389,7 @@ pub fn check_dispatch(run: &Path, m: &Map<String, Value>, id: &str) -> Result<()
         return Err("run is closing; new dispatch refused".into());
     }
     ready(m)?;
-    if m.contains_key("pilot_failure") {
-        return Err("pilot failed; further calls require a new authorized run".into());
-    }
-    if !crate::attempts::active_blockers(m)?.is_empty() {
-        return Err("active blocker prevents dispatch".into());
-    }
+    check_blockers(m)?;
     let h = crate::attempts::history(m)?;
     let states = crate::attempts::states(&h)?;
     let a = states.get(id).ok_or("unknown dispatch attempt")?;
@@ -292,26 +405,14 @@ pub fn check_dispatch(run: &Path, m: &Map<String, Value>, id: &str) -> Result<()
     {
         return Err("dispatch execution violates contract".into());
     }
-    // A refusal never selects another model. Recovery remains a separate host-policy decision.
-    if states
-        .values()
-        .any(|a| a.state == "stopped" && a.replacement.is_none())
-    {
-        return Err(
-            "unresolved safety stop: dispatch blocked; no automatic retry or fallback".into(),
-        );
-    }
+    check_stops(&states)?;
     if b.phase == "pilot" {
         let used = h.iter().filter(|r| matches!(&r.record, crate::attempts::Event::Dispatch { id, .. } if m.get("execution_bindings").and_then(|v| v.get(id)).and_then(|v|v.get("phase")).and_then(Value::as_str)==Some("pilot"))).count();
         if used >= c.pilot_call_limit as usize {
             return Err("pilot call limit exhausted".into());
         }
     } else {
-        let _: Pilot = decode(
-            m.get("pilot")
-                .cloned()
-                .ok_or("pilot has not passed; scaled dispatch refused")?,
-        )?;
+        require_pilot(m)?;
     }
     if a.role == "hunter"
         && crate::budget::remaining_locked(run, m)?.is_some_and(|remaining| remaining <= 3)
@@ -390,7 +491,7 @@ pub fn accept_pilot(run: &Path, p: Pilot) -> Result<(), String> {
                 .as_deref()
                 .ok_or("sandbox-tests pilot requires real runner evidence")?;
             let record = crate::proof::load(run, reference)?;
-            if record.target_head.as_deref() != Some(&c.source_ref)
+            if !source_matches(&c, record.target_head.as_deref())
                 || crate::proof::outer_exit(&record) > 1
                 || !crate::proof::runner_evidence(run, &record).is_empty()
             {
@@ -456,13 +557,16 @@ pub fn describe(m: &Map<String, Value>) -> Result<Vec<String>, String> {
         return Ok(vec![]);
     };
     let mut lines = vec![format!(
-        "Contract: verification={}, retention={}, scope={}, exclusions={}",
+        "Contract: verification={}, retention={}, structured scope={}",
         c.verification,
         c.retention,
-        c.scope.join("; "),
-        c.exclusions.join("; ")
+        serde_json::to_string(&c.scope).map_err(|e| e.to_string())?
     )];
-    lines.push("Source check: Git HEAD only; uncommitted changes are not excluded. Proof records separately hash the executed snapshot.".into());
+    if c.scope.target.kind == TargetKind::GitRepo {
+        lines.push("Source check: Git HEAD only; uncommitted changes are not excluded. Proof records separately hash the executed snapshot.".into());
+    } else {
+        lines.push("Local target without a pinned commit. Proof records separately hash the executed snapshot.".into());
+    }
     for (role, e) in c.roles {
         lines.push(format!(
             "{role}: {} / {} on {}",
@@ -499,20 +603,39 @@ pub fn check_proof(m: &Map<String, Value>) -> Result<(), String> {
     Ok(())
 }
 
+fn source_matches(c: &Contract, head: Option<&str>) -> bool {
+    match c.scope.target.kind {
+        TargetKind::GitRepo => head == Some(c.source_ref.as_str()),
+        TargetKind::LocalFolder => head.is_none() && c.source_ref == "working tree",
+        TargetKind::LocalExecutable => false,
+    }
+}
+
 /// Validate both the prepared request identity and the current checkout at admission.
 pub fn check_proof_target(
     m: &Map<String, Value>,
     target: Option<&Path>,
     expected_head: Option<&str>,
-) -> Result<(), String> {
+) -> Result<Option<crate::policy::Scope>, String> {
     check_proof(m)?;
+    let scope = crate::policy::Scope::proof(m, target)?;
     if let Some(c) = load(m)? {
-        let head = target.and_then(crate::proof::git_head);
-        if expected_head != Some(c.source_ref.as_str())
-            || head.as_deref() != Some(c.source_ref.as_str())
-        {
-            return Err("proof target revision differs from locked source_ref".into());
-        }
+        let scope = scope.as_ref().ok_or("contract proof requires its target")?;
+        check_revision(&c, scope.head().as_deref(), expected_head, "proof")?;
+    }
+    Ok(scope)
+}
+
+fn check_revision(
+    c: &Contract,
+    actual: Option<&str>,
+    expected: Option<&str>,
+    kind: &str,
+) -> Result<(), String> {
+    if !source_matches(c, actual) || !source_matches(c, expected) {
+        return Err(format!(
+            "{kind} target revision differs from locked source_ref"
+        ));
     }
     Ok(())
 }

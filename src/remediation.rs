@@ -136,6 +136,34 @@ pub fn remediate_with_verifier(
     provider: &mut dyn FixProvider,
     v: &mut dyn Verifier,
 ) -> Result<Remediation, String> {
+    let mut result = Remediation {
+        status: Status::NeedsManualReview,
+        candidate: Candidate::default(),
+        diagnostics: vec![],
+        target: req.target.canonicalize().map_err(|e| e.to_string())?,
+        run: std::path::absolute(req.run).map_err(|e| e.to_string())?,
+        brief: None,
+        head: String::new(),
+        folder: req.folder,
+    };
+    let metadata = runmeta::read_optional(req.run)?;
+    let managed = metadata.is_some();
+    let check_scope = |m: &serde_json::Map<String, serde_json::Value>, target: &Path| {
+        if m.contains_key("target")
+            || m.contains_key("target_scope")
+            || m.contains_key("execution_contract")
+        {
+            budget::check_copy_source(m, target)
+        } else {
+            crate::contract::require_if_marked(m)
+        }
+    };
+    if let Some(m) = &metadata {
+        if let Err(e) = check_scope(m, &result.target) {
+            result.note(&e);
+            return Ok(result);
+        }
+    }
     let f = req.finding;
     let report = if f.attack_class == "sensor_hit" {
         sensors::read_report(req.run)?
@@ -149,16 +177,6 @@ pub fn remediate_with_verifier(
         req.additional_paths,
         None,
     )?;
-    let mut result = Remediation {
-        status: Status::NeedsManualReview,
-        candidate: Candidate::default(),
-        diagnostics: vec![],
-        target: req.target.canonicalize().map_err(|e| e.to_string())?,
-        run: std::path::absolute(req.run).map_err(|e| e.to_string())?,
-        brief: None,
-        head: String::new(),
-        folder: req.folder,
-    };
     let mut brief = match plan {
         Plan::GuidedChecklist(steps) => {
             result.status = Status::ManualChecklist;
@@ -199,9 +217,9 @@ pub fn remediate_with_verifier(
         return Err("expected a confirmed retained regression or attributed sensor finding".into());
     };
     let mut w = if req.folder {
-        Workspace::folder(req.target, &f.fingerprint)
+        Workspace::folder(&result.target, &f.fingerprint)
     } else {
-        Workspace::new(req.target, &f.fingerprint)
+        Workspace::new(&result.target, &f.fingerprint)
     }?;
     result.head = w.head.clone();
     result.folder = w.branch.is_none();
@@ -214,12 +232,12 @@ pub fn remediate_with_verifier(
         result.cleanup(&mut w);
         return Ok(result);
     }
-    let managed = runmeta::read_optional(req.run)?.is_some();
+
     let mut run = || -> Result<(), String> {
         use Outcome::*;
         let interrupted = || supervise::check_interrupted().map_err(|e| e.to_string());
         interrupted()?;
-        match v.check(req.run, w.path(), check, true) {
+        match v.check_workspace(req.run, &w, check, true) {
             Pass => {}
             Interrupted => return Err("interrupted".into()),
             Fail(e) | Unavailable(e) => {
@@ -243,6 +261,7 @@ pub fn remediate_with_verifier(
             interrupted()?;
             if managed {
                 if let Err(e) = runmeta::update(req.run, |m| {
+                    check_scope(m, &w.target)?;
                     crate::contract::check_dispatch(req.run, m, &f.fingerprint)?;
                     if budget::remaining_locked(req.run, m)? == Some(0) {
                         return Err("run budget exhausted".into());
@@ -288,7 +307,7 @@ pub fn remediate_with_verifier(
                     .chain(req.commands.iter().map(|s| Check::Build(s, timeout)))
                 {
                     interrupted()?;
-                    outcome = v.check(req.run, w.path(), gate, false);
+                    outcome = v.check_workspace(req.run, &w, gate, false);
                     if !matches!(outcome, Pass) {
                         break;
                     }

@@ -1782,7 +1782,7 @@ fn unreachable_tests_never_run_the_command() {
 }
 
 #[test]
-fn a_test_readable_only_on_the_host_is_not_a_clean_record() {
+fn a_test_readable_only_on_the_host_is_refused_before_hashing() {
     if !mxc_ready() {
         return;
     }
@@ -1818,12 +1818,9 @@ fn a_test_readable_only_on_the_host_is_not_a_clean_record() {
         ],
     );
     assert_eq!(out.status.code(), Some(2), "{}", text(&out));
-    let record = record_from(&text(&out));
-    assert_eq!(record["test_reachable"], false, "{record}");
-    assert_eq!(record["exit_code"], 126, "{record}");
-    let record: omgs::proof::ProofRecord = serde_json::from_value(record).unwrap();
-    assert!(!record.clean());
-    assert!(!record.output.contains("COMMAND_SHOULD_NOT_RUN"));
+    assert!(text(&out).contains("link escapes target"), "{}", text(&out));
+    assert!(!text(&out).contains("proof record:"));
+    assert!(!text(&out).contains("COMMAND_SHOULD_NOT_RUN"));
     let _ = std::fs::remove_dir_all(d);
 }
 
