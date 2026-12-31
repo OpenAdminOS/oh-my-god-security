@@ -314,6 +314,19 @@ impl Remediation {
         let mut plan = Vec::new();
         for (rel, before) in originals {
             let after = read_file(&shadow, rel)?;
+            #[cfg(unix)]
+            let mut after = after;
+            #[cfg(unix)]
+            if let (Some(old), Some(new)) = (&before, &mut after) {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = old.mode.mode();
+                let exec = new.mode.mode() & 0o111;
+                new.mode.set_mode(if (mode ^ exec) & 0o100 == 0 {
+                    mode
+                } else {
+                    mode & !0o111 | exec
+                });
+            }
             if before == after || before != read_file(&self.target, rel)? {
                 return Err(format!(
                     "unchanged or concurrently edited input: {}",

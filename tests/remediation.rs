@@ -401,6 +401,11 @@ impl FixProvider for Writer<'_> {
             fs::write(p.join(name), b"\0invalid").unwrap();
             return Ok(());
         }
+        #[cfg(unix)]
+        if self.mode == "executable" {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(p.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
         fs::write(p.join(name), "fixed\n").map_err(|e| e.to_string())
     }
 }
@@ -1245,4 +1250,20 @@ fn pruned_registration_still_releases_branch() {
     git(&x.target, &["worktree", "prune", "--expire", "now"]);
     w.cleanup().unwrap();
     assert!(git(&x.target, &["branch", "--list", "omgs/*"]).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn apply_preserves_private_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    for (mode, expected) in [("ok", 0o600), ("executable", 0o711)] {
+        let x = Fixture::new("source", false);
+        let file = x.target.join("source");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        x.run(mode, 1).apply_local(Some(&|_| true)).unwrap();
+        assert_eq!(
+            file.metadata().unwrap().permissions().mode() & 0o777,
+            expected
+        );
+    }
 }
