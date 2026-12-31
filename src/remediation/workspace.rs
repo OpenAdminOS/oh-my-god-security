@@ -2,7 +2,7 @@ use crate::{clone, model, paths, platform, sandbox, scratch::Scratch, supervise}
 use platform::mxc_path as path;
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::Stdio,
@@ -242,25 +242,85 @@ fn origin(s: &str) -> String {
     s.split('/').take(parts).collect::<Vec<_>>().join("/")
 }
 
-fn npm_sources(v: &Value, set: &mut BTreeSet<String>) {
-    if let Some(url) = v["resolved"].as_str() {
-        set.insert(origin(url));
+type Entries<'a> = BTreeMap<(bool, String), &'a Value>;
+
+fn npm_entries(root: &Value) -> Option<(BTreeSet<String>, Entries<'_>)> {
+    let mut sources = BTreeSet::new();
+    let mut entries = Entries::new();
+    let mut stack = vec![(false, String::new(), root)];
+    if let Some(tree) = root.as_object()?.get("packages") {
+        stack.extend(tree.as_object()?.iter().map(|(k, v)| (true, k.clone(), v)));
     }
-    if let Some(s) = v["version"].as_str().filter(|s| !version(s)) {
-        set.insert(format!("version:{s}"));
-    }
-    for field in ["packages", "dependencies"] {
-        if let Some(entries) = v[field].as_object() {
-            for (name, item) in entries {
-                let local =
-                    field == "packages" && !name.is_empty() && !name.starts_with("node_modules/");
-                if local || item["link"] == true {
-                    set.insert(format!("link:{name}"));
-                }
-                npm_sources(item, set);
+    while let Some((flat, path, v)) = stack.pop() {
+        if let Some(url) = v["resolved"].as_str() {
+            sources.insert(origin(url));
+        }
+        if let Some(s) = v["version"].as_str().filter(|s| !version(s)) {
+            sources.insert(format!("version:{s}"));
+        }
+        if let (false, Some(tree)) = (flat, v.get("dependencies")) {
+            let sep = if path.is_empty() { "" } else { "/" };
+            for (name, item) in tree.as_object()? {
+                stack.push((false, format!("{path}{sep}node_modules/{name}"), item));
             }
         }
+        if path.starts_with("node_modules/") && v["link"] != true {
+            entries.insert((flat, path), v);
+        } else if !path.is_empty() {
+            sources.insert(format!("link:{path}"));
+        }
     }
+    Some((sources, entries))
+}
+
+fn integrity(s: &str) -> bool {
+    let data = match s.split_once('-') {
+        Some(("sha512", h)) if h.len() == 88 => h.strip_suffix("=="),
+        Some(("sha1", h)) if h.len() == 28 => h.strip_suffix('='),
+        _ => None,
+    };
+    let base64 = |c: u8| c.is_ascii_alphanumeric() || b"+/".contains(&c);
+    data.is_some_and(|h| h.bytes().all(base64))
+}
+
+fn npm_pinned(x: &Value, y: &Value) -> Option<bool> {
+    let (before, old) = npm_entries(x)?;
+    let (after, new) = npm_entries(y)?;
+    let required = |k: &str| old.values().chain(new.values()).any(|e| e.get(k).is_some());
+    let (url, hash) = (required("resolved"), required("integrity"));
+    for (key, &v) in &new {
+        let a = old.get(key).copied().unwrap_or(&Value::Null);
+        let name = key.1.rsplit("node_modules/").next()?;
+        if let Some(d) = new.get(&(!key.0, key.1.clone())) {
+            (d["version"] == v["version"]).then_some(())?;
+        }
+        if !key.0 && after.contains(&format!("link:{}", key.1)) {
+            continue;
+        }
+        (v.get("name").is_none() || v["name"] == name).then_some(())?;
+        let ver = v["version"].as_str().filter(|s| version(s))?;
+        (!v["resolved"].as_str().unwrap_or("").starts_with("git")).then_some(())?;
+        for (k, needed) in [("resolved", url), ("integrity", hash)] {
+            if !a.is_null() && a["version"] == v["version"] {
+                (a.get(k) == v.get(k)).then_some(())?;
+                continue;
+            }
+            if v.get(k).is_none() && a.get(k).is_none() && (!a.is_null() || !needed) {
+                continue;
+            }
+            let value = v[k].as_str()?;
+            let base = name.rsplit('/').next()?;
+            let valid = if k == "integrity" {
+                integrity(value)
+            } else {
+                value.starts_with("https://")
+                    && value.ends_with(&format!("/{base}-{ver}.tgz"))
+                    && !value.contains(['?', '#'])
+            };
+            (valid && a[k] != v[k]).then_some(())?;
+        }
+    }
+    Some(before == after)
 }
 
 fn requirement(line: &str) -> bool {
@@ -283,7 +343,7 @@ fn requirement(line: &str) -> bool {
         })
 }
 
-fn dependencies(file: &str, a: &str, b: &str) -> Option<bool> {
+fn dependencies(file: &str, a: &str, b: &str, sums: &str) -> Option<bool> {
     let old: BTreeSet<_> = a.lines().map(str::trim).collect();
     let new: BTreeSet<_> = b.lines().map(str::trim).collect();
     let mut changed = old.symmetric_difference(&new).copied();
@@ -292,13 +352,7 @@ fn dependencies(file: &str, a: &str, b: &str) -> Option<bool> {
             let mut x = crate::shape::strict_json(a).ok()?;
             let mut y = crate::shape::strict_json(b).ok()?;
             if file == "package-lock.json" {
-                x.as_object()?;
-                y.as_object()?;
-                let mut before = BTreeSet::new();
-                let mut after = BTreeSet::new();
-                npm_sources(&x, &mut before);
-                npm_sources(&y, &mut after);
-                return Some(after == before);
+                return npm_pinned(&x, &y);
             }
             let keys = if file == "composer.json" {
                 "require require-dev"
@@ -324,11 +378,17 @@ fn dependencies(file: &str, a: &str, b: &str) -> Option<bool> {
                 || (old.contains(l) && l.chars().all(|c| c.is_ascii_alphanumeric()))
         }),
         "go.sum" => true,
-        "go.mod" => changed.all(|l| !l.starts_with("replace") && !l.contains("=>")),
+        "go.mod" => {
+            changed.all(|l| !l.starts_with("replace") && !l.contains("=>"))
+                && new.difference(&old).all(|l| {
+                    let mut words = l.split_whitespace();
+                    let m = words.find(|&s| s != "require").unwrap_or("");
+                    let v = words.next().unwrap_or("");
+                    !v.starts_with('v')
+                        || sums.lines().any(|s| s.starts_with(&format!("{m} {v} h1:")))
+                })
+        }
         "cargo.lock" => cargo_sources(a)? == cargo_sources(b)?,
-        "pnpm-lock.yaml" => new.difference(&old).all(|l| {
-            l.starts_with("deprecated: ") || l.strip_prefix("version: ").is_some_and(version)
-        }),
         _ => false,
     })
 }
@@ -628,12 +688,16 @@ impl Workspace {
                 f if pip && f.ends_with(".txt") => "requirements.txt",
                 f => f,
             };
+            let sums = name.strip_suffix("go.mod").and_then(|dir| {
+                self.run(&["cat-file", "blob", &format!("{tree}:{dir}go.sum")])
+                    .ok()
+            });
             let safe = match file {
                 "gemfile" | "pom.xml" | "pipfile" | "packages.config" | "build.gradle"
                 | "build.gradle.kts" | "setup.py" => false,
                 _ if super::risk::siblings(file).is_some() => blob(&self.baseline)
                     .zip(blob(&tree))
-                    .and_then(|(a, b)| dependencies(file, &a, &b))
+                    .and_then(|(a, b)| dependencies(file, &a, &b, sums.as_deref().unwrap_or("")))
                     .unwrap_or(false),
                 _ => true,
             };

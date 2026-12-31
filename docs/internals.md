@@ -40,11 +40,12 @@ Manifest edits are checked even for explicitly allowed paths. Only version
 ranges in npm and Composer dependency fields, Cargo dependency assignments
 without source overrides and versioned requirements are eligible. npm and Cargo
 lockfiles must retain the same source set, even when removing the final
-package from a registry. Changes to hash-pinned multi-line requirements
-and requirements with trailing comments need manual review.
-Go sums may change. Changes to Go replacements require manual review.
-Only plain version and deprecation updates are supported for pnpm. Yarn,
-Poetry, uv, Composer, Bun and Pipfile lockfiles, executable manifests and
+package from a registry. npm registry bumps must update existing tarball URLs
+and integrity hashes together. Both npm lockfile trees must agree on versions.
+Changes to hash-pinned multi-line requirements and requirements with trailing
+comments need manual review. New Go requirements need matching module
+hashes in the captured `go.sum`. Go replacements require manual review.
+pnpm, Yarn, Poetry, uv, Composer, Bun and Pipfile lockfiles, executable manifests and
 `pyproject.toml` (including `[project]` dependencies) require manual review.
 Policy violations get one retry and preserve the rejected patch.
 

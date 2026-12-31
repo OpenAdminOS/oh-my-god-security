@@ -1315,6 +1315,28 @@ fn dependency_sources_are_pinned() {
     let quoted = r#""source" = "registry+https://r/1""#;
     let escaped = r#"a = { "p\u0061th" = "vendor" }"#;
     let git = "git+https://github.com/g/a";
+    let entry = |n: &str, v: &str, h: &str| {
+        json!({"version":v,"integrity":format!("sha1-{}=",h.repeat(27)),
+        "resolved":format!("https://registry/{n}/-/{n}-{v}.tgz")})
+    };
+    let a = entry("a", "1.2.5", "A");
+    let b = entry("a", "1.2.8", "E");
+    let x = json!({"packages":{"node_modules/a":a}}).to_string();
+    let y = json!({"packages":{"node_modules/a":b}}).to_string();
+    let stale = x.replace("1.2.5\"", "1.2.8\"");
+    let bad_url = y.replace("1.2.8.tgz", "1.2.5.tgz");
+    let no_hash =
+        |s: &str, h: &str| s.replace(&format!("\"integrity\":\"sha1-{}=\",", h.repeat(27)), "");
+    let good = json!({"packages":{"node_modules/a":b,"node_modules/c":entry("c","2.0.0","I"),
+        "":{"funding":{"url":"https://fund"}}}})
+    .to_string();
+    let split = json!({"lockfileVersion":2,"packages":{"node_modules/a":b},"dependencies":{"a":a}});
+    let nested = json!({"dependencies":{"c":{"version":"1","dependencies":{"a":a}}}}).to_string();
+    let moved = nested.replace("1.2.5", "1.2.8");
+    let old_lock = "[[package]]\nname = \"a\"\nversion = \"1\"\nchecksum = \"abc\"";
+    let updated = old_lock.replace('1', "2");
+    let unhashed = updated.split_once("\nchecksum").unwrap().0;
+    let pip = "a==1 --hash=sha256:abc";
     let mut failures = vec![];
     for (name, old, new, ok) in [
         ("requirements-dev.txt", "a==1", index, false),
@@ -1347,7 +1369,19 @@ fn dependency_sources_are_pinned() {
         (lock, repo, other, false),
         (lock, "6.7.0", "6.13.0", true),
         ("composer.lock", repo, other, false),
-        ("pnpm-lock.yaml", "1", "2", true),
+        ("pnpm-lock.yaml", "version: 1", "version: 2", false),
+        (lock, &x, &stale, false),
+        (lock, &x, &no_hash(&x, "A"), false),
+        (lock, &x, &bad_url, false),
+        (lock, &x, &x.replace("1.2.5", "1.2.8"), false),
+        (lock, &x, &split.to_string(), false),
+        (lock, &x, &no_hash(&good, "I"), false),
+        (lock, &x, &good, true),
+        ("npm-shrinkwrap.json", &nested, &moved, false),
+        ("go.mod", "require a v1.0.0", "require a v1.1.0", false),
+        ("Cargo.lock", old_lock, &updated, true),
+        ("Cargo.lock", old_lock, unhashed, true),
+        (req, pip, &pip.replace('1', "2"), true),
         ("Cargo.lock", crates, "registry+https://r/2", true),
         (cargo, "a = '1'", "a = { git = 'https://repo' }", false),
         (cargo, "a = '1'", "a = { path = '../other' }", false),
@@ -1377,6 +1411,7 @@ fn dependency_sources_are_pinned() {
         ("composer.json", "{}", duplicate, false),
     ] {
         let render = |s: &str| match name {
+            _ if s.starts_with("[[") || (name != npm && s.starts_with('{')) => s.into(),
             "package.json" if s == "{}" => json!({"repository":repo}).to_string(),
             "Cargo.lock" if s == quoted => s.into(),
             "Cargo.lock" if s == "bad" => "unrecognized = 1".into(),
@@ -1391,8 +1426,6 @@ fn dependency_sources_are_pinned() {
             "package-lock.json" if s == "6.7.0" => json!({"version":s}).to_string(),
             "package-lock.json" | "npm-shrinkwrap.json" => json!({"resolved":s}).to_string(),
             "composer.lock" => json!({"source":{"url":s}}).to_string(),
-            "pnpm-lock.yaml" if s == "2" => "version: 2\ndeprecated: see https://docs".into(),
-            "pnpm-lock.yaml" => "version: 1".into(),
             "Cargo.toml" => format!("[package]\nrepository = '{repo}'\n[dependencies]\n{s}"),
             "Cargo.lock" => format!("source = \"{s}\""),
             _ => s.into(),
@@ -1402,7 +1435,7 @@ fn dependency_sources_are_pinned() {
         let w = Workspace::new(&x.target, ID).unwrap();
         fs::write(w.path().join(name), render(new)).unwrap();
         if w.capture().unwrap().violations.is_empty() != ok {
-            failures.push((name, old, new));
+            failures.push(format!("{name}: {old} -> {new}"));
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
