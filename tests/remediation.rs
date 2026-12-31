@@ -1028,6 +1028,8 @@ fn review_secret_attribution_precedes_narrowing() {
     let mut secret = report.hits[0].clone();
     for rule in [
         "detected-aws-access-key-id-value",
+        "go.jwt-go.security.jwt.hardcoded-jwt-key",
+        "rules.detected-slack-webhook",
         "detected-jwt-token",
         "detected-github-token",
     ] {
