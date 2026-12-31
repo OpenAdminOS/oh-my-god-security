@@ -396,7 +396,7 @@ secrets are listed separately in [SECURITY.md](SECURITY.md#release-owner-configu
 | `OMGS_HOME` | Absolute per-user data/install root; defaults to `<home>/.local/share/omgs`. |
 | `OMGS_RELEASE_BASE` | Installer only: HTTPS release asset base or absolute offline bundle directory; defaults to the tag from `skill/VERSION`. A custom source still requires checksums, signatures and pins. |
 | `OMGS_UPDATE_REMOTE` | Update-check tag source; defaults to `https://github.com/OpenAdminOS/oh-my-god-security.git`. Supports HTTPS mirrors and local Git repositories, passed as one argument without a shell. Other Git transports are disabled. Empty or failed lookups are silent. |
-| `OMGS_OSV_DB` | Existing offline OSV cache root, containing `osv-scanner/<ecosystem>/all.zip`; defaults to `<OMGS data dir>/osv-db`. |
+| `OMGS_OSV_DB` | Existing offline OSV cache root, containing `osv-scalibr/<ecosystem>/all.zip` or `osv-scanner/<ecosystem>/all.zip`; defaults to `<OMGS data dir>/osv-db`. |
 | `OMGS_SANDBOX_BACKEND` | Unset, empty, `auto` and `mxc` select pinned MXC. Any other value blocks proofs and sensors. Run `omgs doctor` for the availability code and guidance. |
 | `OMGS_MXC_EXEC` | Explicit executor path, authoritative and SHA-256 pinned; otherwise data directory then PATH. |
 | `OMGS_BROWSER` | Absolute path of the headless browser `prove --screenshots` uses; its directory becomes a read-only grant. Defaults to Chrome, Edge or Chromium install locations on Linux; required on macOS; screenshots are unavailable on Windows. |

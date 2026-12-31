@@ -363,7 +363,7 @@ supported OS. Offline flags do not substitute for this enforcement.
   --no-resolve --no-ignore` and an OMGS-owned empty `--config`. Repository
   `osv-scanner.toml` overrides and `.gitignore` cannot suppress results. Set
   `OMGS_OSV_DB` to an existing cache root with
-  `osv-scanner/<ecosystem>/all.zip`; the default is `<OMGS data dir>/osv-db`.
+  `osv-scalibr/<ecosystem>/all.zip` or `osv-scanner/<ecosystem>/all.zip`; the default is `<OMGS data dir>/osv-db`.
   Missing or corrupt databases remain gaps. No dependency resolution, target
   builds, tests or package scripts are requested.
 
