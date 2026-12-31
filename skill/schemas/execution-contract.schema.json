@@ -1,30 +1,65 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "execution-contract",
+  "$defs": {
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "path"],
+      "properties": {
+        "type": {"enum": ["path", "file"]},
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?!/)(?!.*(?:^|/)\\.{1,2}(?:/|$))(?!.*//)(?!.*\\/$)[^\\\\:*?\\u0000-\\u001f\\u007f-\\u009f]+$"
+        }
+      }
+    }
+  },
   "type": "object",
   "additionalProperties": false,
   "properties": {
     "version": {
-      "const": 1
+      "const": 2
     },
     "source_ref": {
       "type": "string",
       "minLength": 1
     },
     "scope": {
-      "type": "array",
-      "items": {
-        "type": "string",
-        "minLength": 1
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target", "include", "exclude"],
+      "properties": {
+        "target": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "path"],
+          "properties": {
+            "type": {"enum": ["git_repo", "local_folder", "local_executable"]},
+            "path": {"type": "string", "pattern": "^(?:/|(?:\\\\\\\\\\?\\\\)?[A-Za-z]:\\\\)"}
+          }
+        },
+        "include": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"oneOf": [
+            {"const": {"type": "repo"}},
+            {"$ref": "#/$defs/rule"}
+          ]}
+        },
+        "exclude": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/rule"}
+        }
       },
-      "minItems": 1
-    },
-    "exclusions": {
-      "type": "array",
-      "items": {
-        "type": "string",
-        "minLength": 1
-      }
+      "if": {"properties": {"target": {"properties": {"type": {"const": "local_executable"}}}}},
+      "then": {"properties": {
+        "include": {"maxItems": 1, "items": {"properties": {"type": {"const": "file"}}}},
+        "exclude": {"maxItems": 0}
+      }}
     },
     "roles": {
       "type": "object",
@@ -178,7 +213,6 @@
     "version",
     "source_ref",
     "scope",
-    "exclusions",
     "roles",
     "verification",
     "retention",

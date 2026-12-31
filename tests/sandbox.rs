@@ -1782,7 +1782,7 @@ fn unreachable_tests_never_run_the_command() {
 }
 
 #[test]
-fn a_test_readable_only_on_the_host_is_not_a_clean_record() {
+fn a_test_readable_only_on_the_host_is_refused_before_hashing() {
     if !mxc_ready() {
         return;
     }
@@ -1818,12 +1818,9 @@ fn a_test_readable_only_on_the_host_is_not_a_clean_record() {
         ],
     );
     assert_eq!(out.status.code(), Some(2), "{}", text(&out));
-    let record = record_from(&text(&out));
-    assert_eq!(record["test_reachable"], false, "{record}");
-    assert_eq!(record["exit_code"], 126, "{record}");
-    let record: omgs::proof::ProofRecord = serde_json::from_value(record).unwrap();
-    assert!(!record.clean());
-    assert!(!record.output.contains("COMMAND_SHOULD_NOT_RUN"));
+    assert!(text(&out).contains("link escapes target"), "{}", text(&out));
+    assert!(!text(&out).contains("proof record:"));
+    assert!(!text(&out).contains("COMMAND_SHOULD_NOT_RUN"));
     let _ = std::fs::remove_dir_all(d);
 }
 
@@ -4312,4 +4309,113 @@ fn planted_fifo_markers_never_block_the_capture_helper() {
         .contains(&"page: the browser exited with status 1".to_string()));
     assert!(omgs::proof::runner_evidence(&run, &record).is_empty());
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn remediation_validation_regression() {
+    use omgs::remediation::{remediate, FixBrief, FixProvider, Request, Status};
+    if !mxc_ready() {
+        eprintln!("SKIPPED real remediation regression: no usable pinned executor");
+        return;
+    }
+    let dir = scratch("remediation-validation");
+    let target = dir.join("project");
+    let run = dir.join("run");
+    let home = dir.join("home");
+    std::fs::create_dir(&target).unwrap();
+    let (name, cmd, body) = if cfg!(windows) {
+        ("validate.cmd","cmd.exe /d /c validate.cmd","@echo off\r\nset /p mode=<validation.txt\r\nif \"%mode%\"==\"reject\" exit /b 0\r\nexit /b 1\r\n")
+    } else {
+        ("validate.sh","sh validate.sh","validate() { test \"$1\" = valid || test \"$(cat validation.txt)\" = accept; }\n! validate invalid\n")
+    };
+    std::fs::write(target.join(name), body).unwrap();
+    std::fs::write(target.join("validation.txt"), "accept\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = omgs::clone::git(&omgs::platform::which("git").unwrap(), &[], None)
+            .current_dir(&target)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        out.stdout
+    };
+    git(&["init", "--template="]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "fixture"]);
+    let init = omgs(
+        &home,
+        &[
+            "audit",
+            "init",
+            "--target",
+            target.to_str().unwrap(),
+            "--out",
+            run.to_str().unwrap(),
+            "--no-sensors",
+        ],
+    );
+    assert!(init.status.success(), "{}", text(&init));
+    completed_verifier_fixture(&run, "validation-reviewer");
+    let fp = omgs::fingerprint("input_validation", "input", "validator", "local");
+    let original = omgs(
+        &home,
+        &[
+            "prove",
+            "--run",
+            run.to_str().unwrap(),
+            "--finding",
+            &fp,
+            "--test",
+            name,
+            "--cmd",
+            cmd,
+            "--timeout-ms",
+            "17000",
+        ],
+    );
+    assert_eq!(original.status.code(), Some(1), "{}", text(&original));
+    let finding=serde_json::from_value(serde_json::json!({"fingerprint":fp,"title":"Invalid input accepted","attack_class":"input_validation","verdict":"confirmed","proof_tier":"test_proven","proof_ref":"proofs/1.json","entry_point":"input","sink":"validator","boundary":"local","location":{"path":"validation.txt"}})).unwrap();
+    struct Fix;
+    impl FixProvider for Fix {
+        fn fix(&mut self, brief: &FixBrief, workspace: &Path) -> Result<(), String> {
+            assert!(brief.command.is_some());
+            std::fs::write(workspace.join("validation.txt"), "reject\n").map_err(|e| e.to_string())
+        }
+    }
+    let head = git(&["rev-parse", "HEAD"]);
+    let index = std::fs::read(target.join(".git/index")).unwrap();
+    let result = remediate(
+        &Request {
+            target: &target,
+            run: &run,
+            finding: &finding,
+            commands: &[cmd.into()],
+            build_timeout_ms: None,
+            additional_paths: &[],
+            folder: false,
+        },
+        &mut Fix,
+    )
+    .unwrap();
+    assert_eq!(
+        result.status(),
+        Status::VerifiedFixed,
+        "{:?}",
+        result.diagnostics()
+    );
+    assert_eq!(
+        std::fs::read(target.join("validation.txt")).unwrap(),
+        b"accept\n"
+    );
+    assert_eq!(git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(std::fs::read(target.join(".git/index")).unwrap(), index);
+    assert!(git(&["branch", "--list", "omgs/*"]).is_empty());
+    eprintln!("EXECUTED real remediation regression");
+    std::fs::remove_dir_all(dir).unwrap();
 }

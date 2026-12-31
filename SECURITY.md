@@ -16,6 +16,11 @@ Use the [private security advisory form](https://github.com/OpenAdminOS/oh-my-go
 
 Run output describes vulnerabilities in the audited codebase. Keep it outside the target repository, treat it as sensitive, and share it only with people who need to fix the issues. Accepted proof tests are safe to commit once the underlying issue is fixed or the owner accepts the disclosure timing.
 
+Use only trusted local runtime endpoints and coding CLI installations. Selecting an
+external remediation provider with `--allow-external` can disclose finding details
+and source excerpts. Redaction cannot guarantee removal of all sensitive data.
+Treat proposals as untrusted text. Obtain owner approval and replay the proof.
+
 ## Verifying a release
 
 The [private advisory form](https://github.com/OpenAdminOS/oh-my-god-security/security/advisories/new)

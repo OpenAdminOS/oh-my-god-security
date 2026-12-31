@@ -32,21 +32,18 @@ pub fn data_dir() -> Option<PathBuf> {
     home().map(|h| h.join(".local").join("share").join("omgs"))
 }
 
-fn is_executable(p: &Path) -> bool {
+pub(crate) fn is_executable(p: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(p) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
@@ -458,6 +455,14 @@ pub(crate) fn with_file_in<T>(
     relative: &Path,
     read: impl FnOnce(std::fs::File) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
+    open_in(target, relative, false).and_then(read)
+}
+
+pub(crate) fn open_in(
+    target: &Path,
+    relative: &Path,
+    checkout: bool,
+) -> std::io::Result<std::fs::File> {
     if !crate::paths::safe_relative(relative) {
         return Err(std::io::Error::other(
             "inventory path must be relative without parent traversal",
@@ -467,7 +472,15 @@ pub(crate) fn with_file_in<T>(
     {
         use std::os::fd::{AsRawFd, FromRawFd};
         use std::os::unix::ffi::OsStrExt;
-        let mut dir = std::fs::File::open(target)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(if checkout {
+                libc::O_NOFOLLOW | libc::O_DIRECTORY
+            } else {
+                0
+            })
+            .open(target)?;
         let mut components = relative.components().peekable();
         while let Some(component) = components.next() {
             let name = std::ffi::CString::new(component.as_os_str().as_bytes())
@@ -489,12 +502,12 @@ pub(crate) fn with_file_in<T>(
             // SAFETY: successful openat returns a new descriptor owned here.
             let file = unsafe { std::fs::File::from_raw_fd(fd) };
             if last {
-                if !is_single_link_file(&file)? {
+                if !file.metadata()?.is_file() || (!checkout && !is_single_link_file(&file)?) {
                     return Err(std::io::Error::other(
                         "inventory content must be a single-link regular file",
                     ));
                 }
-                return read(file);
+                return Ok(file);
             }
             dir = file;
         }
@@ -514,7 +527,11 @@ pub(crate) fn with_file_in<T>(
                 .custom_flags(0x0200_0000 | 0x0020_0000)
                 .open(path)
         };
-        let mut path = std::fs::canonicalize(target)?;
+        let mut path = if checkout {
+            target.to_owned()
+        } else {
+            std::fs::canonicalize(target)?
+        };
         let root = open(&path, false)?;
         if is_link(&root.metadata()?) || !root.metadata()?.is_dir() {
             return Err(std::io::Error::other(
@@ -531,12 +548,12 @@ pub(crate) fn with_file_in<T>(
                 return Err(std::io::Error::other("inventory links are excluded"));
             }
             if components.peek().is_none() {
-                if !is_single_link_file(&file)? {
+                if !file.metadata()?.is_file() || (!checkout && !is_single_link_file(&file)?) {
                     return Err(std::io::Error::other(
                         "inventory content must be a single-link regular file",
                     ));
                 }
-                return read(file);
+                return Ok(file);
             }
             if !meta.is_dir() {
                 return Err(std::io::Error::other(
@@ -549,7 +566,7 @@ pub(crate) fn with_file_in<T>(
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (target, read);
+        let _ = (target, checkout);
         Err(std::io::Error::other(
             "contained inventory reads unavailable on this platform",
         ))
@@ -877,6 +894,20 @@ mod tests {
         crate::runmeta::with_lock(&run, || crate::runmeta::write_atomic(&metadata, "{}")).unwrap();
         assert!(crate::budget::metadata(&run).is_ok());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn checkout_open_alone_rejects_linked_root() {
+        let d = temp_root().unwrap().join(random_nonce().unwrap());
+        std::fs::create_dir_all(d.join("root")).unwrap();
+        std::fs::write(d.join("root/file"), b"plain").unwrap();
+        let alias = d.join("alias");
+        std::os::unix::fs::symlink("root", &alias).unwrap();
+        let file = Path::new("file");
+        assert_eq!(read_bounded_in(&alias, file, 10).unwrap(), b"plain");
+        assert!(open_in(&alias, file, true).is_err());
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

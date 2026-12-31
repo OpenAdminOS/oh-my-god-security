@@ -85,7 +85,10 @@ Version 1 and 2 identities require a fresh proof.
 
 For a smaller immutable input boundary, pass `--inputs-from SELECTION.json`, containing
 `{"version":1,"paths":["src/decision.rs","Cargo.toml"]}`. Paths can name files or directories.
-Everything else is absent from the workspace, except root `.git`, which is always included.
+Every selection must be inside the initialized target scope. Excluded descendants stay absent.
+Git metadata at any depth requires whole-target scope without exclusions or an explicit Git rule.
+A contracted proof
+blocks unresolved links and links to destinations outside scope. Exclude those links at init.
 Selections allow 1 to 256 canonical relative non-overlapping paths; scoped trees cannot contain
 links. Every component must exactly match one enumerated on-disk directory entry, including
 case and Unicode normalization bytes. Filesystem lookup aliases are refused even if the host

@@ -2,19 +2,39 @@
 
 ## Unreleased
 
+- Added library support for classifying existing findings, preparing defensive
+  review briefs and routing secrets and compiled artifacts to manual checklists.
+- Added isolated Git and folder workspaces with candidate patch checks and
+  manual review export.
+- Added sandbox regression and project checks, one retry, and confirmation
+  gates for working-tree application and draft pull requests.
+- Added recovery for abandoned fix worktrees, rollback for failed local
+  writes and isolated draft publication credentials. Refuse nested Git
+  metadata and missing or relocated evidence during patch verification.
+- Recheck attributed findings with offline sensors on the isolated baseline
+  and each candidate. Missing coverage requires manual review.
+- Install rehearsed changes with per-file replacement and retain private
+  originals if rollback fails. Preserve Git proxy and CA configuration for
+  pushes and surface redacted publication errors.
+- Added `omgs providers`, informational doctor checks and local model recommendations.
+- Added deterministic confirmed remediation reports with optional provider summaries
+  and owner-reviewed fix proposals. Hosted use requires explicit external consent.
+
 ### Desktop
 
 - Open existing run reports, inspect verification records and review local
   patches. Desktop cannot start scans yet. It reads `fixes/<fingerprint>.patch`
-  when supplied, and nothing in the repository writes these files yet.
+  when supplied. The remediation library exports `fix.patch` separately.
 - Apply an exact patch locally or open a draft GitHub pull request only after
   explicit approval. Neither action runs automatically.
 - Tag builds now stop at verified drafts. Publishing requires a separate manual dispatch.
 
 ### Review reliability
 
-- New opt-in execution contracts lock source revision, role provider/model/location, scope,
-  exclusions, validation mode and retention before dispatch. The packaged review workflow now
+- Version 2 execution contracts lock source revision, role provider/model/location, structured
+  target scope, validation mode and retention before dispatch. Version 1 requires a new
+  authorized run. Use `--scope FILE` at initialization to narrow inventory, sensors and proofs.
+  Linked fixes inherit the pin. The `scope` command lists, reads and hashes approved paths. The packaged review workflow now
   requires `--require-contract` at initialization for new reviews. Marked runs refuse dispatch,
   routing and proofs until locked. Unmarked CLI runs remain compatible with the legacy API.
   Locking after spent calls or existing proof artifacts is refused.

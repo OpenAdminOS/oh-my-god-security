@@ -3,6 +3,100 @@
 Start with the [README](../README.md) for installation and a first review.
 This page preserves the detailed execution and operator contracts.
 
+## Remediation library
+
+`remediation::prepare` takes an existing finding. Supply the target root for
+binary header checks and the retained sensor report for secret attribution.
+The result is a manual checklist or a review brief. The path list is proposed
+scope only. A brief grants no permission to edit, execute or publish changes.
+Planning creates no checkout. Use `FixBrief::with_record` for the retained
+test path and redacted command, and `export_run_review` for a validated handoff.
+
+`remediation::workspace::Workspace::new` starts Git checkouts at HEAD.
+Untracked edits and ignored dependencies are absent, and submodules are
+not populated. Use `Workspace::folder` explicitly for a non-Git folder nested
+in a repository. Folder copies include ignored files in the baseline.
+Embedded Git metadata is refused before staging, including in folder copies.
+Confine writers to the checkout. The private index and administrative data
+outside it must remain trusted. Call `cleanup` to surface removal failures.
+After a crash, scratch recovery checks repository identities, the reservation
+reflog entry, branch tip and worktree registration before removing stale Git
+state. Mismatches can leave a branch or registration for manual inspection.
+If a linked target worktree is deleted after a crash, inspect the main
+repository and manually delete any leftover `omgs/fix-<id>` branch.
+
+`remediation::remediate` checks the original retained regression in MXC before
+dispatch. A patch must pass policy, the same regression and every supplied
+project command. Supply at least one command. A failed candidate gets one
+retry. Missing execution support, exhausted allowances and provider errors
+leave the result in manual review. Contracted runs and runs with a restricted
+target scope require manual review. Managed runs charge each dispatch and
+admit each sandbox command separately. Project commands default to 600,000 ms
+each. Set `Request::build_timeout_ms` to override that limit. The retained
+test keeps its recorded timeout. Baseline timeouts stop dispatch. A timeout
+after a change can trigger the one retry.
+
+Manifest edits are checked even for explicitly allowed paths. Only version
+ranges in npm and Composer dependency fields, Cargo dependency assignments
+without source overrides and versioned requirements are eligible. npm and Cargo
+lockfiles must retain the same source set, even when removing the final
+package from a registry. npm checks every locked package, including workspace
+dependencies. npm lockfiles with bundled dependencies or packages shipping
+their own shrinkwrap always require manual review.
+Registry bumps need a new integrity hash and a tarball URL
+matching the full package name and version. Existing integrity-only entries may
+stay integrity-only. Both npm trees must agree on package versions. Workspace
+directories allow only dependency range changes.
+Changes to hash-pinned multi-line requirements and requirements with trailing
+comments need manual review. New Go requirements need matching module
+hashes in the captured `go.sum`. Go replacements require manual review.
+pnpm, Yarn, Poetry, uv, Composer, Bun and Pipfile lockfiles, executable manifests and
+`pyproject.toml` (including `[project]` dependencies) require manual review.
+Policy violations get one retry and preserve the rejected patch.
+
+A locked execution contract pins the source revision and dispatch IDs.
+Such a run cannot use this pipeline directly. Create a separate linked fix
+run with its own approved revision and dispatch bindings for the contracted
+workflow, or export the handoff for manual review. Keep the original lock.
+
+`remediate_with_verifier` trusts the supplied verifier to authorize shipping.
+For an attributed sensor hit, the default verifier reruns the offline sensors
+on the isolated baseline and each candidate using disposable private storage.
+Use `ReportVerifier::new` to supply fresh reports for the provided checkout.
+Both paths check retained identities across line changes and refuse incomplete
+coverage, missing original files and matching issues newly reported elsewhere.
+
+Only `VerifiedFixed` results can be applied or published. Inspect the patch
+digest and files in the apply callback. Apply rehearses the patch on copies
+of affected files and installs synced temporary siblings by rename.
+Read-only inputs are refused. Failed writes, interrupted operations and failed
+checks trigger reverse-order rollback. If restoration fails, inspect the
+reported private backup directory for original bytes before retrying.
+Remove that directory after recovery. Publication also requires confirming
+the GitHub repository, visibility, branches and draft text. The local HEAD
+must already be contained in the selected remote base. Push uses only the
+GitHub CLI credential helper with the same authentication environment as
+draft creation. Push keeps system and global proxy and CA settings.
+Publication errors include bounded, redacted diagnostics. A local retention
+failure reports the pushed commit.
+After retention the branch survives even if draft creation fails. `Remediation::export`
+includes status and diagnostics and uses the validated handoff when the run
+contains findings. The exported patch may contain sensitive text.
+
+`remediation::export_review` writes a caller-supplied patch verbatim and a
+manual review prompt to a new directory outside the target. Check the patch
+for sensitive contents before sharing. Only the brief diagnostics are redacted.
+
+## Remediation reports
+
+`omgs orchestrate --run RUN` reads the validated publication view under the archive
+lock. The snapshot contains confirmed remediation entries and optional unreviewed
+sensor aggregates. Provider output stays separate. For proposals the guide selector
+includes fixer restrictions and relevant intent questions, with a byte estimate of
+one token per three bytes rounded up. Each edit must match unique text inside a
+sent excerpt and avoid redacted lines and other edits. See the [provider and
+privacy rules](../README.md#confirmed-remediation).
+
 ## Hand results to a fixer
 
 `omgs report --findings RUN/findings.json --out RUN` writes `REPORT.md`,
@@ -186,7 +280,7 @@ With `--finding`, `--test` is required and its full path or file name must be a 
 
 These checks catch mistakes and hand-edited records. They do not defend against a program running as you that sets out to forge every file, because nothing on your own machine can. The defence is that every proof is reproducible: anyone can rerun a record with `omgs prove --run <run-dir> --replay <n>`, and the independent evaluator stage does exactly that before a verdict stands. Replay requires the recorded `timeout_ms` and rejects `--timeout-ms` overrides, consumes one proof-run budget unit, checks the marker-derived inner exit code and cleanliness, and refuses if either the target commit or the versioned execution input identity (including dirty changes, config, hooks, and meaningful Git index state) differs from the original snapshot. In the same way, `omgs approve` records your consent to tier 2; it is not a lock an agent could not pick, and the app under test stays inside MXC either way.
 
-The [proof contract](../skill/PROOF-CONTRACT.md) specifies execution input version 4, fresh sorted workspace materialization, exact Unix link text, Windows target-link rejection, deterministic workspace access/write timestamps (plus creation timestamps where supported), allow-listed index extensions, normalized index stat/cache fields, exact multi-file harness retention and bounded marker observations with redaction and truncation ranges. A target's retained `input-manifest.json` supplies per-path mismatch diagnostics. Root Git metadata is always included in a scoped selection. Old proof schemas and unsupported identity versions require a fresh proof. Each execution gets a fresh workspace; there is no mutable snapshot cache.
+The [proof contract](../skill/PROOF-CONTRACT.md) specifies execution input version 4, fresh sorted workspace materialization, exact Unix link text, Windows target-link rejection, deterministic workspace access/write timestamps (plus creation timestamps where supported), allow-listed index extensions, normalized index stat/cache fields, exact multi-file harness retention and bounded marker observations with redaction and truncation ranges. A target's retained `input-manifest.json` supplies per-path mismatch diagnostics. Git metadata at any depth enters a selection only where the initialized scope permits it. Whole-target runs without excludes include it automatically. Narrower runs require explicit Git paths. Old proof schemas and unsupported identity versions require a fresh proof. Each execution gets a fresh workspace; there is no mutable snapshot cache.
 
 Selected input components must match enumerated directory-entry names exactly, including case and Unicode normalization bytes. A successful alias lookup cannot admit a different spelling. Admission and the completed workspace both require every selected path exactly once, including automatically included root `.git`. Copy and manifest traversal enumerate each directory once per traversal. Every sibling counts toward the shared 2,000,000 traversal budget before selection filtering. Only selected candidates, including root Git metadata, are retained and sorted, with a per-directory limit of 200,000 names or 32 MiB of UTF-8 name bytes, whichever comes first. Exceeding the sort budget fails closed with a message naming the directory; omitted siblings are counted but never retained or sorted. Special-file and live-link diagnostics retain only 20 sorted paths plus aggregate counts. Harness enumeration stops at child 257 before inspecting child contents.
 
@@ -199,7 +293,7 @@ Workspace directories and regular files are created afresh, with dense file writ
 Run directories can be moved or archived without rewriting the saved config. Validation checks workspace, scratch and marker grants against the original `proof_dir` recorded beside the config, requiring its `proofs/<n>` layout, then verifies the readable roots granted at proof time and exact reconstructed environment entries. Validation is independent of the current HOME. Unknown saved-config keys are rejected. If the original target still exists, validation also checks the current in-target test digest and reports a changed or unreadable test. Replay still requires the original target and an unchanged target snapshot.
 
 
-Commands and survivor command lines in proof records are redacted before writing. Credential flags mask their complete next token or inline `=value`, including quoted values with spaces; attached short flags such as `-pVALUE` are outside this redaction scope. `command_sha256` and `wrapped_command_sha256` bind the exact replay command and saved config. The runner keeps exact input in `proofs/<n>/command.txt` for replay; this file and the saved config can contain credentials, so protect the entire run directory. On Unix, proof directories are 0700 and command and config files are 0600. Small trust files (approvals, records, configs and answer stores) use bounded, single-link, no-follow reads. Approval stores are limited to 1 MiB. Answer stores and run-local answer snapshots enforce a 1 MiB limit on reads and writes. Executor, proof-test and snapshot content hashes accept hardlinks and symlinks resolving to regular files, with symlink targets disclosed. Execution input manifests are bounded at 2,000,000 entries and 12,800,065,536 serialized bytes, with optional dependency selections; the Unix 1 GiB per-file limit applies only to sandboxed processes. Target FIFOs and sockets are skipped in the workspace copy and snapshot digest, with up to 20 sorted paths recorded as proof gaps and one aggregate count for the remainder. Devices are refused before copying. On Unix, both copy paths preserve symlinks as links; outside or unresolved links are disclosed as a counted proof gap. Copied links that still reach the live target, including absolute links and relative links that leave and re-enter it, have separate path gaps, sorted and capped at 20 paths followed by a count, and remain subject to sandbox access rules. Directory harness files use their recorded modes. Single-file drafts always stage as 0755 on Unix or writable on Windows; retained draft mode changes cannot affect execution. New harness ancestors, empty workspace roots and scratch directories explicitly use 0755 on Unix or writable on Windows, independent of umask. Existing target ancestors keep their identity-bound modes. The empty macOS OpenSSL config and Windows marker wrapper are fresh dense files with fixed 0644 or Windows writable permissions; wrapper content binds the command, test path and fresh nonce. Index normalization occurs during create-new staging, preserving identity-bound modes such as 0664 without private-storage admission. Manifest construction is read-only. Index input is independently capped at 16 MiB. Backslashes and colons in target names are refused before copying with the canonical relative path error, including on Unix. Version 4 manifests use canonical JSON Lines: a version/count/selection header followed by depth-first, UTF-8 component-sorted entry objects, each terminated by LF. The digest covers exactly the written bytes. Generation counts paths, then streams entries without a full collection or serialized buffer. Directory sorting reads each directory once per traversal and retains only selected candidates, bounded at 200,000 names or 32 MiB of UTF-8 name bytes per active level; every enumerated sibling counts toward the shared 2,000,000 entry traversal budget. The 1024-byte path limit bounds depth. Entry admission checks the 2,000,000 maximum before constructing each entry. Private atomic publication uses a sibling temporary file, flush, fsync and rename before sandbox execution, and computes the identity over exactly the bytes written, refusing a changed entry count. Republishing an existing descriptor also checks its digest. Replay selection is in the proof record. Validation and replay recompute the current workspace identity without parsing retained manifests. Only mismatch diagnostics read retained JSON Lines through private, single-link, no-follow admission, with a 1 MiB header bound, 6,400-byte entry-line bound, strict fields and duplicate-key rejection, validated paths/kinds/modes/hashes/order, and running entry limits checked before the next entry allocation. Diagnostics stop at the first divergence and name at most two paths; malformed diagnostics never permit execution. The serialized cap remains 6,400 bytes per maximum entry plus 65,536 bytes overhead. Version 3 identities require a fresh proof.
+Commands and survivor command lines in proof records are redacted before writing. Credential flags mask their complete next token or inline `=value`, including quoted values with spaces; attached short flags such as `-pVALUE` are outside this redaction scope. `command_sha256` and `wrapped_command_sha256` bind the exact replay command and saved config. The runner keeps exact input in `proofs/<n>/command.txt` for replay; this file and the saved config can contain credentials, so protect the entire run directory. On Unix, proof directories are 0700 and command and config files are 0600. Small trust files (approvals, records, configs and answer stores) use bounded, single-link, no-follow reads. Approval stores are limited to 1 MiB. Answer stores and run-local answer snapshots enforce a 1 MiB limit on reads and writes. Executor, proof-test and snapshot content hashes accept hardlinks and symlinks resolving to regular files, with symlink targets disclosed. Execution input manifests are bounded at 2,000,000 entries and 12,800,065,536 serialized bytes, with optional dependency selections; the Unix 1 GiB per-file limit applies only to sandboxed processes. Target FIFOs and sockets are skipped in the workspace copy and snapshot digest, with up to 20 sorted paths recorded as proof gaps and one aggregate count for the remainder. Devices are refused before copying. On Unix, both copy paths preserve symlinks as links; outside or unresolved links block contracted proofs and otherwise produce a counted proof gap. Source reads require an in-scope resolved destination. Copied links that still reach the live target, including absolute links and relative links that leave and re-enter it, have separate path gaps, sorted and capped at 20 paths followed by a count, and remain subject to sandbox access rules. Directory harness files use their recorded modes. Single-file drafts always stage as 0755 on Unix or writable on Windows; retained draft mode changes cannot affect execution. New harness ancestors, empty workspace roots and scratch directories explicitly use 0755 on Unix or writable on Windows, independent of umask. Existing target ancestors keep their identity-bound modes. The empty macOS OpenSSL config and Windows marker wrapper are fresh dense files with fixed 0644 or Windows writable permissions; wrapper content binds the command, test path and fresh nonce. Index normalization occurs during create-new staging, preserving identity-bound modes such as 0664 without private-storage admission. Manifest construction is read-only. Index input is independently capped at 16 MiB. Backslashes and colons in target names are refused before copying with the canonical relative path error, including on Unix. Version 4 manifests use canonical JSON Lines: a version/count/selection header followed by depth-first, UTF-8 component-sorted entry objects, each terminated by LF. The digest covers exactly the written bytes. Generation counts paths, then streams entries without a full collection or serialized buffer. Directory sorting reads each directory once per traversal and retains only selected candidates, bounded at 200,000 names or 32 MiB of UTF-8 name bytes per active level; every enumerated sibling counts toward the shared 2,000,000 entry traversal budget. The 1024-byte path limit bounds depth. Entry admission checks the 2,000,000 maximum before constructing each entry. Private atomic publication uses a sibling temporary file, flush, fsync and rename before sandbox execution, and computes the identity over exactly the bytes written, refusing a changed entry count. Republishing an existing descriptor also checks its digest. Replay selection is in the proof record. Validation and replay recompute the current workspace identity without parsing retained manifests. Only mismatch diagnostics read retained JSON Lines through private, single-link, no-follow admission, with a 1 MiB header bound, 6,400-byte entry-line bound, strict fields and duplicate-key rejection, validated paths/kinds/modes/hashes/order, and running entry limits checked before the next entry allocation. Diagnostics stop at the first divergence and name at most two paths; malformed diagnostics never permit execution. The serialized cap remains 6,400 bytes per maximum entry plus 65,536 bytes overhead. Version 3 identities require a fresh proof.
 
 Staging write policy (all permission setters fail closed):
 

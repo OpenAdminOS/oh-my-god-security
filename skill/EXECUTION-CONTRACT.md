@@ -23,10 +23,13 @@ Example (replace the source ref and approved identity):
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "source_ref": "exact initialized commit",
-  "scope": ["repository source review"],
-  "exclusions": ["Windows runtime validation", "live services"],
+  "scope": {
+    "target": {"type": "git_repo", "path": "/work/checkout"},
+    "include": [{"type": "path", "path": "src"}, {"type": "file", "path": "Cargo.toml"}],
+    "exclude": [{"type": "path", "path": "src/private"}]
+  },
   "roles": {
     "hunter": {"provider": "ollama", "model": "approved-model", "location": "macmini"},
     "verifier": {"provider": "ollama", "model": "approved-model", "location": "macmini"},
@@ -38,6 +41,43 @@ Example (replace the source ref and approved identity):
   "accepted_by": "user instruction"
 }
 ```
+
+### Pin target access before initialization
+
+Pass the `scope` object alone in a private `--scope FILE` to `audit init` or `review`.
+The target must name the canonical absolute path of a standalone `git_repo`, a
+`local_folder`, or a `local_executable`. For `review` use the planned checkout path.
+For an existing run, copy the exact canonical path from the `target` field in
+`run-metadata.json`. On Windows use the local disk form `\\?\C:\work\checkout`,
+written as `"\\\\?\\C:\\work\\checkout"` in JSON.
+Omitting the flag selects the whole target, as does each repository in `batch init`.
+Initialization saves `target_scope` before inventory and records omissions as coverage gaps.
+Lock the exact same object, including rule order. Older runs without `target_scope` use the
+whole target. Version 1 agreements are refused. Start a new authorized run.
+
+Use a nonempty include list. An include of `{"type":"repo"}` covers the tree.
+A `path` covers a directory and its descendants. A `file` covers only that file.
+Excludes take precedence and unmatched paths are denied. Use unique literal rules with exact
+on-disk spelling and slash separators. Brackets and braces match literally. Asterisks,
+question marks, empty components, dot components, backslashes, colons and control characters
+are invalid. Entries must exist when pinned. Only the final
+component of an exclude may be a link. An executable requires one file include naming its
+basename and no excludes. Executable proofs are blocked.
+
+Use `omgs scope list --run DIR --path .` for the root or specify a permitted directory.
+Use `scope read` for UTF-8 text up to 1 MiB and `scope hash` for SHA-256 with the same flags.
+Reads require both the named path and the resolved destination inside scope. Scope reads,
+inventory and sensor input require single-link files. Proof staging and hashing accept
+hardlinks that can alias outside content. A same-user process can change the tree during the run.
+
+Inventory, sensors, proof inputs, validation and replay share the pin. A contracted proof blocks
+on unresolved or escaping links. Exclude the link in a new authorized run. A narrower scope
+omits Git metadata at any depth unless a matching include explicitly names a `.git` component.
+Git objects can contain excluded files.
+HEAD, refs and committed base policy have separate restricted reads. Contracted proof records
+include the scope digest. Sandbox readable roots must be disjoint from the contracted target.
+`omgs orchestrate --fix` does not apply target scope yet, so do not use it on findings in
+excluded paths.
 
 `verification` is `source_only` or `sandbox_tests`; `retention` is `reports_only` or `evidence`.
 Pilot limits range from 3 to 12 charged dispatches. The total call budget must also reserve at least
@@ -139,6 +179,7 @@ separate.
 
 ## Linked fixes and source identity
 
+Every linked fix inherits its parent's scope. Omit `--scope` with `--fix-of`.
 A protected parent's linked fix is automatically marked `contract_required`, even if the caller
 omits the flag. It must lock its own approved contract for the changed revision and pass its own
 readiness/pilot. A protected parent refuses linked fixes after failed pilots or
@@ -146,7 +187,7 @@ unresolved stops/blockers, or with a source-only contract. Cleanup prohibits fix
 Existing fixes recheck the original and intermediate parents before
 dispatch, routing, proof admission and workload launch. A linked fix cannot clear its parent's stop.
 
-The automated source identity check compares Git HEAD, not working-tree contents. Uncommitted
+A local folder uses `working tree` with no HEAD. The Git identity check compares HEAD. Uncommitted
 edits can retain that HEAD. Use an unchanged, pinned checkout when commit-exact validation is
 required. Proof records separately hash the executed snapshot; replay checks that snapshot hash.
 The report discloses this HEAD-only limitation.

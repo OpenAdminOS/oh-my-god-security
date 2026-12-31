@@ -245,13 +245,13 @@ pub fn charge_proof(run: &Path) -> Result<(), String> {
 }
 
 fn charge_proof_checked(run: &Path, after_check: impl FnOnce()) -> Result<(), String> {
-    charge_proof_admitted(run, after_check, None)
+    charge_proof_admitted(run, after_check, None).map(|_| ())
 }
 fn charge_proof_admitted(
     run: &Path,
     after_check: impl FnOnce(),
-    admission: Option<(&str, Option<&Path>, Option<&str>)>,
-) -> Result<(), String> {
+    admission: Option<(&str, Option<&Path>, &ProofSource)>,
+) -> Result<Option<crate::policy::Scope>, String> {
     let run = run_path(run)?;
     let root = original(&run)?;
     runmeta::with_lock(&root, || {
@@ -295,8 +295,9 @@ fn charge_proof_admitted(
             }
             check_fix_parent_locked(&run, &meta, true)?;
             crate::contract::check_proof(&meta)?;
-            if let Some((token, target, expected_head)) = admission {
-                crate::contract::check_proof_target(&meta, target, expected_head)?;
+            let mut scope = None;
+            if let Some((token, target, source)) = admission {
+                scope = source.scope(&meta, target)?;
                 let slots = meta
                     .entry("active_proofs")
                     .or_insert_with(|| serde_json::json!({}))
@@ -311,7 +312,8 @@ fn charge_proof_admitted(
             runmeta::write_atomic(
                 &run.join(runmeta::FILE),
                 &serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?,
-            )
+            )?;
+            Ok(scope)
         };
         if run == root {
             update()
@@ -351,6 +353,14 @@ pub fn init_fix(
                 let mut m = read_run(&child)?;
                 if run_id(&m)? != child_id {
                     return Err("linked run identity changed during registration".into());
+                }
+                if parent_meta.contains_key("target") {
+                    let inherited = crate::policy::Scope::for_run(&parent_meta)?;
+                    if crate::policy::Scope::for_run(&m)?.spec() != inherited.spec() {
+                        return Err("fix run must inherit its parent's target scope".into());
+                    }
+                    m.entry("target_scope")
+                        .or_insert_with(|| serde_json::json!(inherited.spec()));
                 }
                 m.insert("fix_parent_id".into(), Value::from(fix_parent_id.clone()));
                 if require_contract {
@@ -544,12 +554,48 @@ pub(crate) fn remaining_locked(run: &Path, m: &Map<String, Value>) -> Result<Opt
     })
 }
 
+pub(crate) fn check_copy_source(meta: &Map<String, Value>, target: &Path) -> Result<(), String> {
+    crate::contract::require_if_marked(meta)?;
+    if !meta.contains_key("target") {
+        return Err("isolated proof requires a recorded target".into());
+    }
+    let scope = crate::policy::Scope::proof(meta, Some(target))?.ok_or("missing run scope")?;
+    if scope.contracted() || !scope.spec().whole_repo() {
+        return Err("contracted or restricted target scope requires manual review".into());
+    }
+    Ok(())
+}
+
+enum ProofSource {
+    Direct(Option<String>),
+    IsolatedCopy(PathBuf),
+}
+impl ProofSource {
+    fn scope(
+        &self,
+        meta: &Map<String, Value>,
+        target: Option<&Path>,
+    ) -> Result<Option<crate::policy::Scope>, String> {
+        match self {
+            Self::Direct(head) => {
+                crate::contract::check_proof_target(meta, target, head.as_deref())
+            }
+            Self::IsolatedCopy(original) => {
+                crate::contract::check_proof(meta)?;
+                check_copy_source(meta, original)?;
+                crate::policy::Scope::whole(target.ok_or("missing isolated checkout")?).map(Some)
+            }
+        }
+    }
+}
+
 /// An admitted proof holds cleanup closed through preparation, execution and publication.
 /// A process crash or uncertain execution leaves its record active for host investigation.
 pub struct ProofAdmission {
+    pub(crate) scope: Option<crate::policy::Scope>,
     run: std::path::PathBuf,
     token: String,
-    expected_head: Option<String>,
+    source: ProofSource,
     started: std::cell::Cell<bool>,
     finished: std::cell::Cell<bool>,
 }
@@ -559,12 +605,31 @@ impl ProofAdmission {
         target: Option<&Path>,
         expected_head: Option<&str>,
     ) -> Result<Self, String> {
+        Self::reserve(
+            run,
+            target,
+            ProofSource::Direct(expected_head.map(str::to_owned)),
+        )
+    }
+    pub(crate) fn admit_isolated_copy(
+        run: &Path,
+        original: &Path,
+        workspace: &Path,
+    ) -> Result<Self, String> {
+        Self::reserve(
+            run,
+            Some(workspace),
+            ProofSource::IsolatedCopy(original.to_owned()),
+        )
+    }
+    fn reserve(run: &Path, target: Option<&Path>, source: ProofSource) -> Result<Self, String> {
         let token = crate::platform::random_nonce().map_err(|e| e.to_string())?;
-        charge_proof_admitted(run, || {}, Some((&token, target, expected_head)))?;
+        let scope = charge_proof_admitted(run, || {}, Some((&token, target, &source)))?;
         Ok(Self {
+            scope,
             run: run.to_path_buf(),
             token,
-            expected_head: expected_head.map(str::to_owned),
+            source,
             started: std::cell::Cell::new(false),
             finished: std::cell::Cell::new(false),
         })
@@ -573,7 +638,9 @@ impl ProofAdmission {
     pub fn start(&self, target: Option<&Path>) -> Result<(), String> {
         runmeta::update(&self.run, |m| {
             check_fix_parent_locked(&self.run, m, true)?;
-            crate::contract::check_proof_target(m, target, self.expected_head.as_deref())?;
+            if self.scope != self.source.scope(m, target)? {
+                return Err("proof target scope changed after admission".into());
+            }
             let slot = m
                 .get_mut("active_proofs")
                 .and_then(Value::as_object_mut)
@@ -726,6 +793,34 @@ mod regressions {
         )
         .unwrap();
         (dir, root, child)
+    }
+
+    #[test]
+    fn isolated_copy_rechecks_scope_before_start() {
+        let (dir, root, child) = family("isolated-copy");
+        let mut spec = crate::policy::Scope::whole(&root).unwrap().spec().clone();
+        runmeta::update(&root, |m| {
+            m.insert("target".into(), json!(root));
+            m.insert("target_scope".into(), json!(spec));
+            Ok(())
+        })
+        .unwrap();
+        assert!(ProofAdmission::admit(&root, Some(&child), None).is_err());
+        let guard = ProofAdmission::admit_isolated_copy(&root, &root, &child).unwrap();
+        spec.exclude.push(crate::contract::Rule::File {
+            path: runmeta::FILE.into(),
+        });
+        runmeta::update(&root, |m| {
+            m.insert("target_scope".into(), json!(spec));
+            Ok(())
+        })
+        .unwrap();
+        assert!(guard
+            .start(Some(&child))
+            .unwrap_err()
+            .contains("restricted"));
+        guard.finish().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
