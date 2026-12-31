@@ -433,3 +433,16 @@ Limits: hardlinks inside the scope can alias other content and remain disclosed
 rather than refused, because local clones and package managers create them. A
 process running as the same user can still change files during a run. Proofs of
 a `local_executable` are refused until their staging has its own decision.
+
+## 2026-12-31 — Desktop remediation requires explicit approval
+
+This narrows the earlier “No auto fix pull requests” non-goal. This change adds
+a desktop viewer for existing runs. It reads `fixes/<fingerprint>.patch`
+when supplied. The remediation library exports `fix.patch` separately. The
+viewer does not start scans. Applying the exact change to a checkout or
+opening a draft pull request requires the person's approval for that action.
+No report, job or file can trigger automatic application or submission. A
+local change alone does not establish that a fix has passed a retest.
+
+Desktop patch previews, local apply and draft pull requests do not yet enforce
+a run’s recorded target scope. Enforce it before writing patches to `fixes/`.

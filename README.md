@@ -45,6 +45,29 @@ binary before the review. The skill and binary move together through the pinned
 version. The binary never self-updates: update-check downloads no executable and
 updates no files. Offline or failed checks are silent and never block a review.
 
+## Desktop report viewer
+
+Open an existing run folder in OMGS Desktop to compare findings, review the
+recorded evidence and work through suggested changes. The app does not start
+scans yet. The first-run wizard, tool detection and tier 2 approval remain
+in the CLI and are unavailable in the app. A report without reviewed findings
+shows any recorded scanner signals as unverified. The core refuses runs with
+version 1 execution contracts, including when opened in Desktop.
+
+Desktop reads `fixes/<fingerprint>.patch` when present. The remediation
+library exports `fix.patch` separately and does not populate that directory.
+You can export a patch or approve the exact diff to apply it locally without
+a commit. Opening a draft GitHub pull request requires separate approval of
+the patch, repository, branch and base.
+The app checks the live base when you choose the pull request action. It never
+pushes unpushed local commits. Changes are never applied or submitted automatically.
+
+Desktop patch previews, local application and draft pull requests do not enforce
+the run’s recorded target scope. Use Desktop with a checkout only when you
+have permission to access the whole repository.
+
+[Dashboard](docs/desktop/dashboard-light.png) · [Patch review](docs/desktop/detail-dark.png)
+
 ## What happens when you run it
 
 The skill guides your coding agent through mapping, hunting, independent verification

@@ -1,5 +1,5 @@
 # Pull request checks: formatting, lints, and tests on macOS, Linux and
-# Windows, plus a lint of every workflow file. Every job installs the pinned
+# Windows, plus a lint of every workflow file. Each core test job installs the pinned
 # Microsoft MXC executor so the sandbox tests run against the real backend.
 name: ci
 
@@ -203,6 +203,89 @@ jobs:
         run: cargo build --locked
       - name: Test
         run: cargo test --locked
+
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.100.0
+          components: clippy, rustfmt
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.21.0
+      - name: Require matching desktop and skill versions
+        if: runner.os == 'Linux'
+        run: |
+          python3 - <<'PYTHON'
+          import json, tomllib
+          from pathlib import Path
+          skill = Path('skill/VERSION').read_text().strip()
+          desktop = Path('desktop/src-tauri')
+          app = json.loads((desktop / 'tauri.conf.json').read_text())['version']
+          crate = tomllib.loads((desktop / 'Cargo.toml').read_text())['package']['version']
+          if not skill or not skill == app == crate:
+              raise SystemExit(f'Version mismatch: skill={skill}, app={app}, crate={crate}')
+          print(f'All versions match {skill}')
+          PYTHON
+      - run: npm ci --prefix desktop
+      - name: Install Linux packaging dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2t64
+      - name: Check desktop workspace
+        shell: bash
+        working-directory: desktop/src-tauri
+        run: |
+          set -euo pipefail
+          export OMGS_HOME="$RUNNER_TEMP/desktop-data"
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+      - name: Verify AppImage tools
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh packaging/appimage-tools.sh
+      - name: Verify NSIS compiler
+        if: runner.os == 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python packaging/nsis_tools.py
+      - name: Build unsigned desktop bundles
+        working-directory: desktop
+        run: npx tauri build --no-sign -- --locked
+      - name: Check embedded AppImage runtime
+        if: runner.os == 'Linux'
+        run: python3 packaging/verify_runtime.py desktop/src-tauri/target/release/bundle/appimage/*.AppImage
+      - name: Exercise browser and native webviews
+        if: runner.os == 'Linux'
+        working-directory: desktop
+        run: |
+          set -euo pipefail
+          export OMGS_HOME="$RUNNER_TEMP/desktop-data" OMGS_SHOTS="$RUNNER_TEMP/shots"
+          sudo apt-get install -y xvfb xauth webkit2gtk-driver dbus
+          npx playwright install --with-deps chromium
+          npm test
+          python3 -B ../packaging/test_verify_draft.py
+          cargo install tauri-driver --locked --version 2.0.4
+          cargo build --locked --manifest-path src-tauri/Cargo.toml
+          xvfb-run -a node tests/app.e2e.js
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always() && runner.os == 'Linux'
+        with:
+          if-no-files-found: error
+          name: desktop-screenshots
+          path: ${{ runner.temp }}/shots/*.png
 
   actionlint:
     runs-on: ubuntu-24.04

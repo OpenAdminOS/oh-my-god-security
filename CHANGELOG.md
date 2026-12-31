@@ -24,6 +24,15 @@
 - Added deterministic confirmed remediation reports with optional provider summaries
   and owner-reviewed fix proposals. Hosted use requires explicit external consent.
 
+### Desktop
+
+- Open existing run reports, inspect verification records and review local
+  patches. Desktop cannot start scans yet. It reads `fixes/<fingerprint>.patch`
+  when supplied. The remediation library exports `fix.patch` separately.
+- Apply an exact patch locally or open a draft GitHub pull request only after
+  explicit approval. Neither action runs automatically.
+- Tag builds now stop at verified drafts. Publishing requires a separate manual dispatch.
+
 ### Review reliability
 
 - Proofs and sensors share the same MXC admission checks. Unknown
