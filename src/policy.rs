@@ -1,7 +1,511 @@
-//! Committed base policy and deterministic proof gate. No worktree policy reads.
+//! Target access, committed base policy and deterministic proof gate.
+use crate::contract::{Contract, Rule, Target, TargetKind, TargetScope};
 use crate::model::{Severity, Verdict};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use serde_json::{Map, Value};
+use std::path::{Path, PathBuf};
+
+/// The pinned authorization. A directory needed only to reach an include
+/// may be traversed but cannot itself be requested as an execution input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scope {
+    spec: TargetScope,
+    root: PathBuf,
+    contracted: bool,
+}
+
+impl Rule {
+    fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Repo {} => None,
+            Self::File { path } | Self::Path { path } => Some(Path::new(path)),
+        }
+    }
+    fn matches(&self, p: &Path) -> bool {
+        match self {
+            Self::Repo {} => true,
+            Self::File { path } => p == Path::new(path),
+            Self::Path { path } => p.starts_with(path),
+        }
+    }
+}
+
+impl TargetScope {
+    pub(crate) fn control(&self) -> String {
+        let spec = serde_json::json!(self).to_string();
+        format!(
+            "structured target scope enforced (SHA-256 {}) {spec}",
+            crate::sha256::digest(spec.as_bytes())
+        )
+    }
+    pub(crate) fn whole_repo(&self) -> bool {
+        self.exclude.is_empty() && self.include.contains(&Rule::Repo {})
+    }
+    fn whole(target: &Path) -> Result<Self, String> {
+        let path = target
+            .to_str()
+            .ok_or("scope target must be UTF-8")?
+            .to_owned();
+        let kind = if target.is_file() {
+            TargetKind::LocalExecutable
+        } else if standalone(target).is_ok() {
+            TargetKind::GitRepo
+        } else {
+            TargetKind::LocalFolder
+        };
+        let rule = if kind == TargetKind::LocalExecutable {
+            Rule::File {
+                path: target.file_name().unwrap().to_str().unwrap().into(),
+            }
+        } else {
+            Rule::Repo {}
+        };
+        Ok(Self {
+            target: Target { kind, path },
+            include: vec![rule],
+            exclude: vec![],
+        })
+    }
+    fn validate(&self) -> Result<(), String> {
+        if self.include.is_empty() || self.exclude.iter().any(|r| r.path().is_none()) {
+            return Err("scope requires includes and permits repo only in include".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for r in self.include.iter().chain(&self.exclude) {
+            if !seen.insert(r) {
+                return Err("duplicate scope rule".into());
+            }
+            if let Some(path) = r.path() {
+                let s = path.to_str().unwrap();
+                if !relative(s) || s.contains(['*', '?']) {
+                    return Err(format!("scope requires literal relative paths: {s:?}"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Scope {
+    pub fn decode(value: Value) -> Result<TargetScope, String> {
+        if !value["target"].is_object() {
+            return Err("scope requires a target object".into());
+        }
+        crate::contract::decode(value)
+    }
+    pub fn spec(&self) -> &TargetScope {
+        &self.spec
+    }
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    pub fn target(&self) -> &Path {
+        Path::new(&self.spec.target.path)
+    }
+    pub fn executable(&self) -> bool {
+        self.spec.target.kind == TargetKind::LocalExecutable
+    }
+    pub(crate) fn contracted(&self) -> bool {
+        self.contracted
+    }
+    pub fn whole(target: &Path) -> Result<Self, String> {
+        let target = std::fs::canonicalize(target).map_err(|e| e.to_string())?;
+        Self::pin(&target, TargetScope::whole(&target)?)
+    }
+    pub fn pin(target: &Path, spec: TargetScope) -> Result<Self, String> {
+        Self::open(target, spec, false, false)
+    }
+    // Verify recorded authorization without requiring a live checkout.
+    pub(crate) fn recorded(
+        m: &Map<String, Value>,
+    ) -> Result<(Option<Contract>, Option<TargetScope>), String> {
+        let contract = m
+            .get("execution_contract")
+            .cloned()
+            .map(crate::contract::parse)
+            .transpose()?;
+        let saved = m
+            .get("target_scope")
+            .cloned()
+            .map(Self::decode)
+            .transpose()?;
+        if let Some(c) = &contract {
+            if !saved.as_ref().map_or_else(
+                || c.scope.whole_repo() && c.scope.include.len() == 1,
+                |s| s == &c.scope,
+            ) {
+                return Err("contract scope, target_scope and run target must agree".into());
+            }
+        }
+        let spec = saved.or_else(|| contract.as_ref().map(|c| c.scope.clone()));
+        if let Some(s) = &spec {
+            if !Path::new(&s.target.path).is_absolute()
+                || m.get("target").and_then(Value::as_str) != Some(&s.target.path)
+            {
+                return Err("contract scope, target_scope and run target must agree".into());
+            }
+            s.validate()?;
+        }
+        Ok((contract, spec))
+    }
+    pub fn for_run(m: &Map<String, Value>) -> Result<Self, String> {
+        let (contract, spec) = Self::recorded(m)?;
+        let target = Path::new(
+            m.get("target")
+                .and_then(Value::as_str)
+                .ok_or("run needs target")?,
+        );
+        match spec {
+            Some(spec) => Self::open(target, spec, true, contract.is_some()),
+            None => Self::whole(target),
+        }
+    }
+    pub(crate) fn missing(target: &Path) -> Result<bool, String> {
+        match std::fs::symlink_metadata(target) {
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    /// Only validation of retained evidence may proceed after checkout removal.
+    pub(crate) fn evidence(
+        m: &Map<String, Value>,
+        target: Option<&Path>,
+        enforced: &[String],
+    ) -> Result<Option<Self>, String> {
+        let (contract, spec) = Self::recorded(m)?;
+        if let Some(c) = contract {
+            if !enforced.contains(&c.scope.control()) {
+                return Err("missing structured target scope control".into());
+            }
+        }
+        if let Some(path) = target {
+            let run_target = m.get("target").and_then(Value::as_str);
+            if Self::missing(run_target.map(Path::new).unwrap_or(path))? {
+                if run_target.is_some_and(|t| path.to_str() != Some(t))
+                    || spec.is_some_and(|s| s.target.kind == TargetKind::LocalExecutable)
+                {
+                    return Err("archived proof target differs from run scope".into());
+                }
+                return Ok(None);
+            }
+        }
+        Self::proof(m, target)
+    }
+    pub fn proof(m: &Map<String, Value>, target: Option<&Path>) -> Result<Option<Self>, String> {
+        let scope = if m.contains_key("target")
+            || m.contains_key("target_scope")
+            || m.contains_key("execution_contract")
+        {
+            Self::for_run(m)?
+        } else if let Some(t) = target {
+            Self::whole(t)?
+        } else {
+            return Ok(None);
+        };
+        if scope.executable() {
+            return Err("proofs of local_executable targets are not supported".into());
+        }
+        if target != Some(scope.target())
+            && (scope.contracted
+                || target
+                    .and_then(|t| std::fs::canonicalize(t).ok())
+                    .as_deref()
+                    != Some(scope.target()))
+        {
+            return Err("proof target must match this run's target scope".into());
+        }
+        Ok(Some(scope))
+    }
+    fn open(
+        target: &Path,
+        spec: TargetScope,
+        reopen: bool,
+        contracted: bool,
+    ) -> Result<Self, String> {
+        spec.validate()?;
+        #[cfg(windows)]
+        if !matches!(target.components().next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
+        {
+            return Err("scope requires a local disk path".into());
+        }
+        if !target.is_absolute()
+            || target.to_str() != Some(&spec.target.path)
+            || std::fs::canonicalize(target)
+                .map_err(|e| e.to_string())?
+                .as_os_str()
+                != target.as_os_str()
+        {
+            return Err("scope target must equal the canonical absolute target path".into());
+        }
+        let mut root = target.to_owned();
+        match spec.target.kind {
+            TargetKind::GitRepo => {
+                standalone(target)?;
+            }
+            TargetKind::LocalFolder if target.is_dir() => {
+                if contracted
+                    && !matches!(std::fs::symlink_metadata(target.join(".git")),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+                {
+                    standalone(target)?;
+                }
+            }
+            TargetKind::LocalExecutable
+                if crate::platform::is_executable(target)
+                    && (!cfg!(windows)
+                        || target
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("exe")))
+                    && spec.exclude.is_empty()
+                    && matches!(spec.include.as_slice(),[Rule::File{path}] if Some(path.as_ref())==target.file_name()) =>
+            {
+                root.pop();
+            }
+            _ => {
+                return Err(
+                    "scope target kind or executable file rule does not match target".into(),
+                )
+            }
+        }
+        let scope = Self {
+            spec,
+            root,
+            contracted,
+        };
+        for (rules, exclude) in [(&scope.spec.exclude, true), (&scope.spec.include, false)] {
+            for rule in rules {
+                let Some(path) = rule.path() else { continue };
+                if scope
+                    .spec
+                    .exclude
+                    .iter()
+                    .filter_map(Rule::path)
+                    .any(|p| path != p && path.starts_with(p))
+                {
+                    return Err("scope rule below excluded directory cannot be verified".into());
+                }
+                let meta = match crate::mapping::exact_entry(&scope.root, path, exclude, reopen)? {
+                    Some(m) => m,
+                    None => continue,
+                };
+                if !(exclude && crate::platform::is_link(&meta)
+                    || matches!(rule, Rule::Path { .. }) && meta.is_dir()
+                    || matches!(rule, Rule::File { .. }) && meta.is_file())
+                {
+                    return Err(format!("scope rule kind mismatch: {}", path.display()));
+                }
+            }
+        }
+        Ok(scope)
+    }
+    fn excluded(&self, p: &Path) -> bool {
+        self.spec
+            .exclude
+            .iter()
+            .filter_map(Rule::path)
+            .any(|x| p.starts_with(x))
+    }
+    fn git_path(p: &Path) -> bool {
+        p.iter().any(|part| part.eq_ignore_ascii_case(".git"))
+    }
+    pub fn permits(&self, p: &Path) -> bool {
+        crate::paths::safe_relative(p)
+            && !self.excluded(p)
+            && (self.spec.whole_repo()
+                || self.spec.include.iter().any(|r| {
+                    r.matches(p) && (!Self::git_path(p) || r.path().is_some_and(Self::git_path))
+                }))
+    }
+    pub fn visits(&self, p: &Path) -> bool {
+        p.as_os_str().is_empty()
+            || self.permits(p)
+            || (crate::paths::safe_relative(p)
+                && !self.excluded(p)
+                && self
+                    .spec
+                    .include
+                    .iter()
+                    .filter_map(Rule::path)
+                    .any(|x| x.starts_with(p)))
+    }
+    pub fn require(&self, path: &str) -> Result<(), String> {
+        if !relative(path) || !self.permits(Path::new(path)) {
+            return Err(format!("path outside target scope: {path:?}"));
+        }
+        Ok(())
+    }
+    pub fn head(&self) -> Option<String> {
+        if self.executable() {
+            return None;
+        }
+        crate::proof::checkout_head(&self.root, self.contracted)
+    }
+    pub(crate) fn metadata(&self, rel: &Path) -> Option<std::fs::Metadata> {
+        if !self.permits(rel) {
+            return None;
+        }
+        let full = self.root.join(rel);
+        let parent = full.parent()?;
+        if std::fs::canonicalize(parent).ok()? != parent {
+            return None;
+        }
+        std::fs::symlink_metadata(full).ok()
+    }
+    pub fn directory(&self, dir: &Path) -> Result<std::fs::ReadDir, String> {
+        let rel = dir.strip_prefix(&self.root).map_err(|e| e.to_string())?;
+        if !self.visits(rel) || std::fs::canonicalize(dir).map_err(|e| e.to_string())? != dir {
+            return Err("directory outside scope or linked".into());
+        }
+        std::fs::read_dir(dir).map_err(|e| e.to_string())
+    }
+    fn resolve(&self, p: &Path) -> Result<PathBuf, String> {
+        if !self.permits(p) {
+            return Err("outside target scope".into());
+        }
+        let resolved = std::fs::canonicalize(self.root.join(p)).map_err(|e| e.to_string())?;
+        let rel = resolved
+            .strip_prefix(&self.root)
+            .map_err(|_| "link escapes target")?;
+        if !self.permits(rel) {
+            return Err("destination outside target scope".into());
+        }
+        Ok(rel.into())
+    }
+    pub(crate) fn check_link(&self, p: &Path) -> Result<bool, String> {
+        if self.resolve(p).is_ok() {
+            return Ok(true);
+        }
+        if self.contracted {
+            return Err(format!(
+                "unresolved or out-of-scope link {}; exclude this link from the scope",
+                p.display()
+            ));
+        }
+        Ok(false)
+    }
+    pub fn link_description(&self, name: &str) -> Option<String> {
+        self.require(name).ok()?;
+        let rel = Path::new(name);
+        if !crate::platform::is_link(&self.metadata(rel)?) {
+            return None;
+        }
+        let resolved = self.resolve(rel).ok()?;
+        Some(format!(
+            "{} (symlink to {})",
+            self.root.join(rel).display(),
+            self.root.join(resolved).display()
+        ))
+    }
+    pub(crate) fn file(&self, rel: &Path) -> Result<crate::proof_inputs::AdmittedFile, String> {
+        if !self.permits(rel) {
+            return Err("file outside target scope".into());
+        }
+        crate::proof_inputs::admit(
+            crate::platform::open_in(&self.root, rel, true).map_err(|e| e.to_string())?,
+        )
+    }
+    pub fn hash(&self, path: &str) -> Result<String, String> {
+        self.require(path)?;
+        crate::proof_inputs::hash(self.file(&self.resolve(Path::new(path))?)?)
+    }
+    pub fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.read_bounded(path, MAX_BYTES)
+    }
+    fn read_bounded(&self, path: &str, limit: u64) -> Result<Vec<u8>, String> {
+        self.require(path)?;
+        let rel = self.resolve(Path::new(path))?;
+        let file = crate::platform::open_in(&self.root, &rel, true).map_err(|e| e.to_string())?;
+        if !crate::platform::is_single_link_file(&file).map_err(|e| e.to_string())? {
+            return Err("scope read requires a single-link regular file".into());
+        }
+        crate::platform::read_bounded_file(file, limit).map_err(|e| e.to_string())
+    }
+    /// External selection documents remain caller inputs. If the caller
+    /// names a checkout entry, both its name and destination must be allowed.
+    pub fn selection(&self, path: &Path) -> Result<crate::proof_inputs::Selection, String> {
+        let absolute = std::path::absolute(path).map_err(|e| e.to_string())?;
+        let resolved = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+        if let Ok(rel) = absolute
+            .strip_prefix(&self.root)
+            .or_else(|_| resolved.strip_prefix(&self.root))
+        {
+            let name = rel
+                .to_str()
+                .ok_or("selection must be UTF-8")?
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            return crate::proof_inputs::parse_selection(&self.read_bounded(&name, 65536)?);
+        }
+        crate::proof_inputs::read_selection(&resolved)
+    }
+    pub(crate) fn inventory(&self, p: &Path, limit: u64) -> Result<Vec<u8>, String> {
+        if !self.permits(p) {
+            return Err("outside target scope".into());
+        }
+        crate::platform::read_bounded_in(&self.root, p, limit).map_err(|e| e.to_string())
+    }
+    pub fn list(&self, path: &str) -> Result<Vec<String>, String> {
+        let dir = if path == "." {
+            self.root.clone()
+        } else {
+            self.require(path)?;
+            self.root.join(self.resolve(Path::new(path))?)
+        };
+        if self.executable() {
+            if path != "." {
+                return Err("scope list requires a directory".into());
+            }
+            return Ok(vec![self
+                .target()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()]);
+        }
+        let mut names = Vec::new();
+        let mut bytes = 0;
+        for entry in self.directory(&dir)? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            let p = path.strip_prefix(&self.root).unwrap();
+            if !self.permits(p) {
+                continue;
+            }
+            let name = p
+                .to_str()
+                .ok_or("scope list requires UTF-8 paths")?
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            self.require(&name)?;
+            bytes += name.len() + 1;
+            if bytes > MAX_BYTES as usize || names.len() >= 10000 {
+                return Err("scope list exceeds output limit".into());
+            }
+            names.push(name);
+        }
+        names.sort();
+        Ok(names)
+    }
+    pub fn draft(&self, path: &str) -> Result<(), String> {
+        if !relative(path)
+            || self.excluded(Path::new(path))
+            || self.spec.exclude.iter().filter_map(Rule::path).any(|p| {
+                Path::new(&path.to_ascii_lowercase())
+                    .starts_with(p.as_os_str().to_ascii_lowercase())
+            })
+        {
+            return Err(format!("excluded draft destination: {path}"));
+        }
+        let mut dest = self.root.clone();
+        for part in path.split('/') {
+            dest.push(part);
+            match std::fs::symlink_metadata(&dest) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e.to_string()),
+                Ok(m) if m.is_dir() && !crate::platform::is_link(&m) => {}
+                _ => break,
+            }
+        }
+        Err(format!("harness destination collides with target entry; proposed path already exists in target: {path}"))
+    }
+}
 
 pub const PATH: &str = ".omgs/policy.json";
 pub const MAX_BYTES: u64 = 1 << 20;
@@ -256,20 +760,25 @@ pub struct Snapshot {
     pub original: Option<String>,
 }
 
+pub(crate) fn standalone(target: &Path) -> Result<PathBuf, String> {
+    let git_dir = target.join(".git");
+    let meta = std::fs::symlink_metadata(&git_dir).map_err(|e| e.to_string())?;
+    if !meta.is_dir()
+        || crate::platform::is_link(&meta)
+        || !matches!(std::fs::symlink_metadata(git_dir.join("commondir")),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+    {
+        return Err("redirected git directories are blocked; use a standalone checkout".into());
+    }
+    Ok(git_dir)
+}
+
 // These built-ins read objects only. No checkout, attributes, filters, diff,
 // hooks, fsmonitor, pager, replace refs or lazy object fetching are involved.
 // Clear inherited Git redirections/config overrides and ignore global config.
 fn git(target: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     use std::process::Command;
     let target = std::fs::canonicalize(target).map_err(|e| e.to_string())?;
-    let git_dir = target.join(".git");
-    let meta = std::fs::symlink_metadata(&git_dir).map_err(|e| e.to_string())?;
-    if !meta.is_dir()
-        || crate::platform::is_link(&meta)
-        || std::fs::symlink_metadata(git_dir.join("commondir")).is_ok()
-    {
-        return Err("redirected git directories are blocked; use a standalone checkout".into());
-    }
+    let git_dir = standalone(&target)?;
     // Read without following links or opening special files. Reject every include
     // section before Git can open an included FIFO, device or external config.
     for name in ["config", "config.worktree"] {
@@ -1273,5 +1782,201 @@ mod scratch_tests {
             }
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use std::fs;
+
+    struct Tree(PathBuf);
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn fixture() -> (Tree, TargetScope) {
+        let dir = crate::platform::temp_root()
+            .unwrap()
+            .join(crate::platform::random_nonce().unwrap());
+        fs::create_dir_all(dir.join("src/private")).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
+        fs::write(dir.join("src/private/secret"), "canary").unwrap();
+        fs::write(dir.join("src/public"), "visible").unwrap();
+        let mut spec = TargetScope::whole(&dir).unwrap();
+        spec.include = vec![Rule::Path { path: "src".into() }];
+        spec.exclude = vec![Rule::Path {
+            path: "src/private".into(),
+        }];
+        (Tree(dir), spec)
+    }
+
+    #[test]
+    fn web_route_names_are_literal_components() {
+        let (tree, mut spec) = fixture();
+        fs::create_dir_all(tree.0.join("app/[id]/{detail}")).unwrap();
+        fs::create_dir_all(tree.0.join("app/i")).unwrap();
+        spec.include = vec![Rule::Path {
+            path: "app/[id]".into(),
+        }];
+        spec.exclude = vec![Rule::Path {
+            path: "app/[id]/{detail}".into(),
+        }];
+        let scope = Scope::pin(&tree.0, spec).unwrap();
+        scope.require("app/[id]").unwrap();
+        assert!(scope.require("app/i").is_err());
+        assert!(scope.require("app/[id]/{detail}").is_err());
+    }
+
+    #[test]
+    fn literal_rules_pin_kind_spelling_and_components() {
+        let (tree, spec) = fixture();
+        let root = &tree.0;
+        let scope = Scope::pin(root, spec.clone()).unwrap();
+        assert_eq!(scope.read("src/public").unwrap(), b"visible");
+        for bad in [
+            "src/private",
+            "src/private/secret",
+            "src2/public",
+            "/src",
+            "src/../src",
+            "src//public",
+            "src/./public",
+            "src\\public",
+            "src/public:alt",
+            "src/\0",
+            "src/\n",
+        ] {
+            assert!(scope.require(bad).is_err(), "{bad:?}");
+        }
+        for bad in [
+            "src/*",
+            "src/../src",
+            "src\\private",
+            "src//private",
+            "src/./private",
+            "src/Private",
+            "src/public",
+            "missing",
+            "/src",
+            "src/private/",
+        ] {
+            let mut s = spec.clone();
+            s.exclude = vec![Rule::Path { path: bad.into() }];
+            assert!(Scope::pin(root, s).is_err(), "{bad:?}");
+        }
+        let mut bad = spec.clone();
+        bad.include.push(bad.include[0].clone());
+        assert!(Scope::pin(root, bad.clone()).is_err());
+        bad.include.clear();
+        assert!(Scope::pin(root, bad).is_err());
+        let mut bad = spec.clone();
+        bad.exclude.push(Rule::Repo {});
+        assert!(Scope::pin(root, bad).is_err());
+        fs::remove_dir_all(root.join("src/private")).unwrap();
+        assert!(Scope::pin(root, spec.clone()).is_err());
+        let reopened = Scope::open(root, spec, true, false).unwrap();
+        assert!(reopened.draft("src/private/new").is_err());
+        assert!(reopened.draft("src/public").is_err());
+        assert!(reopened.draft("tests/new").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_require_an_admitted_physical_destination() {
+        use std::os::unix::fs::symlink;
+        let (tree, mut spec) = fixture();
+        let (other, _) = fixture();
+        let src = tree.0.join("src");
+        symlink(other.0.join("src"), src.join("away")).unwrap();
+        symlink(other.0.join("src/public"), src.join("absolute")).unwrap();
+        symlink("away/public", src.join("chained")).unwrap();
+        symlink("absent", src.join("dangling")).unwrap();
+        symlink("private/secret", src.join("hidden")).unwrap();
+        symlink("private", src.join("alias")).unwrap();
+        symlink("public", src.join("local")).unwrap();
+        symlink(
+            format!(
+                "../../{}/src/public",
+                other.0.file_name().unwrap().to_str().unwrap()
+            ),
+            src.join("relative"),
+        )
+        .unwrap();
+        let scope = Scope::open(&tree.0, spec.clone(), false, true).unwrap();
+        assert_eq!(scope.read("src/local").unwrap(), b"visible");
+        for name in [
+            "away",
+            "absolute",
+            "relative",
+            "chained",
+            "dangling",
+            "hidden",
+            "alias",
+            "alias/secret",
+            "away/public",
+        ] {
+            let p = format!("src/{name}");
+            assert!(scope.hash(&p).is_err(), "{p}");
+            assert!(scope.read(&p).is_err(), "{p}");
+            let err = scope.check_link(Path::new(&p)).unwrap_err();
+            assert!(err.contains(&p) && err.contains("exclude"));
+        }
+        let err = crate::proof_inputs::scoped_manifest(&scope, None).unwrap_err();
+        assert!(err.contains("exclude"), "{err}");
+        spec.exclude.push(Rule::File {
+            path: "src/away/public".into(),
+        });
+        assert!(Scope::pin(&tree.0, spec.clone()).is_err());
+        spec.exclude.pop();
+        spec.exclude.push(Rule::File {
+            path: "src/dangling".into(),
+        });
+        Scope::pin(&tree.0, spec.clone()).unwrap();
+        spec.include.push(Rule::File {
+            path: "src/local".into(),
+        });
+        assert!(Scope::pin(&tree.0, spec).is_err());
+    }
+
+    #[test]
+    fn git_rules_require_standalone_metadata_and_explicit_narrow_access() {
+        let (tree, mut spec) = fixture();
+        let root = &tree.0;
+        spec.target.kind = TargetKind::GitRepo;
+        spec.include = vec![Rule::Repo {}];
+        let git = root.join(".git");
+        fs::write(&git, "gitdir: elsewhere").unwrap();
+        assert!(Scope::pin(root, spec.clone()).is_err());
+        fs::remove_file(&git).unwrap();
+        fs::create_dir(&git).unwrap();
+        fs::write(git.join("commondir"), "elsewhere").unwrap();
+        assert!(Scope::pin(root, spec.clone()).is_err());
+        fs::remove_file(git.join("commondir")).unwrap();
+        fs::write(git.join("HEAD"), "head").unwrap();
+        fs::write(git.join("config"), "config").unwrap();
+        fs::create_dir(root.join("src/.git")).unwrap();
+        fs::write(root.join("src/.git/object"), "hidden").unwrap();
+        assert_eq!(
+            Scope::whole(root).unwrap().read("src/.git/object").unwrap(),
+            b"hidden"
+        );
+        let scope = Scope::pin(root, spec.clone()).unwrap();
+        assert!(!scope.visits(Path::new(".git")));
+        assert!(scope.read(".git/HEAD").is_err());
+        assert_eq!(scope.list("src").unwrap(), ["src/public"]);
+        assert!(scope.read("src/.git/object").is_err());
+        spec.include.push(Rule::Path {
+            path: "src/.git".into(),
+        });
+        spec.include.push(Rule::File {
+            path: ".git/HEAD".into(),
+        });
+        let scope = Scope::pin(root, spec).unwrap();
+        assert!(scope.visits(Path::new(".git")));
+        assert_eq!(scope.read(".git/HEAD").unwrap(), b"head");
+        assert_eq!(scope.read("src/.git/object").unwrap(), b"hidden");
+        assert!(scope.read(".git/config").is_err());
     }
 }

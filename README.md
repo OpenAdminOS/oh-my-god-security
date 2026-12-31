@@ -61,6 +61,11 @@ The binary is deterministic by default. Only `omgs orchestrate --provider` can r
 or hosted service. Your chosen agent still sends code context to its configured
 provider unless it runs locally.
 
+Use `--scope FILE` with `audit init` or `review` to restrict the target before inventory.
+The [version 2 execution agreement](skill/EXECUTION-CONTRACT.md) must match that scope.
+The default covers the whole target. Linked fixes inherit the same rules. Use
+`omgs scope list --run DIR --path .`, `scope read` and `scope hash` for scoped access.
+
 Network use is specific: `review` and `batch init` use `git clone` over HTTPS;
 `update-check` makes one Git protocol request to GitHub when invoked, using
 `git ls-remote --tags` (or to the `OMGS_UPDATE_REMOTE` mirror). It uses no stored

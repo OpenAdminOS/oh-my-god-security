@@ -7,9 +7,11 @@
 mod preflight;
 mod sensors;
 pub use preflight::{windows_build_report, windows_policy, windows_probe};
+pub(crate) use sensors::run_scoped_sensor;
 pub use sensors::{run_sensor, SensorRequest};
 
 use crate::platform::mxc_path;
+use crate::policy::Scope;
 use crate::{platform, sha256, supervise};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -880,14 +882,17 @@ impl PathSummary {
 }
 
 fn copy_tree_with_gaps(src: &Path, dst: &Path) -> Result<Vec<String>, String> {
+    copy_scoped(&Scope::whole(src)?, dst)
+}
+fn copy_scoped(scope: &Scope, dst: &Path) -> Result<Vec<String>, String> {
     let mut gaps = Vec::new();
     let mut special_paths = PathSummary::default();
     let mut links = 0;
     let mut outside_links = 0;
-    let root = std::fs::canonicalize(src).map_err(|e| e.to_string())?;
+    let root = scope.root();
     inspect_target(
-        &root,
-        &root,
+        scope,
+        root,
         &mut special_paths,
         &mut links,
         &mut outside_links,
@@ -916,26 +921,34 @@ fn copy_tree_with_gaps(src: &Path, dst: &Path) -> Result<Vec<String>, String> {
     crate::proof_inputs::check_staging()?;
     std::fs::create_dir_all(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
     set_input_permissions(dst, root_mode())?;
-    let roots = (root, dst.to_path_buf());
-    copy_recursive(&roots.0, dst, &roots, None, &mut 0)?;
+    copy_recursive(root, dst, scope, None, &mut 0)?;
     set_input_permissions(dst, root_mode())?;
-    record_live_links(&roots.0, dst, dst, &mut PathSummary::default(), &mut gaps)?;
+    record_live_links(root, dst, dst, &mut PathSummary::default(), &mut gaps)?;
     Ok(gaps)
 }
 
-// Explicit selections omit everything else from the sandbox. Always include root
-// Git metadata. Refuse links in scoped inputs, including ancestor components.
+// Selections can narrow the scope further. They cannot grant Git access.
+#[cfg(test)]
 pub(crate) fn copy_selected(
     root: &Path,
     dst: &Path,
     selection: &crate::proof_inputs::Selection,
 ) -> Result<Vec<String>, String> {
+    copy_selection(&Scope::whole(root)?, dst, selection)
+}
+fn copy_selection(
+    scope: &Scope,
+    dst: &Path,
+    selection: &crate::proof_inputs::Selection,
+) -> Result<Vec<String>, String> {
+    let root = scope.root();
     selection.validate()?;
-    crate::proof_inputs::verify_selection(root, selection)?;
+    crate::proof_inputs::verify_scoped(scope, selection)?;
     std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
     set_input_permissions(dst, root_mode())?;
     let mut paths = selection.paths.clone();
-    if root.join(".git").try_exists().map_err(|e| e.to_string())?
+    if scope.visits(Path::new(".git"))
+        && root.join(".git").try_exists().map_err(|e| e.to_string())?
         && !paths.iter().any(|p| p == ".git")
     {
         paths.retain(|p| !p.starts_with(".git/"));
@@ -961,7 +974,7 @@ pub(crate) fn copy_selected(
             let mut links = 0;
             let mut outside = 0;
             inspect_target(
-                root,
+                scope,
                 &from,
                 &mut specials,
                 &mut links,
@@ -981,13 +994,7 @@ pub(crate) fn copy_selected(
     }
     // One sorted traversal also creates shared ancestors in a fixed order.
     let selection = crate::proof_inputs::Selection { version: 1, paths };
-    copy_recursive(
-        root,
-        dst,
-        &(root.to_path_buf(), dst.to_path_buf()),
-        Some(&selection),
-        &mut 0,
-    )?;
+    copy_recursive(root, dst, scope, Some(&selection), &mut 0)?;
     crate::proof_inputs::verify_selection(dst, &selection)?;
     set_input_permissions(dst, root_mode())?;
     let mut gaps: Vec<_> = specials
@@ -1038,19 +1045,23 @@ fn set_input_permissions(path: &Path, mode: u32) -> Result<(), String> {
 }
 
 fn inspect_target(
-    root: &Path,
+    scope: &Scope,
     dir: &Path,
     specials: &mut PathSummary,
     links: &mut usize,
     outside_links: &mut usize,
     count: &mut usize,
 ) -> Result<(), String> {
-    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+    let root = scope.root();
+    for entry in scope.directory(dir)? {
         crate::proof_inputs::check_staging()?;
         let entry = entry.map_err(|e| e.to_string())?;
         crate::proof_inputs::admit_entry(count)?;
         let path = entry.path();
         let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
+        if !scope.visits(relative) {
+            continue;
+        }
         let name = relative
             .to_str()
             .ok_or("execution input paths must be UTF-8")?
@@ -1058,15 +1069,15 @@ fn inspect_target(
         crate::proof_inputs::safe_path(&name)?;
         let meta = std::fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
         if platform::is_link(&meta) {
-            crate::proof_inputs::admit_link(&entry.path())?;
             *links += 1;
-            if !std::fs::canonicalize(entry.path()).is_ok_and(|p| p.starts_with(root)) {
+            if !scope.check_link(relative)? {
                 *outside_links += 1;
             }
+            crate::proof_inputs::admit_link(&entry.path())?;
             continue;
         }
         if meta.is_dir() {
-            inspect_target(root, &entry.path(), specials, links, outside_links, count)?;
+            inspect_target(scope, &entry.path(), specials, links, outside_links, count)?;
         } else if platform::contentless(&meta) {
             specials.push(
                 entry
@@ -1127,14 +1138,14 @@ fn record_live_links(
 fn copy_recursive(
     src: &Path,
     dst: &Path,
-    roots: &(PathBuf, PathBuf),
+    scope: &Scope,
     selection: Option<&crate::proof_inputs::Selection>,
     count: &mut usize,
 ) -> Result<(), String> {
-    crate::proof_inputs::children_selected(&roots.0, src, selection, count, |entry, count| {
+    crate::proof_inputs::children_selected(scope, src, selection, count, |entry, count| {
         crate::proof_inputs::check_staging()?;
         let path = entry.path();
-        let rel = path.strip_prefix(&roots.0).map_err(|e| e.to_string())?;
+        let rel = path.strip_prefix(scope.root()).map_err(|e| e.to_string())?;
         let name = rel
             .to_str()
             .ok_or("execution input paths must be UTF-8")?
@@ -1147,16 +1158,17 @@ fn copy_recursive(
                 return Err("scoped inputs cannot contain links".into());
             }
             crate::proof_inputs::admit_link(&path)?;
+            scope.check_link(rel)?;
             copy_link(&path, &to)?;
         } else if meta.is_dir() {
             create_staging_dir(&to).map_err(|e| e.to_string())?;
-            copy_recursive(&path, &to, roots, selection, count)?;
+            copy_recursive(&path, &to, scope, selection, count)?;
             set_input_permissions(&to, crate::proof_inputs::mode(&meta))?;
         } else if meta.is_file() {
-            // stage_file uses create_new and dense writes, with no clone/copy
+            // stage_content uses create_new and dense writes, with no clone/copy
             // operation that could retain xattrs, ACLs, flags or sparse holes.
             if crate::proof_inputs::canonical_git_index(rel) {
-                let bytes = crate::proof_inputs::read_index(&path)?;
+                let bytes = crate::proof_inputs::read_index(scope.file(rel)?)?;
                 let bytes = crate::proof_inputs::normalize_index(&bytes)?;
                 stage_content(
                     dst,
@@ -1169,13 +1181,14 @@ fn copy_recursive(
                 )
                 .map_err(|e| e.to_string())?;
             } else {
-                stage_file(
+                stage_content(
                     dst,
                     entry
                         .file_name()
                         .to_str()
                         .ok_or("execution input paths must be UTF-8")?,
-                    &path,
+                    scope.file(rel)?,
+                    meta.permissions(),
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -1358,6 +1371,18 @@ pub(crate) fn preflight_harness(workspace: &Path, paths: &[&str]) -> Result<(), 
     crate::proof_inputs::check_paths(workspace, paths, true)
 }
 
+// System paths supplied by the backend are readable even when absent
+// from the explicit toolchain and browser grants.
+fn overlaps_system(target: &Path) -> bool {
+    #[cfg(windows)]
+    let roots = vec![PathBuf::from(
+        std::env::var_os("SYSTEMROOT").unwrap_or_else(|| r"C:\Windows".into()),
+    )];
+    #[cfg(unix)]
+    let roots = ["/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc", "/System"].map(PathBuf::from);
+    overlapping_root(target, &roots).is_some()
+}
+
 /// A readable root that contains, or is contained in, the run directory.
 fn overlapping_root<'a>(run_dir: &Path, readonly: &'a [PathBuf]) -> Option<&'a PathBuf> {
     let normalize = |p: &Path| {
@@ -1408,6 +1433,7 @@ thread_local! {
     static STAGING_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
 fn stage_workspace(
     req: &ProveRequest,
     workspace: &Path,
@@ -1415,31 +1441,67 @@ fn stage_workspace(
     readonly: &[PathBuf],
     nonce: &str,
 ) -> Result<StagedWorkspace, String> {
+    let scope = Scope::proof(&Default::default(), req.target.as_deref())?;
+    stage_scoped(req, workspace, scratch, readonly, nonce, scope.as_ref())
+}
+
+fn stage_scoped(
+    req: &ProveRequest,
+    workspace: &Path,
+    scratch: &Path,
+    readonly: &[PathBuf],
+    nonce: &str,
+    scope: Option<&Scope>,
+) -> Result<StagedWorkspace, String> {
     let _staging = crate::proof_inputs::StagingGuard::begin();
     let mut gaps = Vec::new();
     let mut source_before = None;
     let mut stamps_before = None;
-    if let Some(target) = &req.target {
-        let target = std::fs::canonicalize(target).map_err(|e| format!("target: {e}"))?;
-        if !target.is_dir() {
-            return Err(format!("target {} is not a directory", target.display()));
+    if let Some(scope) = scope {
+        let target = scope.root();
+        if scope.contracted()
+            && (overlaps_system(target)
+                || overlapping_root(target, readonly).is_some()
+                || overlapping_root(target, &[workspace.into(), scratch.into()]).is_some())
+        {
+            return Err("readable sandbox root overlaps contracted target".into());
         }
-        if workspace.starts_with(&target) {
+        if let Some(test) = &req.test {
+            if req.stage.is_none() && req.harness.is_empty() {
+                scope.require(test)?
+            }
+        }
+        if workspace.starts_with(target) {
             return Err("the proof directory must be outside the target tree".into());
         }
-        if target.join(".git").is_file()
-            || std::fs::symlink_metadata(target.join(".git")).is_ok_and(|m| platform::is_link(&m))
+        if scope.visits(Path::new(".git"))
+            && std::fs::symlink_metadata(target.join(".git"))
+                .is_ok_and(|m| m.is_file() || platform::is_link(&m))
         {
             return Err(
                 "external Git directories are not execution inputs; use a standalone checkout"
                     .into(),
             );
         }
+        if scope.contracted() && req.inputs.is_some() {
+            // A selection cannot hide a prohibited link elsewhere in scope.
+            inspect_target(
+                scope,
+                target,
+                &mut PathSummary::default(),
+                &mut 0,
+                &mut 0,
+                &mut 0,
+            )?;
+        }
         stamps_before = Some(crate::proof_inputs::source_stamps(
-            &target,
+            scope,
             req.inputs.as_ref(),
         )?);
-        source_before = Some(crate::proof_inputs::manifest(&target, req.inputs.clone())?);
+        source_before = Some(crate::proof_inputs::scoped_manifest(
+            scope,
+            req.inputs.clone(),
+        )?);
         crate::out::err(&format!(
             "proof inputs: copy started ({})",
             if req.inputs.is_some() {
@@ -1450,9 +1512,15 @@ fn stage_workspace(
         ));
         let started = std::time::Instant::now();
         gaps = match &req.inputs {
-            Some(selection) => copy_selected(&target, workspace, selection)?,
-            None => copy_tree_with_gaps(&target, workspace)?,
+            Some(selection) => copy_selection(scope, workspace, selection)?,
+            None => copy_scoped(scope, workspace)?,
         };
+        if !scope.spec().whole_repo() {
+            gaps.push(
+                "target scope omits root and nested .git metadata except explicitly included paths"
+                    .into(),
+            )
+        }
         #[cfg(test)]
         STAGING_HOOK.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {
@@ -1471,9 +1539,11 @@ fn stage_workspace(
         harness_paths.push(path);
     }
     preflight_harness(workspace, &harness_paths)?;
-    if let Some(target) = &req.target {
-        // Selections must not let a harness impersonate omitted target files.
-        preflight_harness(target, &harness_paths)?;
+    if let Some(scope) = scope {
+        for path in &harness_paths {
+            scope.draft(path)?;
+        }
+        crate::proof_inputs::check_paths_in(Some(scope), scope.root(), &harness_paths, true)?;
     }
     crate::out::err("proof inputs: hash started");
     let started = std::time::Instant::now();
@@ -1497,10 +1567,10 @@ fn stage_workspace(
         manifest.as_ref().map(|m| m.count).unwrap_or(0),
         started.elapsed().as_millis()
     ));
-    if let Some(target) = &req.target {
-        let source_after = crate::proof_inputs::manifest(target, req.inputs.clone())
+    if let Some(scope) = scope {
+        let source_after = crate::proof_inputs::scoped_manifest(scope, req.inputs.clone())
             .map_err(|e| format!("target changed during staging: {e}"))?;
-        let stamps_after = crate::proof_inputs::source_stamps(target, req.inputs.as_ref())
+        let stamps_after = crate::proof_inputs::source_stamps(scope, req.inputs.as_ref())
             .map_err(|e| format!("target changed during staging: {e}"))?;
         if stamps_before != Some(stamps_after)
             || source_before.as_ref() != Some(&source_after)
@@ -1705,6 +1775,14 @@ pub fn prove_admitted(
     };
     let os = std::env::consts::OS;
     let blocked = |reason: String| ProveOutcome::Blocked { reason };
+    let scope = match admission {
+        Some(a) if a.scope.as_ref().map(Scope::target) == req.target.as_deref() => a.scope.clone(),
+        Some(_) => return blocked("proof target differs from admission".into()),
+        None => match Scope::proof(&Default::default(), req.target.as_deref()) {
+            Ok(scope) => scope,
+            Err(e) => return blocked(e),
+        },
+    };
     let (list_parents, probe_fallback, mut notes, windows_gaps) = if os == "windows" {
         match preflight::windows_policy(windows_probe(&located.path)) {
             Ok(policy) => policy,
@@ -1818,7 +1896,7 @@ pub fn prove_admitted(
         manifest: input_manifest,
         rust,
         gaps: mut extra_gaps,
-    } = match stage_workspace(req, &workspace, &scratch, &readonly, &nonce) {
+    } = match stage_scoped(req, &workspace, &scratch, &readonly, &nonce, scope.as_ref()) {
         Ok(staged) => staged,
         Err(reason) => return blocked(reason),
     };
@@ -1877,14 +1955,16 @@ pub fn prove_admitted(
         tasks: Some(512),
         output_cap_bytes: 256 * 1024,
     };
-    for path in std::iter::once(located.path.clone()).chain(
-        req.test
-            .as_ref()
-            .and_then(|test| req.target.as_ref().map(|target| target.join(test))),
-    ) {
-        if std::fs::symlink_metadata(&path).is_ok_and(|m| platform::is_link(&m)) {
-            extra_gaps.push(platform::describe_path(&path));
-        }
+    if std::fs::symlink_metadata(&located.path).is_ok_and(|m| platform::is_link(&m)) {
+        extra_gaps.push(platform::describe_path(&located.path));
+    }
+    if let Some(description) = req
+        .test
+        .as_ref()
+        .filter(|_| req.stage.is_none() && req.harness.is_empty())
+        .and_then(|test| scope.as_ref()?.link_description(test))
+    {
+        extra_gaps.push(description);
     }
     let (config_text, mut run) = loop {
         let config = mxc_config(&input);
@@ -1961,7 +2041,14 @@ pub fn prove_admitted(
                 manifest: _,
                 rust,
                 gaps: retry_gaps,
-            } = match stage_workspace(req, &workspace, &scratch, &input.readonly, &nonce) {
+            } = match stage_scoped(
+                req,
+                &workspace,
+                &scratch,
+                &input.readonly,
+                &nonce,
+                scope.as_ref(),
+            ) {
                 Ok(staged) => staged,
                 Err(reason) => return blocked(reason),
             };
@@ -2012,6 +2099,9 @@ pub fn prove_admitted(
             .push("named proof test readability was not established inside the sandbox".into());
     }
     let (mut enforced, mut gaps) = declared_controls(os, req.tier);
+    if let Some(scope) = scope.as_ref().filter(|s| s.contracted()) {
+        enforced.push(scope.spec().control())
+    }
     if let Some(gap) = serde_json::from_str(&config_text)
         .ok()
         .as_ref()
@@ -2806,14 +2896,9 @@ mod tests {
         let capped = d.join("capped");
         std::fs::create_dir(&capped).unwrap();
         let mut count = crate::proof_inputs::MAX_ENTRIES - 1;
-        let error = copy_recursive(
-            &src,
-            &capped,
-            &(src.clone(), capped.clone()),
-            Some(&selection),
-            &mut count,
-        )
-        .unwrap_err();
+        let scope = Scope::whole(&src).unwrap();
+        let error = copy_recursive(scope.root(), &capped, &scope, Some(&selection), &mut count)
+            .unwrap_err();
         assert!(error.contains("exceeds"));
         assert_eq!(count, crate::proof_inputs::MAX_ENTRIES);
         assert_eq!(std::fs::read_dir(&capped).unwrap().count(), 0);

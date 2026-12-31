@@ -1,6 +1,6 @@
 //! Stack inventory grouped by nearest project marker. Native paths are used
 //! for reads; display paths are never converted back into filesystem paths.
-use crate::paths::{classify_file, display, safe_relative, Class};
+use crate::paths::{display, safe_relative, Class};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -14,13 +14,19 @@ pub struct Project {
 }
 
 pub fn detect(target: &Path, paths: &[PathBuf]) -> Vec<Project> {
+    crate::policy::Scope::whole(target)
+        .map(|scope| detect_scoped(&scope, paths))
+        .unwrap_or_default()
+}
+pub fn detect_scoped(scope: &crate::policy::Scope, paths: &[PathBuf]) -> Vec<Project> {
     let eligible: Vec<_> = paths
         .iter()
         .take(INVENTORY_LIMIT)
         .filter(|p| {
             safe_relative(p)
+                && scope.permits(p)
                 && !matches!(
-                    classify_file(target, p),
+                    scope.classify(p),
                     Class::Vendored | Class::Docs | Class::Test | Class::Asset
                 )
         })
@@ -31,7 +37,8 @@ pub fn detect(target: &Path, paths: &[PathBuf]) -> Vec<Project> {
         let parent = path.parent().unwrap_or(Path::new("")).to_path_buf();
         let file = path.file_name().unwrap().to_string_lossy();
         let extension = file == "manifest.json"
-            && crate::platform::read_bounded_in(target, path, 1 << 20)
+            && scope
+                .inventory(path, 1 << 20)
                 .ok()
                 .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
                 .is_some_and(|v| {
@@ -73,7 +80,7 @@ pub fn detect(target: &Path, paths: &[PathBuf]) -> Vec<Project> {
         groups
             .entry(root.to_path_buf())
             .or_default()
-            .push((display(path), classify_file(target, path)));
+            .push((display(path), scope.classify(path)));
     }
     groups
         .into_iter()

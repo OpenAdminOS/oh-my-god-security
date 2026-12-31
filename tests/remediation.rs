@@ -42,6 +42,42 @@ impl Fixture {
     fn read(&self, name: &str) -> Value {
         serde_json::from_slice(&fs::read(self.0.join("run").join(name)).unwrap()).unwrap()
     }
+    // The archived fixtures predate target scopes. Bind their draft proofs to this checkout.
+    #[cfg(unix)]
+    fn bind_target(&self, meta: &mut Value, target: &Path, revision: &str) {
+        let target = target.canonicalize().unwrap();
+        let mut spec = omgs::policy::Scope::whole(&target).unwrap().spec().clone();
+        spec.include = vec![omgs::contract::Rule::Path { path: "app".into() }];
+        meta["target"] = json!(target);
+        meta["source_ref"] = json!(revision);
+        meta["target_scope"] = json!(spec);
+        let scope = omgs::policy::Scope::pin(&target, spec).unwrap();
+        let manifest = omgs::proof_inputs::scoped_manifest(&scope, None).unwrap();
+        let digest = manifest.digest().unwrap();
+        let spec = meta["target_scope"].to_string();
+        let control = format!(
+            "structured target scope enforced (SHA-256 {}) {spec}",
+            omgs::sha256::digest(spec.as_bytes())
+        );
+        let run = self.0.join("run");
+        for n in [1, 2] {
+            let path = format!("proofs/{n}.json");
+            let mut proof = self.read(&path);
+            proof["target"] = json!(target);
+            proof["target_head"] = json!((revision != "working tree").then_some(revision));
+            proof["target_sha256"] = json!(digest);
+            proof["execution_inputs"] =
+                json!({"version":omgs::proof_inputs::VERSION,"sha256":digest});
+            proof["enforced"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(control));
+            manifest
+                .write_to(&run.join(format!("proofs/{n}/input-manifest.json")))
+                .unwrap();
+            omgs::runmeta::write_atomic(&run.join(path), &proof.to_string()).unwrap();
+        }
+    }
     #[cfg(unix)]
     fn clean(&self) {
         for entry in fs::read_dir(self.0.join("run")).unwrap().flatten() {
@@ -290,7 +326,7 @@ wait"#,
 fn admission_precedes_dispatch() {
     let f = Fixture::new();
     let run = f.0.join("run");
-    let original = f.read("run-metadata.json");
+    let mut original = f.read("run-metadata.json");
     let invoke = || {
         f.cmd()
             .env("HOME", &f.0)
@@ -307,8 +343,12 @@ fn admission_precedes_dispatch() {
     assert!(!invoke().status.success());
     assert_eq!(f.read("run-metadata.json"), original);
     f.fake("claude", r#"echo '{"result":"{\"summary\":\"done\"}"}'"#);
-    let contract = json!({"version":1,"source_ref":"abc","scope":["app"],"exclusions":[],
-        "roles":{"guard":{"provider":"ollama","model":"example","location":"local"}},
+    let target = f.0.join("repo");
+    fs::create_dir_all(target.join("app")).unwrap();
+    f.bind_target(&mut original, &target, "working tree");
+    let role = json!({"provider":"ollama","model":"example","location":"local"});
+    let contract = json!({"version":2,"source_ref":"working tree","scope":original["target_scope"],
+        "roles":{"guard":role,"hunter":role,"verifier":role,"evaluator":role},
         "verification":"sandbox_tests","retention":"reports_only","pilot_call_limit":3,"accepted_by":"owner"});
     for (key, value, reason) in [
         (
@@ -360,9 +400,9 @@ fn locked_proposal_checks_head_before_charging() {
     let revision = "a".repeat(40);
     let role = json!({"provider":"codex","model":"example","location":"hosted"});
     let mut meta = f.read("run-metadata.json");
-    meta["source_ref"] = json!(revision);
+    f.bind_target(&mut meta, &target, &revision);
     meta["contract_required"] = json!(true);
-    meta["execution_contract"] = json!({"version":1,"source_ref":revision,"scope":["app"],"exclusions":[],
+    meta["execution_contract"] = json!({"version":2,"source_ref":revision,"scope":meta["target_scope"],
         "roles":{"guard":role,"hunter":role,"verifier":role,"evaluator":role},
         "verification":"sandbox_tests","retention":"reports_only","pilot_call_limit":3,"accepted_by":"owner"});
     meta["readiness"] = json!({"source_ref":revision,"checks":{}});
