@@ -40,8 +40,10 @@ Manifest edits are checked even for explicitly allowed paths. Only version
 ranges in npm and Composer dependency fields, Cargo dependency assignments
 without source overrides and versioned requirements are eligible. npm and Cargo
 lockfiles must retain the same source set, even when removing the final
-package from a registry. npm checks every locked package, including workspace and
-bundled dependencies. Registry bumps need a new integrity hash and a tarball URL
+package from a registry. npm checks every locked package, including workspace
+dependencies. npm lockfiles with bundled dependencies or packages shipping
+their own shrinkwrap always require manual review.
+Registry bumps need a new integrity hash and a tarball URL
 matching the full package name and version. Existing integrity-only entries may
 stay integrity-only. Both npm trees must agree on package versions. Workspace
 directories allow only dependency range changes.

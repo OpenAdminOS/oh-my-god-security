@@ -258,6 +258,12 @@ fn npm_entries(root: &Value) -> Option<(BTreeSet<String>, Entries<'_>)> {
         stack.extend(tree.as_object()?.iter().map(|(k, v)| (true, k.clone(), v)));
     }
     while let Some((flat, path, v)) = stack.pop() {
+        let flags = "bundled inBundle hasShrinkwrap bundleDependencies bundledDependencies";
+        for k in flags.split_whitespace() {
+            if v.get(k).is_some_and(|flag| *flag != false) {
+                return None;
+            }
+        }
         if let Some(url) = v["resolved"].as_str() {
             sources.insert(origin(url));
         }
@@ -339,18 +345,14 @@ fn npm_pinned(x: &Value, y: &Value) -> Option<bool> {
         }
         let same = |k: &str| a.get(k) == v.get(k);
         if !a.is_null() {
-            for k in ["name", "link", "bundled", "inBundle"] {
-                same(k).then_some(())?;
-            }
+            (same("name") && same("link")).then_some(())?;
             if same("version") {
                 (same("resolved") && same("integrity")).then_some(())?;
                 continue;
             }
         }
         (v.get("name").is_none() || v["name"] == name).then_some(())?;
-        for k in ["link", "bundled", "inBundle"] {
-            (v.get(k).is_none() || v[k] == false).then_some(())?;
-        }
+        (v.get("link").is_none() || v["link"] == false).then_some(())?;
         let ver = v["version"].as_str().filter(|s| version(s))?;
         (integrity(v["integrity"].as_str()?) && !same("integrity")).then_some(())?;
         if a["integrity"].is_string() && a.get("resolved").is_none() && v.get("resolved").is_none()

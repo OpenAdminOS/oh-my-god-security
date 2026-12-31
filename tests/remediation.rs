@@ -1358,6 +1358,72 @@ fn dependency_sources_are_pinned() {
     let unhashed = updated.split_once("\nchecksum").unwrap().0;
     let pip = "a==1 --hash=sha256:abc";
     let mut failures = vec![];
+    let mut cases = vec![];
+    let mut check_lock = |old: &serde_json::Value, new: &serde_json::Value, ok| {
+        cases.push((old.to_string(), new.to_string(), ok));
+    };
+    for version in 1..=3 {
+        for shrink in [false, true] {
+            if version == 1 && shrink {
+                continue;
+            }
+            let mut parent = entry("p", "2.0.0", "I");
+            if shrink {
+                parent["hasShrinkwrap"] = json!(true);
+            }
+            let child = if shrink {
+                a.clone()
+            } else if version == 1 {
+                json!({"version":"1.2.5","bundled":true})
+            } else {
+                json!({"version":"1.2.5","inBundle":true})
+            };
+            let tree = |nested: Option<&serde_json::Value>, replace: bool| {
+                let mut doc = json!({"lockfileVersion":version});
+                if version != 1 {
+                    doc["packages"]["node_modules/p"] = parent.clone();
+                    if let Some(c) = nested {
+                        doc["packages"]["node_modules/p/node_modules/a"] = c.clone();
+                    }
+                    if replace {
+                        doc["packages"]["node_modules/a"] = b.clone();
+                    }
+                }
+                if version != 3 {
+                    doc["dependencies"]["p"] = parent.clone();
+                    if let Some(c) = nested {
+                        doc["dependencies"]["p"]["dependencies"]["a"] = c.clone();
+                    }
+                    if replace {
+                        doc["dependencies"]["a"] = b.clone();
+                    }
+                }
+                doc
+            };
+            let old = tree(Some(&child), false);
+            check_lock(&old, &tree(None, false), false);
+            check_lock(&old, &tree(None, true), false);
+            if shrink {
+                check_lock(&old, &tree(Some(&b), false), false);
+            }
+        }
+    }
+    for key in ["bundleDependencies", "bundledDependencies", "hasShrinkwrap"] {
+        let marked = |item: &serde_json::Value, flag: serde_json::Value| {
+            let mut doc = json!({"packages":{"node_modules/a":item}});
+            doc["packages"]["node_modules/a"][key] = flag;
+            doc
+        };
+        let flag = if key == "hasShrinkwrap" {
+            json!(true)
+        } else {
+            json!(["child"])
+        };
+        let candidate = marked(&b, flag);
+        check_lock(&json!({"packages":{"node_modules/a":a}}), &candidate, false);
+        check_lock(&candidate, &marked(&a, json!(false)), false);
+        check_lock(&marked(&a, json!(false)), &marked(&b, json!(false)), true);
+    }
     for (name, old, new, ok) in [
         ("requirements-dev.txt", "a==1", index, false),
         ("dev-requirements.txt", "a==1", index, false),
@@ -1446,7 +1512,13 @@ fn dependency_sources_are_pinned() {
         (req, "a", "--find-links vendor", false),
         (req, "a", hashed, true),
         ("composer.json", "{}", duplicate, false),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        cases
+            .iter()
+            .map(|(old, new, ok)| (lock, old.as_str(), new.as_str(), *ok)),
+    ) {
         let render = |s: &str| match name {
             _ if s.starts_with("[[") || (name != npm && s.starts_with('{')) => s.into(),
             "package.json" if s == "{}" => json!({"repository":repo}).to_string(),
