@@ -221,6 +221,20 @@ impl View {
             )?,
             ..Default::default()
         };
+        if let Some(rows) = saved
+            .get("provider_refusals")
+            .and_then(serde_json::Value::as_array)
+        {
+            for r in rows {
+                meta.review_limits.push(format!(
+                    "Unfinished work: provider refusal for {} by {} ({}) at {}. Review manually.",
+                    r["fingerprint"].as_str().unwrap_or("summary"),
+                    r["provider"].as_str().unwrap(),
+                    r["model"].as_str().unwrap_or("default"),
+                    crate::runmeta::timestamp(r["time"].as_u64().unwrap().saturating_mul(1000))
+                ));
+            }
+        }
         meta.review_limits.extend(crate::contract::gaps(&saved)?);
         meta.review_limits
             .extend(crate::model::validate_drafts(&raw));
@@ -432,7 +446,16 @@ pub(crate) fn completion_state(file: &FindingsFile, meta: &ReportMeta) -> Option
         .filter(|s| s.starts_with("deferred:"))
         .count();
     if blocked_units > 0 || deferred_units > 0 {
-        return Some(format!("Incomplete coverage: {blocked_units} blocked unit(s), {deferred_units} deferred unit(s). Verification and pending work still require review."));
+        let mut state = format!("Incomplete coverage: {blocked_units} blocked unit(s), {deferred_units} deferred unit(s). Verification and pending work still require review.");
+        for refusal in meta
+            .review_limits
+            .iter()
+            .filter(|s| s.starts_with("Unfinished work: provider refusal"))
+        {
+            state.push(' ');
+            state.push_str(refusal);
+        }
+        return Some(state);
     }
     if unfinished {
         Some(format!("{} review: verification, coverage or pending work remains. {} confirmed finding(s) recorded.{}", if blocked { "Blocked" } else { "Incomplete" }, file.findings.iter().filter(|f| f.verdict == Verdict::Confirmed).count(), if meta.review_limits.is_empty() { String::new() } else { format!(" {}", meta.review_limits.join("; ")) }))

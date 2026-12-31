@@ -95,6 +95,10 @@ lock. The snapshot contains confirmed remediation entries and optional unreviewe
 sensor aggregates. Fixes screen all locations before proof validation and read
 single-link files through the saved scope. `--check-cmd` selects isolated
 verification. A retry includes bounded, best-effort-redacted check output.
+External CLI diagnostics are matched against the last 4096 characters after prompt
+removal. The displayed reason is limited to 500 characters. The supervisor retains
+only a prefix. A failed Codex invocation exceeding 64 KiB is classified as `other`
+and any refusal in that output is not recorded.
 Publication precedes export, apply or draft creation. The CLI rechecks inputs,
 scope and family state before shipping and after terminal confirmation.
 Provider output stays separate. For proposals the guide selector

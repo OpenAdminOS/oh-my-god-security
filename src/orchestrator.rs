@@ -547,10 +547,10 @@ fn enrich(
             None,
         )
     };
-    let raw = req.generate(|n, provider, model| {
-        let text = prompt(n, &data, class)?;
+    let admit = |provider: &str, model: Option<&str>| {
         if snapshot.managed {
             runmeta::update(run, |m| {
+                req.check(m, provider, model)?;
                 snapshot.unchanged(m)?;
                 crate::contract::check_remediation(
                     run,
@@ -565,8 +565,9 @@ fn enrich(
             // A standalone archive has no family or call counter. Never downgrade a managed run.
             runmeta::with_lock(run, || snapshot.archive(run))?;
         }
-        Ok(text)
-    })?;
+        Ok(())
+    };
+    let raw = req.generate(|n| prompt(n, &data, class), admit)?;
     parse(&raw, &files)
 }
 
@@ -735,6 +736,7 @@ fn run_with(args: &[(&str, Option<&str>)], services: fix::Services) -> Result<()
     )?;
     let records = &snapshot.records;
     platform::create_private_tree(out).map_err(|e| e.to_string())?;
+    let state = crate::providers::Outcome::default();
     let result = provider.map(|id| {
         let req = Request {
             id,
@@ -742,6 +744,9 @@ fn run_with(args: &[(&str, Option<&str>)], services: fix::Services) -> Result<()
             consent,
             tokens,
             timeout,
+            state: &state,
+            run: snapshot.managed.then_some(run),
+            fix,
             out,
         };
         enrich(&req, run, &snapshot, fix, pipeline.as_mut())
@@ -782,6 +787,16 @@ fn run_with(args: &[(&str, Option<&str>)], services: fix::Services) -> Result<()
             }
             None => (),
         }
+        if let Some(e) = state.error.borrow().as_ref() {
+            failure = Some(e.clone());
+            report["provider_error"] = json!(e);
+        }
+        if provider.is_some() {
+            report["provider_attempts"] = json!(state.attempts.get());
+            if failure.is_some() {
+                report["provider_error_kind"] = json!(state.kind.get().unwrap_or_default());
+            }
+        }
         stage(
             &mut tx,
             out,
@@ -807,13 +822,8 @@ fn run_with(args: &[(&str, Option<&str>)], services: fix::Services) -> Result<()
         "{} confirmed remediation entries. Wrote orchestration.json and orchestration.md.",
         records.len()
     ));
-    if let Some(e) = failure {
-        return Err(e);
-    }
-    if let Some(p) = pipeline {
-        p.finish(run, &snapshot)?;
-    }
-    Ok(())
+    let finished = pipeline.map_or(Ok(()), |p| p.finish(run, &snapshot));
+    failure.map_or(finished, Err)
 }
 
 #[cfg(test)]
@@ -937,6 +947,9 @@ mod tests {
             consent: false,
             tokens: 1,
             timeout: 1,
+            state: &Default::default(),
+            run: None,
+            fix: None,
             out: &root,
         };
         let result = enrich(

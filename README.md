@@ -147,8 +147,13 @@ Local HTTP uses no proxy or redirect. Check the service configuration because
 loopback alone cannot guarantee how a service handles prompts. Hosted services
 receive confirmed remediation details and, for proposals, selected source excerpts.
 Redaction is best effort. Use external providers only with permission to share
-that material. There is no automatic retry with another provider after generation
-fails. The command records the error alongside deterministic results and exits nonzero.
+that material. For rate limits and temporary outages, the command waits three
+seconds before one retry with the same prompt, provider and model within the
+original timeout. Each dispatch needs budget approval. A policy refusal
+leaves the check open for manual review. Managed runs block repeats for
+that finding or summary with the same provider and model. The command
+never switches providers or models automatically. It records failures
+alongside deterministic results and exits nonzero.
 Managed runs charge one call against the shared budget at dispatch. Locked runs
 require readiness, a passed pilot and an exact guard provider and model match.
 For a hosted guard, supply `--model` explicitly. Standalone archives without run

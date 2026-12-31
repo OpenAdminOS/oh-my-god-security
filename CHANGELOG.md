@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Classify remediation provider errors, record refusals as unfinished work and
+  retry rate limits and outages once after three seconds if time and budget allow.
 - Recognize offline databases downloaded by current and older OSV-Scanner releases.
 - Keep scans running when temporary files disappear during scratch usage checks.
 - Added a reminder to check for Gitleaks 8.23.0 or newer when scans fail

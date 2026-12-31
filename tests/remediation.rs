@@ -307,6 +307,16 @@ wait"#,
             assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
         }
         let r = child.wait_with_output().unwrap();
+        let report = f.read("orchestration.json");
+        assert_eq!(report["provider_attempts"], 1);
+        assert_eq!(
+            report["provider_error_kind"],
+            if interrupt {
+                "interrupted"
+            } else {
+                "timed_out"
+            }
+        );
         assert!(
             !r.status.success()
                 && String::from_utf8_lossy(&r.stderr).contains(if interrupt {
@@ -808,5 +818,151 @@ fn scope_precedes_source_and_dispatch() {
             );
         }
         inspect(&run);
+    }
+}
+#[cfg(unix)]
+#[test]
+fn refusal_history() {
+    let f = Fixture::new();
+    let target = f.0.join("repo");
+    for name in ["a", "unexpected"] {
+        let path = target.join(format!("app/api/{name}/route.ts"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "return value;\n").unwrap();
+    }
+    let fix = |fp: &str| {
+        f.cmd()
+            .env("HOME", &f.0)
+            .args(["--provider", "codex", "--allow-external"])
+            .args(["--fix", fp, "--target"])
+            .arg(&target)
+            .output()
+            .unwrap()
+    };
+    f.fake("codex",r#"echo 'This content was flagged for possible cybersecurity risk. 429 Too Many Requests' >&2
+exit 1"#);
+    let fp = "omgs-d7c7756a1f68ec92";
+    assert!(!fix(fp).status.success());
+    let report = f.read("orchestration.json");
+    assert_eq!(report["provider_error_kind"], "policy_refusal");
+    assert_eq!(report["provider_attempts"], 1);
+    let meta = f.read("run-metadata.json");
+    assert_eq!(meta["provider_refusals"][0]["fingerprint"], fp);
+    f.fake("codex",r#"echo '{"summary":"guard","test_idea":"check","edits":[{"path":"app/api/unexpected/route.ts","old_text":"return value;","new_text":"return checked;"}]}' > message"#);
+    assert!(String::from_utf8_lossy(&fix(fp).stderr).contains("Earlier refusal"));
+    assert_eq!(f.read("run-metadata.json")["agent_calls_used"], 1);
+    let result = fix("omgs-02f3376c7e8b992e");
+    assert!(result.status.success(), "{result:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn temporary_failure() {
+    for cap in [1, 2] {
+        let f = Fixture::new();
+        let mut meta = f.read("run-metadata.json");
+        meta["budget_agent_calls"] = json!(cap);
+        omgs::runmeta::write_atomic(&f.0.join("run/run-metadata.json"), &meta.to_string()).unwrap();
+        f.fake(
+            "claude",
+            r#"if [ ! -f "$HOME/first" ]; then
+/bin/cp "$HOME/prompt-copy" "$HOME/first"
+echo '{"is_error":true,"result":"429 Too Many Requests"}'
+exit 1
+fi
+/usr/bin/cmp "$HOME/first" "$HOME/prompt-copy"
+echo '{"result":"{\"summary\":\"done\"}"}'"#,
+        );
+        let r = f
+            .cmd()
+            .env("HOME", &f.0)
+            .args(["--provider", "claude", "--allow-external"])
+            .output()
+            .unwrap();
+        assert_eq!(r.status.success(), cap == 2, "{r:?}");
+        assert_eq!(f.read("orchestration.json")["provider_attempts"], cap);
+        assert_eq!(f.read("run-metadata.json")["agent_calls_used"], cap);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn structured_refusal() {
+    for (flag, message) in [(true, "429 Too Many Requests"), (false, "")] {
+        let f = Fixture::new();
+        f.fake(
+            "claude",
+            &format!(
+                "echo '{}'",
+                json!({"stop_reason":"refusal","is_error":flag,"result":message})
+            ),
+        );
+        let r = f
+            .cmd()
+            .env("HOME", &f.0)
+            .args(["--provider", "claude", "--allow-external"])
+            .output()
+            .unwrap();
+        assert!(!r.status.success());
+        assert_eq!(
+            f.read("orchestration.json")["provider_error_kind"],
+            "policy_refusal"
+        );
+        let mut meta = f.read("run-metadata.json");
+        assert_eq!(
+            meta["provider_refusals"][0]["reason"],
+            if flag { message } else { "Request refused" }
+        );
+        for bad in [
+            json!(null),
+            json!([{}]),
+            json!([{"time":0,"provider":"claude","model":null,"fingerprint":null,"reason":"x".repeat(501)}]),
+        ] {
+            meta["provider_refusals"] = bad;
+            assert!(omgs::runmeta::check_numeric_fields(meta.as_object().unwrap()).is_err());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn retry_deadline_and_interrupt() {
+    use std::time::{Duration, Instant};
+    for interrupt in [false, true] {
+        let f = Fixture::new();
+        f.fake("codex", "echo '429 Too Many Requests' >&2\nexit 1");
+        let child = f
+            .cmd()
+            .env("HOME", &f.0)
+            .args([
+                "--provider",
+                "codex",
+                "--allow-external",
+                "--timeout-ms",
+                if interrupt { "10000" } else { "2000" },
+            ])
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        if interrupt {
+            while !f.0.join("prompt-copy").exists() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+        }
+        assert!(!child.wait_with_output().unwrap().status.success());
+        assert!(start.elapsed() < Duration::from_secs(3));
+        let report = f.read("orchestration.json");
+        assert_eq!(report["provider_attempts"], 1);
+        assert_eq!(
+            report["provider_error_kind"],
+            if interrupt {
+                "interrupted"
+            } else {
+                "rate_limited"
+            }
+        );
     }
 }
