@@ -857,6 +857,28 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn storage_creation_includes_one_migration_hint() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_root()
+            .unwrap()
+            .join(format!("omgs-storage-{}", random_nonce().unwrap()));
+        create_private_dir_new(&dir).unwrap();
+        let missing = create_private_dir(&dir.join("missing/home")).unwrap_err();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let unsafe_parent = create_private_dir(&dir.join("home")).unwrap_err();
+        std::fs::remove_dir(&dir).unwrap();
+        for error in [missing, unsafe_parent] {
+            let message = error.to_string();
+            assert_eq!(
+                message.matches("README.md#storage-migration").count(),
+                1,
+                "{message}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn writable_metadata_and_lock_modes_are_refused_without_repair() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = crate::platform::temp_root()
@@ -1144,13 +1166,14 @@ pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
     match create_private_dir_new(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => check_private_dir(path),
-        Err(e) => Err(std::io::Error::new(
-            e.kind(),
-            format!(
-                "create storage {}: {e}; see README.md#storage-migration",
-                path.display()
-            ),
-        )),
+        Err(e) => {
+            const HINT: &str = "; see README.md#storage-migration";
+            let mut message = format!("create storage {}: {e}", path.display());
+            if !message.ends_with(HINT) {
+                message.push_str(HINT);
+            }
+            Err(std::io::Error::new(e.kind(), message))
+        }
     }
 }
 
