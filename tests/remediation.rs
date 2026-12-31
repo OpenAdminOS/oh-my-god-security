@@ -856,8 +856,9 @@ fn remote_must_contain_local_head() {
 #[test]
 fn capture_uses_blob_bytes_and_text_diff() {
     let x = Fixture::new("package-lock.json", true);
+    fs::write(x.target.join("package-lock.json"), "{}\n").unwrap();
     fs::write(x.target.join("existing"), b"before\r\n").unwrap();
-    git(&x.target, &["add", "existing"]);
+    git(&x.target, &["add", "existing", "package-lock.json"]);
     fs::write(
         x.target.join(".gitattributes"),
         "existing text eol=lf\npackage-lock.json -diff\n",
@@ -868,10 +869,10 @@ fn capture_uses_blob_bytes_and_text_diff() {
     let mut w = Workspace::new(&x.target, ID).unwrap();
     assert_eq!(fs::read(w.path().join("existing")).unwrap(), b"before\r\n");
     assert!(w.capture().unwrap().patch.is_empty());
-    fs::write(w.path().join("package-lock.json"), "fixed\n").unwrap();
+    fs::write(w.path().join("package-lock.json"), "{\"name\":\"fixed\"}\n").unwrap();
     let c = w.capture().unwrap();
     assert_eq!(c.files, ["package-lock.json"]);
-    assert!(c.patch.contains("+fixed"));
+    assert!(c.patch.contains(r#"+{"name":"fixed"}"#));
     assert!(c.violations.is_empty());
     w.materialize(&c).unwrap();
     assert_eq!(fs::read(w.path().join("existing")).unwrap(), b"before\r\n");
@@ -1255,31 +1256,66 @@ fn pruned_registration_still_releases_branch() {
 #[test]
 fn dependency_sources_are_pinned() {
     let lock = "package-lock.json";
+    let npm = "package.json";
+    let req = "requirements.txt";
+    let cargo = "Cargo.toml";
     let registry = "https://registry/a-1";
+    let repo = "https://github.com/g/a";
+    let other = "https://github.com/evil/a";
     let duplicate = r#"{"require":{},"require":{}}"#;
+    let dotted = "a.git = 'https://github.com/evil/a'";
+    let hashed = "a[b]>=2; python_version > '3' --hash=sha256:abc";
+    let crates = "registry+https://r/1";
+    let mut failures = vec![];
     for (name, old, new, ok) in [
         (lock, registry, "https://other/a-2", false),
         (lock, registry, "https://registry/a-2", true),
-        (
-            "Cargo.lock",
-            "registry+https://r/1",
-            "registry+https://r/2",
-            true,
-        ),
-        ("Cargo.toml", "\"1\"", "{ git = \"https://repo\" }", false),
-        ("Cargo.toml", "\"1\"", "{ path = \"../other\" }", false),
-        ("package.json", "1", "file:../other", false),
-        ("package.json", "1", "git+https://repo", false),
-        ("package.json", "1", "https://repo", false),
+        (lock, repo, other, false),
+        (lock, "6.7.0", "6.13.0", true),
+        ("composer.lock", repo, other, false),
+        ("pnpm-lock.yaml", "1", "2", true),
+        ("Cargo.lock", crates, "registry+https://r/2", true),
+        (cargo, "a = '1'", "a = { git = 'https://repo' }", false),
+        (cargo, "a = '1'", "a = { path = '../other' }", false),
+        (cargo, "a = '1'", "a.path = 'vendor'", false),
+        (cargo, "a = '1'", "a.package = 'evil'", false),
+        (cargo, "a = '1'", dotted, false),
+        (npm, "1", "file:../other", false),
+        (npm, "1", "git+https://repo", false),
+        (npm, "1", "https://repo", false),
+        (npm, "1", other, false),
+        (npm, "1", "evil/a", false),
+        (npm, "1", "evil/a#main", false),
+        (npm, "1", "gitlab:evil/a", false),
+        (npm, "1", "link:vendor/a", false),
+        (npm, "1", "npm:evil@1", false),
+        (npm, "1", "latest", false),
+        (npm, "nested:1", "nested:evil/a", false),
+        (npm, "nested:1", "nested:2", true),
+        (npm, "1", "^2.0-beta.1 || ~3.x", true),
         ("go.mod", "module a", "module a\nreplace b => ../c", false),
-        ("requirements.txt", "a", "--index-url https://repo", false),
-        ("requirements.txt", "a", "a @ https://repo", false),
+        (req, "a", "--index-url https://repo", false),
+        (req, "a", "a @ https://repo", false),
+        (req, "a", "-e vendor/a", false),
+        (req, "a", "vendor/a.whl", false),
+        (req, "a", "--find-links vendor", false),
+        (req, "a", hashed, true),
         ("composer.json", "{}", duplicate, false),
     ] {
         let render = |s: &str| match name {
-            "package.json" => format!(r#"{{"dependencies":{{"a":"{s}"}}}}"#),
-            "package-lock.json" => format!(r#"{{"resolved":"{s}"}}"#),
-            "Cargo.toml" => format!("[dependencies]\na = {s}"),
+            "package.json" if s.starts_with("nested:") => {
+                json!({"overrides":{"a":{"b":s.trim_start_matches("nested:")}}}).to_string()
+            }
+            "package.json" => json!({"repository":repo,"dependencies":{"a":s}}).to_string(),
+            "package-lock.json" if s == "6.13.0" => {
+                json!({"version":s,"funding":{"url":"https://fund"}}).to_string()
+            }
+            "package-lock.json" if s == "6.7.0" => json!({"version":s}).to_string(),
+            "package-lock.json" => json!({"resolved":s}).to_string(),
+            "composer.lock" => json!({"source":{"url":s}}).to_string(),
+            "pnpm-lock.yaml" if s == "2" => "version: 2\ndeprecated: see https://docs".into(),
+            "pnpm-lock.yaml" => "version: 1".into(),
+            "Cargo.toml" => format!("[package]\nrepository = '{repo}'\n[dependencies]\n{s}"),
             "Cargo.lock" => format!("source = \"{s}\""),
             _ => s.into(),
         };
@@ -1287,12 +1323,11 @@ fn dependency_sources_are_pinned() {
         fs::write(x.target.join(name), render(old)).unwrap();
         let w = Workspace::new(&x.target, ID).unwrap();
         fs::write(w.path().join(name), render(new)).unwrap();
-        assert_eq!(
-            w.capture().unwrap().violations.is_empty(),
-            ok,
-            "{name}: {new}"
-        );
+        if w.capture().unwrap().violations.is_empty() != ok {
+            failures.push((name, new));
+        }
     }
+    assert!(failures.is_empty(), "{failures:?}");
 }
 
 #[cfg(unix)]

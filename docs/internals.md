@@ -22,6 +22,8 @@ outside it must remain trusted. Call `cleanup` to surface removal failures.
 After a crash, scratch recovery checks repository identities, the reservation
 reflog entry, branch tip and worktree registration before removing stale Git
 state. Mismatches can leave a branch or registration for manual inspection.
+If a linked target worktree is deleted after a crash, inspect the main
+repository and manually delete any leftover `omgs/fix-<id>` branch.
 
 `remediation::remediate` checks the original retained regression in MXC before
 dispatch. A patch must pass policy, the same regression and every supplied
@@ -34,15 +36,15 @@ each. Set `Request::build_timeout_ms` to override that limit. The retained
 test keeps its recorded timeout. Baseline timeouts stop dispatch. A timeout
 after a change can trigger the one retry.
 
-Manifest edits are checked even for explicitly allowed paths. Only dependency
-keys in package.json and composer.json and assignments in recognized Cargo
-and Poetry dependency tables may change. Ambiguous manifests and executable
-manifests such as Gemfile require manual review. Policy violations get one
-retry and preserve the rejected patch.
-In `pyproject.toml`, standard `[project]` dependencies require
-manual review. Manifests, lockfiles and dependency lists may update versions
-on existing registries. A new URL host, Git or local source, or Go replacement
-directive requires manual review.
+Manifest edits are checked even for explicitly allowed paths. Only version
+ranges in npm and Composer dependency fields, Cargo dependency assignments
+without source overrides and versioned requirements are eligible. npm and Cargo
+lockfiles may retain existing registry hosts. Go sums may change, but new
+or changed Go replacements require manual review.
+Only plain version and deprecation updates are supported for pnpm. Yarn,
+Poetry, uv, Composer, Bun and Pipfile lockfiles, executable manifests and
+`pyproject.toml` (including `[project]` dependencies) require manual review.
+Policy violations get one retry and preserve the rejected patch.
 
 A locked execution contract pins the source revision and dispatch IDs.
 Such a run cannot use this pipeline directly. Create a separate linked fix

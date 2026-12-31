@@ -1,5 +1,6 @@
 use crate::{clone, model, paths, platform, sandbox, scratch::Scratch, supervise};
 use platform::mxc_path as path;
+use serde_json::Value;
 use std::{
     collections::BTreeSet,
     fs,
@@ -207,49 +208,137 @@ fn check_metadata(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-// Keep registry hosts stable while permitting new tarball paths on the same host.
-fn sources(body: &str) -> BTreeSet<&str> {
-    let mut found = BTreeSet::new();
-    for line in body.lines().map(str::trim) {
-        if line.split_whitespace().next() == Some("replace") || line.contains("=>") {
-            found.insert(line);
-        }
-        let mut previous = "";
-        for token in line
-            .split([' ', '\t', '"', '\'', '=', ',', '{', '}'])
-            .filter(|s| !s.is_empty())
-        {
-            if matches!(
-                previous,
-                "git" | "path" | "--index-url" | "--extra-index-url"
-            ) || ["git+", "git:", "git@", "github:", "file:", "../", "./"]
-                .iter()
-                .any(|p| token.starts_with(p))
-            {
-                found.insert(token);
-            } else if let Some((_, url)) = token.split_once("://") {
-                found.insert(url.split(['/', '?', '#']).next().unwrap());
-            }
-            previous = token;
-        }
-    }
-    found
+fn version(s: &str) -> bool {
+    let core = |c: char| c.is_ascii_digit() || "xX*.".contains(c);
+    s.chars().any(|c| core(c) && c != '.')
+        && s.split([' ', '<', '>', '=', '~', '^', '|', ',', '!'])
+            .all(|word| {
+                let base = word.split(['-', '+']).next().unwrap();
+                (word == "-" || !base.is_empty() || word.is_empty())
+                    && base.chars().all(core)
+                    && word
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || ".*-+".contains(c))
+            })
 }
 
-// Compare the non-dependency portions of both immutable Git blobs.
-fn manifest(name: &str, body: &str) -> Option<serde_json::Value> {
-    if name.ends_with(".json") {
-        let mut value = crate::shape::strict_json(body).ok()?;
-        let keys = if name == "composer.json" {
-            "require require-dev"
-        } else {
-            "dependencies devDependencies optionalDependencies peerDependencies overrides resolutions"
-        };
-        for key in keys.split_whitespace() {
-            value.as_object_mut()?.remove(key);
+fn ranges(old: &Value, new: &Value) -> bool {
+    old == new
+        || match new {
+            Value::Object(map) => map.iter().all(|(k, v)| ranges(&old[k], v)),
+            Value::String(s) => version(s),
+            _ => false,
         }
-        return Some(value);
+}
+
+fn origin(s: &str) -> String {
+    let Some(("https" | "http", url)) = s.split_once("://") else {
+        return format!("exact:{s}");
+    };
+    let host = url.split('/').next().unwrap();
+    match host {
+        "github.com" | "gitlab.com" | "bitbucket.org" | "codeload.github.com" => {
+            url.split('/').take(3).collect::<Vec<_>>().join("/")
+        }
+        _ => host.into(),
     }
+}
+
+fn npm_sources(v: &Value, set: &mut BTreeSet<String>) {
+    if let Some(url) = v["resolved"].as_str() {
+        set.insert(origin(url));
+    }
+    if let Some(s) = v["version"].as_str().filter(|s| !version(s)) {
+        set.insert(format!("version:{s}"));
+    }
+    for field in ["packages", "dependencies"] {
+        if let Some(entries) = v[field].as_object() {
+            for (name, item) in entries {
+                let local =
+                    field == "packages" && !name.is_empty() && !name.starts_with("node_modules/");
+                if local || item["link"] == true {
+                    set.insert(format!("link:{name}"));
+                }
+                npm_sources(item, set);
+            }
+        }
+    }
+}
+
+fn requirement(line: &str) -> bool {
+    let mut parts = line.split(" --hash=");
+    let spec = parts.next().unwrap();
+    let package = spec.split(';').next().unwrap();
+    let Some(i) = package.find(['<', '>', '=', '!', '~']) else {
+        return false;
+    };
+    package.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && package[..i]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_[], ".contains(c))
+        && version(&package[i..])
+        && !spec.contains("--")
+        && !spec.contains(['/', '@', '\\'])
+        && parts.all(|h| {
+            h.split_once(':')
+                .is_some_and(|(_, v)| v.chars().all(|c| c.is_ascii_hexdigit()))
+        })
+}
+
+fn dependencies(file: &str, a: &str, b: &str) -> Option<bool> {
+    let old: BTreeSet<_> = a.lines().map(str::trim).collect();
+    let mut changed = b.lines().map(str::trim).filter(|s| !old.contains(s));
+    Some(match file {
+        "package.json" | "composer.json" | "package-lock.json" => {
+            let mut x = crate::shape::strict_json(a).ok()?;
+            let mut y = crate::shape::strict_json(b).ok()?;
+            if file == "package-lock.json" {
+                x.as_object()?;
+                y.as_object()?;
+                let mut before = BTreeSet::new();
+                let mut after = BTreeSet::new();
+                npm_sources(&x, &mut before);
+                npm_sources(&y, &mut after);
+                return Some(after.is_subset(&before));
+            }
+            let keys = if file == "composer.json" {
+                "require require-dev"
+            } else {
+                "dependencies devDependencies optionalDependencies peerDependencies overrides resolutions"
+            };
+            for k in keys.split_whitespace() {
+                if y.get(k).is_some_and(|v| !ranges(&x[k], v)) {
+                    return Some(false);
+                }
+                x.as_object_mut()?.remove(k);
+                y.as_object_mut()?.remove(k);
+            }
+            x == y
+        }
+        "cargo.toml" => cargo(a)? == cargo(b)?,
+        "requirements.txt" => changed.all(|l| l.is_empty() || l.starts_with('#') || requirement(l)),
+        "go.sum" => true,
+        "go.mod" => changed.all(|l| !l.starts_with("replace") && !l.contains("=>")),
+        "cargo.lock" => {
+            let registries = |body: &str| {
+                body.lines()
+                    .filter_map(|l| l.split_once('='))
+                    .filter(|(k, _)| k.trim() == "source")
+                    .map(|(_, v)| {
+                        origin(v.trim().trim_matches('"').trim_start_matches("registry+"))
+                    })
+                    .collect::<BTreeSet<_>>()
+            };
+            registries(b).is_subset(&registries(a))
+        }
+        "pnpm-lock.yaml" => changed.all(|l| {
+            l.starts_with("deprecated: ") || l.strip_prefix("version: ").is_some_and(version)
+        }),
+        _ => false,
+    })
+}
+
+fn cargo(body: &str) -> Option<Vec<&str>> {
     if body.contains("\"\"\"") || body.contains("'''") {
         return None;
     }
@@ -265,22 +354,21 @@ fn manifest(name: &str, body: &str) -> Option<serde_json::Value> {
                 .strip_prefix('[')?
                 .strip_suffix(']')?;
             let (prefix, kind) = table.rsplit_once('.').unwrap_or(("", table));
-            deps = match name {
-                "cargo.toml" => matches!(prefix, "" | "workspace") || prefix.starts_with("target."),
-                _ => {
-                    matches!(prefix, "tool.poetry" | "tool.poetry.dev")
-                        || prefix.starts_with("tool.poetry.group.")
-                }
-            } && matches!(
-                kind,
-                "dependencies" | "dev-dependencies" | "build-dependencies"
-            );
+            deps = (matches!(prefix, "" | "workspace") || prefix.starts_with("target."))
+                && matches!(
+                    kind,
+                    "dependencies" | "dev-dependencies" | "build-dependencies"
+                );
         }
-        if !deps || !text.contains('=') || text.starts_with('[') {
-            retained.push(line);
+        let keys = "git path package registry registry-index branch tag rev";
+        let source = text
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .any(|k| keys.split_whitespace().any(|key| key == k));
+        if !deps || text.starts_with('[') || !text.contains('=') || source {
+            retained.push(line)
         }
     }
-    Some(serde_json::json!(retained))
+    Some(retained)
 }
 
 impl Workspace {
@@ -515,25 +603,15 @@ impl Workspace {
             let safe = match file.as_str() {
                 "gemfile" | "pom.xml" | "pipfile" | "packages.config" | "build.gradle"
                 | "build.gradle.kts" | "setup.py" => false,
-                _ if super::risk::siblings(&file).is_some() => {
-                    let old = blob(&self.baseline);
-                    let new = blob(&tree);
-                    old.zip(new).is_some_and(|(a, b)| {
-                        sources(&b).is_subset(&sources(&a))
-                            && match file.as_str() {
-                                "package.json" | "composer.json" | "cargo.toml"
-                                | "pyproject.toml" => manifest(&file, &a)
-                                    .zip(manifest(&file, &b))
-                                    .is_some_and(|(x, y)| x == y),
-                                _ => true,
-                            }
-                    })
-                }
+                _ if super::risk::siblings(&file).is_some() => blob(&self.baseline)
+                    .zip(blob(&tree))
+                    .and_then(|(a, b)| dependencies(&file, &a, &b))
+                    .unwrap_or(false),
                 _ => true,
             };
             if !safe {
                 c.violations
-                    .push(format!("only dependency declarations may change in {name}"));
+                    .push(format!("dependency edit requires manual review: {name}"));
             }
             c.files.push(name.into());
         }
