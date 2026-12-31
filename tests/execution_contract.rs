@@ -1237,6 +1237,24 @@ impl Run {
 }
 
 #[test]
+fn scope_read_preserves_layout_and_escapes_unsafe_controls() {
+    let r = Run::new();
+    r.init_scoped();
+    std::fs::write(
+        r.1.join("target/src/test.sh"),
+        "café\n\t\\n\r\n\x1b[31m\rend\u{202e}\u{feff}",
+    )
+    .unwrap();
+    assert_eq!(
+        r.invoke(
+            &["scope", "read", "--run", "scoped", "--path", "src/test.sh"],
+            0
+        ),
+        "café\n\t\\n\r\n\\u{1b}[31m\\rend\\u{202e}\\u{feff}"
+    );
+}
+
+#[test]
 fn scoped_inventory_cli_lock_and_fix_use_the_same_rules() {
     let r = Run::new();
     let c = r.init_scoped();

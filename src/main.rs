@@ -4574,7 +4574,7 @@ fn cmd_scope(args: &[String]) -> Result<(), String> {
     let scope = Scope::for_run(&omgs::runmeta::read(Path::new(&run))?)?;
     match args[0].as_str() {
         "list" => omgs::out::lines(&scope.list(&path)?).map_err(|e| e.to_string())?,
-        "read" => omgs::out::text(
+        "read" => omgs::out::scope_text(
             std::str::from_utf8(&scope.read(&path)?)
                 .map_err(|_| "scope read requires UTF-8 text")?,
         ),
