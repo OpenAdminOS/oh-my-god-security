@@ -1080,12 +1080,17 @@ fn review_crash_recovery() {
         if std::env::var_os("OMGS_TEST_FIX_REAP").is_some() {
             omgs::scratch::recover().unwrap();
         } else {
-            let _w = Workspace::new(Path::new(&target), ID).unwrap();
+            let target = Path::new(&target);
+            if target.join("collision").exists() {
+                assert!(Workspace::new(target, ID).is_err());
+                return;
+            }
+            let _w = Workspace::new(target, ID).unwrap();
             std::process::exit(0);
         }
         return;
     }
-    for case in ["clean", "moved", "replaced", "missing"] {
+    for case in ["clean", "moved", "replaced", "missing", "collision"] {
         let x = Fixture::new("source", true);
         let spawn = |reap: bool| {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
@@ -1098,7 +1103,18 @@ fn review_crash_recovery() {
             }
             assert!(child.status().unwrap().success())
         };
+        let pending = || {
+            fs::read_dir(x.dir.join("scratch"))
+                .unwrap()
+                .flatten()
+                .any(|e| e.path().join("payload/reservation.json").exists())
+        };
+        if case == "collision" {
+            fs::write(x.target.join("collision"), "").unwrap();
+            git(&x.target, &["branch", &format!("omgs/fix-{ID}")]);
+        }
         spawn(false);
+        assert!(pending());
         let reference = format!("refs/heads/omgs/fix-{ID}");
         let mut expected = git(&x.target, &["rev-parse", &reference]);
         if case == "moved" {
@@ -1129,6 +1145,7 @@ fn review_crash_recovery() {
             fs::remove_file(lock).unwrap();
         }
         spawn(true);
+        assert!(!pending(), "{case}");
         if case == "clean" {
             assert!(git(&x.target, &["branch", "--list", "omgs/*"]).is_empty());
             assert_eq!(

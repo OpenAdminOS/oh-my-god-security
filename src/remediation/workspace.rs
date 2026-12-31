@@ -362,7 +362,10 @@ impl Workspace {
                     &"0".repeat(w.head.len()),
                 ],
             )
-            .map_err(|e| format!("cannot reserve {branch} (possibly already exists): {e}"))?;
+            .map_err(|e| {
+                w.scratch.defer_removal = true;
+                format!("cannot reserve {branch} (possibly already exists): {e}")
+            })?;
             w.branch = Some(branch.clone());
             w.registered = true;
             if let Err(e) = git(
@@ -563,7 +566,10 @@ impl Workspace {
 }
 impl Drop for Workspace {
     fn drop(&mut self) {
-        if self.cleanup().is_err() && (self.registered || self.branch.is_some()) {
+        if !self.scratch.defer_removal
+            && self.cleanup().is_err()
+            && (self.registered || self.branch.is_some())
+        {
             self.scratch.defer_removal = true;
         }
     }
@@ -676,6 +682,13 @@ impl Reservation {
         let git = |root: &Path, args: &[&str]| git_until(root, args, deadline);
         let target = &self.target;
         let work = root.join("payload/checkout");
+        if target
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && target.parent().is_some_and(Path::is_dir)
+        {
+            return Ok(());
+        }
         let marker = root
             .file_name()
             .and_then(|n| n.to_str())
@@ -690,7 +703,7 @@ impl Reservation {
             || !target.is_absolute()
             || target.canonicalize().map_err(io)? != *target
             || platform::directory_identity(target).map_err(io)? != self.target_id
-            || !target.join(".git").exists()
+            || !target.join(".git").try_exists().map_err(io)?
             || common_id(target, deadline)? != self.common_id
         {
             return Ok(());
