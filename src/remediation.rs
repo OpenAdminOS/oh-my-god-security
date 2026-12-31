@@ -86,6 +86,7 @@ pub struct Remediation {
     status: Status,
     candidate: Candidate,
     diagnostics: Vec<String>,
+    checks: Vec<String>,
     target: PathBuf,
     run: PathBuf,
     brief: Option<Box<FixBrief>>,
@@ -105,6 +106,15 @@ impl Remediation {
     }
     pub fn patch_sha256(&self) -> String {
         sha256::digest(self.patch().as_bytes())
+    }
+    pub fn checks(&self) -> &[String] {
+        &self.checks
+    }
+    pub fn risk(&self) -> Option<RiskBucket> {
+        match self.status {
+            Status::ManualChecklist => Some(RiskBucket::GuidedChecklist),
+            _ => self.brief.as_ref().map(|b| b.risk),
+        }
     }
     pub fn diagnostics(&self) -> &[String] {
         &self.diagnostics
@@ -136,10 +146,68 @@ pub fn remediate_with_verifier(
     provider: &mut dyn FixProvider,
     v: &mut dyn Verifier,
 ) -> Result<Remediation, String> {
+    run_checked(req, v, |brief, path, dispatch| {
+        dispatch.admit(|_| Ok(()))?;
+        provider.fix(brief, path)
+    })
+}
+
+type Metadata = serde_json::Map<String, serde_json::Value>;
+
+fn check_scope(m: &Metadata, target: &Path) -> Result<(), String> {
+    if m.contains_key("target")
+        || m.contains_key("target_scope")
+        || m.contains_key("execution_contract")
+    {
+        budget::check_copy_source(m, target)
+    } else {
+        crate::contract::require_if_marked(m)
+    }
+}
+
+/// Keep admission and the single charge together, even for providers that
+/// resolve their runtime and build the prompt inside the dispatch callback.
+pub(crate) struct Dispatch<'a> {
+    req: &'a Request<'a>,
+    target: &'a Path,
+    managed: bool,
+}
+impl Dispatch<'_> {
+    pub(crate) fn admit(
+        self,
+        check: impl FnOnce(Option<&Metadata>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let run = self.req.run;
+        if !self.managed {
+            return runmeta::with_lock(run, || {
+                if runmeta::read_optional(run)?.is_some() {
+                    return Err("run metadata appeared; reload before dispatch".into());
+                }
+                check(None)
+            });
+        }
+        runmeta::update(run, |m| {
+            check(Some(m))?;
+            check_scope(m, self.target)?;
+            crate::contract::check_dispatch(run, m, &self.req.finding.fingerprint)?;
+            if budget::remaining_locked(run, m)? == Some(0) {
+                return Err("run budget exhausted".into());
+            }
+            budget::charge_calls_locked(run, m, 1)
+        })
+    }
+}
+
+pub(crate) fn run_checked(
+    req: &Request<'_>,
+    v: &mut dyn Verifier,
+    mut fix: impl FnMut(&FixBrief, &Path, Dispatch<'_>) -> Result<(), String>,
+) -> Result<Remediation, String> {
     let mut result = Remediation {
         status: Status::NeedsManualReview,
         candidate: Candidate::default(),
         diagnostics: vec![],
+        checks: vec![],
         target: req.target.canonicalize().map_err(|e| e.to_string())?,
         run: std::path::absolute(req.run).map_err(|e| e.to_string())?,
         brief: None,
@@ -148,16 +216,6 @@ pub fn remediate_with_verifier(
     };
     let metadata = runmeta::read_optional(req.run)?;
     let managed = metadata.is_some();
-    let check_scope = |m: &serde_json::Map<String, serde_json::Value>, target: &Path| {
-        if m.contains_key("target")
-            || m.contains_key("target_scope")
-            || m.contains_key("execution_contract")
-        {
-            budget::check_copy_source(m, target)
-        } else {
-            crate::contract::require_if_marked(m)
-        }
-    };
     if let Some(m) = &metadata {
         if let Err(e) = check_scope(m, &result.target) {
             result.note(&e);
@@ -237,6 +295,7 @@ pub fn remediate_with_verifier(
         use Outcome::*;
         let interrupted = || supervise::check_interrupted().map_err(|e| e.to_string());
         interrupted()?;
+        result.checks.push("baseline".into());
         match v.check_workspace(req.run, &w, check, true) {
             Pass => {}
             Interrupted => return Err("interrupted".into()),
@@ -259,20 +318,15 @@ pub fn remediate_with_verifier(
         }
         for attempt in 1..=2 {
             interrupted()?;
-            if managed {
-                if let Err(e) = runmeta::update(req.run, |m| {
-                    check_scope(m, &w.target)?;
-                    crate::contract::check_dispatch(req.run, m, &f.fingerprint)?;
-                    if budget::remaining_locked(req.run, m)? == Some(0) {
-                        return Err("run budget exhausted".into());
-                    }
-                    budget::charge_calls_locked(req.run, m, 1)
-                }) {
-                    result.note(&e);
-                    break;
-                }
-            }
-            let dispatch = provider.fix(&brief, w.path());
+            let dispatch = fix(
+                &brief,
+                w.path(),
+                Dispatch {
+                    req,
+                    target: &w.target,
+                    managed,
+                },
+            );
             interrupted()?;
             if let Err(e) = &dispatch {
                 result.note(&format!("attempt {attempt}: provider failed: {e}"));
@@ -307,6 +361,11 @@ pub fn remediate_with_verifier(
                     .chain(req.commands.iter().map(|s| Check::Build(s, timeout)))
                 {
                     interrupted()?;
+                    result.checks.push(match gate {
+                        Check::Build(cmd, _) => brief::bounded(cmd),
+                        Check::Regression(_) => "regression".into(),
+                        Check::Sensor(_) => "sensor".into(),
+                    });
                     outcome = v.check_workspace(req.run, &w, gate, false);
                     if !matches!(outcome, Pass) {
                         break;

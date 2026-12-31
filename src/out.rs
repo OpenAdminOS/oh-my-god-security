@@ -9,6 +9,15 @@ pub fn err(text: &str) {
     eprintln!("{}", crate::platform::escape_controls(text));
 }
 
+/// Approval previews must be written before asking for a decision.
+pub(crate) fn err_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> io::Result<()> {
+    let mut stderr = io::stderr().lock();
+    for line in lines {
+        writeln!(stderr, "{}", crate::platform::escape_controls(line))?;
+    }
+    stderr.flush()
+}
+
 pub fn text(text: &str) {
     print!("{}", crate::platform::escape_controls(text));
 }

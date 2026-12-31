@@ -76,8 +76,8 @@ omits Git metadata at any depth unless a matching include explicitly names a `.g
 Git objects can contain excluded files.
 HEAD, refs and committed base policy have separate restricted reads. Contracted proof records
 include the scope digest. Sandbox readable roots must be disjoint from the contracted target.
-`omgs orchestrate --fix` does not apply target scope yet, so do not use it on findings in
-excluded paths.
+`omgs orchestrate --fix` enforces scope and refuses links. With `--check-cmd`, contracted
+or restricted runs require manual review before any isolated copy.
 
 `verification` is `source_only` or `sandbox_tests`; `retention` is `reports_only` or `evidence`.
 Pilot limits range from 3 to 12 charged dispatches. The total call budget must also reserve at least

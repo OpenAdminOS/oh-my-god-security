@@ -13,6 +13,7 @@ Planning creates no checkout. Use `FixBrief::with_record` for the retained
 test path and redacted command, and `export_run_review` for a validated handoff.
 
 `remediation::workspace::Workspace::new` starts Git checkouts at HEAD.
+A temporary branch and worktree registration exist in Git metadata during the run.
 Untracked edits and ignored dependencies are absent, and submodules are
 not populated. Use `Workspace::folder` explicitly for a non-Git folder nested
 in a repository. Folder copies include ignored files in the baseline.
@@ -91,7 +92,12 @@ for sensitive contents before sharing. Only the brief diagnostics are redacted.
 
 `omgs orchestrate --run RUN` reads the validated publication view under the archive
 lock. The snapshot contains confirmed remediation entries and optional unreviewed
-sensor aggregates. Provider output stays separate. For proposals the guide selector
+sensor aggregates. Fixes screen all locations before proof validation and read
+single-link files through the saved scope. `--check-cmd` selects isolated
+verification. A retry includes bounded, best-effort-redacted check output.
+Publication precedes export, apply or draft creation. The CLI rechecks inputs,
+scope and family state before shipping and after terminal confirmation.
+Provider output stays separate. For proposals the guide selector
 includes fixer restrictions and relevant intent questions, with a byte estimate of
 one token per three bytes rounded up. Each edit must match unique text inside a
 sent excerpt and avoid redacted lines and other edits. See the [provider and

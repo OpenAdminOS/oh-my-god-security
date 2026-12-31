@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Enforced target scope for `orchestrate --fix`. Repeat `--check-cmd` to verify
+  a patch in isolation. Export for review or confirm a verified local apply
+  or draft pull request at the terminal.
+
 - Added library support for classifying existing findings, preparing defensive
   review briefs and routing secrets and compiled artifacts to manual checklists.
 - Added isolated Git and folder workspaces with candidate patch checks and
