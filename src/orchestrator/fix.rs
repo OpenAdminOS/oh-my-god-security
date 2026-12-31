@@ -368,6 +368,7 @@ mod tests {
         let file = target.join(SOURCE);
         fs::write(&file, "before\nreturn value;\nafter\n").unwrap();
         git(&target, &["init", "--template="]);
+        git(&target, &["config", "--local", "core.autocrlf", "false"]);
         git(&target, &["config", "user.name", "Test"]);
         git(&target, &["config", "user.email", "test@example.invalid"]);
         git(&target, &["add", "."]);
