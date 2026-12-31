@@ -133,6 +133,13 @@ Done means: the one prompt flow works on the benchmark apps, every confirmed fin
 
 Each of these returns for its own decision before any work starts: final brand treatment of the name, benchmark corpus licensing, additional stacks and languages, additional sandbox backends, and whether an optional hosted runner should ever exist. Accepting this record does not approve any of them.
 
+## Sandbox backend selection
+
+The shared selection and availability check approves no additional backend.
+Only the pinned MXC executor may run. Invalid selections block execution before
+executor lookup. Each invocation still checks its staged copy against the pin
+and requires a successful no-augmentation probe on Windows.
+
 ## 2026-10-28: required proof contracts and nonce-qualified recipe evidence
 
 Proof schema `omgs-proof/2` requires an explicit `contract` discriminator, either

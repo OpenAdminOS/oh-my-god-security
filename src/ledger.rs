@@ -115,7 +115,7 @@ fn unit_errors(u: &Unit) -> Vec<String> {
             .unwrap_or("")
             .trim()
             .strip_prefix("reviewed, not security relevant:");
-        if !reason.is_some_and(|r| !r.trim().is_empty()) {
+        if reason.is_none_or(|r| r.trim().is_empty()) {
             errors
                 .push("excluded files require 'reviewed, not security relevant: <reason>'".into());
         }

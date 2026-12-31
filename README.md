@@ -73,7 +73,10 @@ credentials or telemetry and has a short deadline and output cap. `watch` serves
 only loopback HTTP, and its status needs a per-run token in the printed URL; keep that URL to
 yourself. The installer downloads release assets over
 HTTPS after consent. Sensors use local tools and local data inside MXC with the
-network denied. Semgrep requires an existing local rules file or directory in
+network denied. `omgs doctor` shows [operator-installed sensors](docs/internals.md#optional-local-sensors),
+their paths and missing prerequisites. A private `<OMGS data dir>/scanners/`
+entry takes precedence over PATH. Invalid entries block substitution.
+Semgrep requires an existing local rules file or directory in
 `OMGS_SEMGREP_CONFIG`; registry shorthand and URL values do not enable fetching.
 Download rules separately before scanning if needed. OSV database preparation is
 opt-in and separate from proof execution. At this revision the binary only detects
@@ -379,6 +382,7 @@ secrets are listed separately in [SECURITY.md](SECURITY.md#release-owner-configu
 | `OMGS_RELEASE_BASE` | Installer only: HTTPS release asset base or absolute offline bundle directory; defaults to the tag from `skill/VERSION`. A custom source still requires checksums, signatures and pins. |
 | `OMGS_UPDATE_REMOTE` | Update-check tag source; defaults to `https://github.com/OpenAdminOS/oh-my-god-security.git`. Supports HTTPS mirrors and local Git repositories, passed as one argument without a shell. Other Git transports are disabled. Empty or failed lookups are silent. |
 | `OMGS_OSV_DB` | Existing offline OSV cache root, containing `osv-scanner/<ecosystem>/all.zip`; defaults to `<OMGS data dir>/osv-db`. |
+| `OMGS_SANDBOX_BACKEND` | Unset, empty, `auto` and `mxc` select pinned MXC. Any other value blocks proofs and sensors. Run `omgs doctor` for the availability code and guidance. |
 | `OMGS_MXC_EXEC` | Explicit executor path, authoritative and SHA-256 pinned; otherwise data directory then PATH. |
 | `OMGS_BROWSER` | Absolute path of the headless browser `prove --screenshots` uses; its directory becomes a read-only grant. Defaults to Chrome, Edge or Chromium install locations on Linux; required on macOS; screenshots are unavailable on Windows. |
 | `OMGS_SCREENSHOT` | Set inside `prove --screenshots` workloads to the capture helper in scratch. |

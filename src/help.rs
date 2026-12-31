@@ -22,6 +22,7 @@ pub fn command(cmd: &str, args: &[String]) {
         crate::out::err(line);
     }
     let detail = match cmd {
+        "doctor" => "Reports the pinned sandbox backend, version, availability and any refusal reason. OMGS_SANDBOX_BACKEND accepts auto, mxc or an empty value. Other values block execution. --live checks isolation and runtime availability inside MXC.",
         "scope" => "List permitted entries, read up to 1 MiB of UTF-8 text or hash a file with SHA-256. Use / between path components.",
         "artifact-check" => "Checks owner-private run-root containment and bounded single-link regular-file admission without printing content or repairing permissions. Nested owner-held 0644 files and 0755 directories rely on the private root. Before exporting, create a separate private destination with private file modes or ACLs.",
         "identity" => "Prints JSON with version, full build_revision (plus +dirty for local edits), bundled_skill_sha256 and digest format. --skill-dir or OMGS_SKILL_DIR selects an external bundle and refuses any mismatch. Review, audit init and batch init accept the same selection and check it before work. With no external selection they use the bundled skill.",

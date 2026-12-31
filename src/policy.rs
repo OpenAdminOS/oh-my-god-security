@@ -653,10 +653,10 @@ pub fn parse(text: &str) -> Result<Policy, String> {
         }
     }
     for suppression in object["suppressions"].as_array().unwrap() {
-        if !suppression
+        if suppression
             .get("expires_unix")
             .and_then(|v| v.as_u64())
-            .is_some_and(|expiry| expiry <= MAX_EXPIRY)
+            .is_none_or(|expiry| expiry > MAX_EXPIRY)
         {
             return Err(
                 "expires_unix is required and must be UTC Unix seconds through year 9999".into(),
