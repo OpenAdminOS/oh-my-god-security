@@ -39,8 +39,10 @@ after a change can trigger the one retry.
 Manifest edits are checked even for explicitly allowed paths. Only version
 ranges in npm and Composer dependency fields, Cargo dependency assignments
 without source overrides and versioned requirements are eligible. npm and Cargo
-lockfiles may retain existing registry hosts. Go sums may change, but new
-or changed Go replacements require manual review.
+lockfiles must retain the same source set, even when removing the final
+package from a registry. Changes to hash-pinned multi-line requirements
+and requirements with trailing comments need manual review.
+Go sums may change. Changes to Go replacements require manual review.
 Only plain version and deprecation updates are supported for pnpm. Yarn,
 Poetry, uv, Composer, Bun and Pipfile lockfiles, executable manifests and
 `pyproject.toml` (including `[project]` dependencies) require manual review.

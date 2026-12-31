@@ -1266,8 +1266,40 @@ fn dependency_sources_are_pinned() {
     let dotted = "a.git = 'https://github.com/evil/a'";
     let hashed = "a[b]>=2; python_version > '3' --hash=sha256:abc";
     let crates = "registry+https://r/1";
+    let index = "--index-url https://repo";
+    let replace = "module a\nreplace b => ../c";
+    let private = r#"{"require":{"a":"dev-private"}}"#;
+    let plain = r#"{"require":{"a":"2"}}"#;
+    let quoted = r#""source" = "registry+https://r/1""#;
+    let escaped = r#"a = { "p\u0061th" = "vendor" }"#;
+    let git = "git+https://github.com/g/a";
     let mut failures = vec![];
     for (name, old, new, ok) in [
+        ("requirements-dev.txt", "a==1", index, false),
+        ("dev-requirements.txt", "a==1", index, false),
+        ("constraints.txt", "a==1", index, false),
+        ("constraints-dev.txt", "a==1", index, false),
+        ("npm-shrinkwrap.json", registry, other, false),
+        (req, index, "a==2", false),
+        (req, "a @ https://repo", "a==2", false),
+        (req, "vendor/a.whl", "a==2", false),
+        (req, "a==1", "a==2 # note", false),
+        (req, "a==1", "a==2 \\\n --hash=sha256:abc", false),
+        ("go.mod", replace, "module a", false),
+        (npm, other, "2", false),
+        (npm, other, "{}", false),
+        (npm, "nested:evil/a", "nested:2", false),
+        (npm, "1", "{}", true),
+        ("composer.json", private, plain, false),
+        ("composer.json", private, "{}", false),
+        (lock, registry, "6.7.0", false),
+        (lock, git, "6.7.0", false),
+        (lock, registry, "http://registry/a-2", false),
+        ("Cargo.lock", crates, "local", false),
+        ("Cargo.lock", git, "local", false),
+        ("Cargo.lock", "local", quoted, false),
+        ("Cargo.lock", "local", "bad", false),
+        (cargo, "a = '1'", escaped, false),
         (lock, registry, "https://other/a-2", false),
         (lock, registry, "https://registry/a-2", true),
         (lock, repo, other, false),
@@ -1293,8 +1325,8 @@ fn dependency_sources_are_pinned() {
         (npm, "nested:1", "nested:evil/a", false),
         (npm, "nested:1", "nested:2", true),
         (npm, "1", "^2.0-beta.1 || ~3.x", true),
-        ("go.mod", "module a", "module a\nreplace b => ../c", false),
-        (req, "a", "--index-url https://repo", false),
+        ("go.mod", "module a", replace, false),
+        (req, "a", index, false),
         (req, "a", "a @ https://repo", false),
         (req, "a", "-e vendor/a", false),
         (req, "a", "vendor/a.whl", false),
@@ -1303,6 +1335,10 @@ fn dependency_sources_are_pinned() {
         ("composer.json", "{}", duplicate, false),
     ] {
         let render = |s: &str| match name {
+            "package.json" if s == "{}" => json!({"repository":repo}).to_string(),
+            "Cargo.lock" if s == quoted => s.into(),
+            "Cargo.lock" if s == "bad" => "unrecognized = 1".into(),
+            "Cargo.lock" if s == "local" => r#"name = "a""#.into(),
             "package.json" if s.starts_with("nested:") => {
                 json!({"overrides":{"a":{"b":s.trim_start_matches("nested:")}}}).to_string()
             }
@@ -1311,7 +1347,7 @@ fn dependency_sources_are_pinned() {
                 json!({"version":s,"funding":{"url":"https://fund"}}).to_string()
             }
             "package-lock.json" if s == "6.7.0" => json!({"version":s}).to_string(),
-            "package-lock.json" => json!({"resolved":s}).to_string(),
+            "package-lock.json" | "npm-shrinkwrap.json" => json!({"resolved":s}).to_string(),
             "composer.lock" => json!({"source":{"url":s}}).to_string(),
             "pnpm-lock.yaml" if s == "2" => "version: 2\ndeprecated: see https://docs".into(),
             "pnpm-lock.yaml" => "version: 1".into(),
@@ -1324,7 +1360,7 @@ fn dependency_sources_are_pinned() {
         let w = Workspace::new(&x.target, ID).unwrap();
         fs::write(w.path().join(name), render(new)).unwrap();
         if w.capture().unwrap().violations.is_empty() != ok {
-            failures.push((name, new));
+            failures.push((name, old, new));
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
