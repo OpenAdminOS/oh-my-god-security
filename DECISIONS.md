@@ -443,3 +443,6 @@ viewer does not start scans. Applying the exact change to a checkout or
 opening a draft pull request requires the person's approval for that action.
 No report, job or file can trigger automatic application or submission. A
 local change alone does not establish that a fix has passed a retest.
+
+Desktop patch previews, local apply and draft pull requests do not yet enforce
+a run’s recorded target scope. Enforce it before writing patches to `fixes/`.
