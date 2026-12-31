@@ -43,6 +43,19 @@ fn export(
     record: Option<&handoff::Handoff>,
     status: &str,
 ) -> Result<(), String> {
+    // Resolve only the parent. The leaf must be reserved exclusively, never followed.
+    let name = destination
+        .file_name()
+        .ok_or("missing review directory name")?;
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()
+        .map_err(err)?;
+    #[cfg(windows)]
+    let parent = std::path::PathBuf::from(path(&parent));
+    let destination = &parent.join(name);
     if !target.is_dir() || paths::overlaps(target, destination)? {
         return Err("select a new directory outside the existing target".into());
     }

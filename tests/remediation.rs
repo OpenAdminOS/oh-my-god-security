@@ -65,7 +65,9 @@ fn all_locations_count() {
 
 #[test]
 fn magic_overrides_manifest() {
-    let dir = std::env::temp_dir().join(format!("omgs risk {}", std::process::id()));
+    let dir = omgs::platform::temp_root()
+        .unwrap()
+        .join(format!("omgs risk {}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let f = finding("download_integrity", "Cargo.toml");
     for header in [
@@ -147,7 +149,9 @@ fn review_brief_scopes_and_fences_records() {
 
 #[test]
 fn export_is_new_and_outside_target() {
-    let dir = std::env::temp_dir().join(omgs::platform::random_nonce().unwrap());
+    let dir = omgs::platform::temp_root()
+        .unwrap()
+        .join(omgs::platform::random_nonce().unwrap());
     let target = dir.join("target");
     let out = dir.join("manual review");
     fs::create_dir(&dir).unwrap();
@@ -165,6 +169,7 @@ fn export_is_new_and_outside_target() {
     let export = |path: &std::path::Path, patch| {
         omgs::remediation::export_review(&target, path, &brief, patch)
     };
+    assert!(export(Path::new("."), "candidate").is_err());
     assert!(export(&target.join("out"), "candidate").is_err());
     assert!(!target.join("out").exists());
     export(&out, "candidate").unwrap();
@@ -200,7 +205,7 @@ fn git(p: &Path, args: &[&str]) -> String {
 
 #[test]
 fn isolated_checkout_and_folder() {
-    let root = std::env::temp_dir().join(format!(
+    let root = omgs::platform::temp_root().unwrap().join(format!(
         "fix test {}",
         omgs::platform::random_nonce().unwrap()
     ));
@@ -311,7 +316,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new(name: &str, repo: bool) -> Self {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = omgs::platform::temp_root().unwrap().join(format!(
             "review {}",
             omgs::platform::random_nonce().unwrap()
         ));
@@ -1188,19 +1193,56 @@ fn default_sensor_unavailable_blocks_dispatch() {
     );
 }
 
+fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[test]
+fn export_through_linked_parent() {
+    let mut x = Fixture::new("source", true);
+    let links = Fixture::new("unused", false);
+    let alias = links.dir.join("alias");
+    link_dir(&x.dir, &alias);
+    x.target = alias.join("target");
+    let r = x.run("ok", 1);
+    assert_eq!(r.status(), Status::VerifiedFixed);
+    assert!(r.export(&x.target.join("review")).is_err());
+    r.export(&alias.join("review")).unwrap();
+    assert_eq!(
+        fs::read_to_string(x.dir.join("review/fix.patch")).unwrap(),
+        r.patch()
+    );
+    assert!(git(&x.target, &["branch", "--list", "omgs/*"]).is_empty());
+}
+
+#[test]
+fn export_refuses_dangling_final_link() {
+    let x = Fixture::new("source", false);
+    let missing = x.dir.join("missing");
+    let link = x.dir.join("review");
+    fs::create_dir(&missing).unwrap();
+    link_dir(&missing, &link);
+    fs::remove_dir(&missing).unwrap();
+    assert!(x.run("ok", 1).export(&link).is_err());
+    assert!(link.symlink_metadata().is_ok() && !missing.exists());
+}
+
 #[cfg(windows)]
 #[test]
 fn junction_never_staged() {
     let x = Fixture::new("source", false);
     let w = Workspace::new(&x.target, ID).unwrap();
     let j = w.path().join("j");
-    assert!(std::process::Command::new("cmd.exe")
-        .args(["/d", "/c", "mklink", "/J"])
-        .arg(&j)
-        .arg(&x.target)
-        .status()
-        .unwrap()
-        .success());
+    link_dir(&x.target, &j);
     for nested in [false, true] {
         if nested {
             fs::create_dir(x.target.join(".git")).unwrap();
