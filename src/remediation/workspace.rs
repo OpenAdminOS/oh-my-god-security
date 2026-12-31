@@ -207,10 +207,39 @@ fn check_metadata(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// Keep registry hosts stable while permitting new tarball paths on the same host.
+fn sources(body: &str) -> BTreeSet<&str> {
+    let mut found = BTreeSet::new();
+    for line in body.lines().map(str::trim) {
+        if line.split_whitespace().next() == Some("replace") || line.contains("=>") {
+            found.insert(line);
+        }
+        let mut previous = "";
+        for token in line
+            .split([' ', '\t', '"', '\'', '=', ',', '{', '}'])
+            .filter(|s| !s.is_empty())
+        {
+            if matches!(
+                previous,
+                "git" | "path" | "--index-url" | "--extra-index-url"
+            ) || ["git+", "git:", "git@", "github:", "file:", "../", "./"]
+                .iter()
+                .any(|p| token.starts_with(p))
+            {
+                found.insert(token);
+            } else if let Some((_, url)) = token.split_once("://") {
+                found.insert(url.split(['/', '?', '#']).next().unwrap());
+            }
+            previous = token;
+        }
+    }
+    found
+}
+
 // Compare the non-dependency portions of both immutable Git blobs.
 fn manifest(name: &str, body: &str) -> Option<serde_json::Value> {
     if name.ends_with(".json") {
-        let mut value: serde_json::Value = serde_json::from_str(body).ok()?;
+        let mut value = crate::shape::strict_json(body).ok()?;
         let keys = if name == "composer.json" {
             "require require-dev"
         } else {
@@ -229,7 +258,12 @@ fn manifest(name: &str, body: &str) -> Option<serde_json::Value> {
     for line in body.lines() {
         let text = line.trim();
         if text.starts_with('[') {
-            let table = text.strip_prefix('[')?.strip_suffix(']')?;
+            let table = text
+                .split('#')
+                .next()?
+                .trim_end()
+                .strip_prefix('[')?
+                .strip_suffix(']')?;
             let (prefix, kind) = table.rsplit_once('.').unwrap_or(("", table));
             deps = match name {
                 "cargo.toml" => matches!(prefix, "" | "workspace") || prefix.starts_with("target."),
@@ -470,20 +504,31 @@ impl Workspace {
                 c.violations.push("symlink or submodule change".into());
             }
             let file = name.rsplit('/').next().unwrap().to_ascii_lowercase();
-            let blob = |rev: &str| {
+            let mut modes = header.trim_start_matches(':').split_whitespace();
+            let mut blob = |rev: &str| {
+                if modes.next()? == "000000" {
+                    return Some(String::new());
+                }
                 self.run(&["cat-file", "blob", &format!("{rev}:{name}")])
                     .ok()
             };
             let safe = match file.as_str() {
-                "package.json" | "composer.json" | "cargo.toml" | "pyproject.toml" => {
-                    blob(&self.baseline).zip(blob(&tree)).is_some_and(|(a, b)| {
-                        manifest(&file, &a)
-                            .zip(manifest(&file, &b))
-                            .is_some_and(|(x, y)| x == y)
-                    })
-                }
                 "gemfile" | "pom.xml" | "pipfile" | "packages.config" | "build.gradle"
                 | "build.gradle.kts" | "setup.py" => false,
+                _ if super::risk::siblings(&file).is_some() => {
+                    let old = blob(&self.baseline);
+                    let new = blob(&tree);
+                    old.zip(new).is_some_and(|(a, b)| {
+                        sources(&b).is_subset(&sources(&a))
+                            && match file.as_str() {
+                                "package.json" | "composer.json" | "cargo.toml"
+                                | "pyproject.toml" => manifest(&file, &a)
+                                    .zip(manifest(&file, &b))
+                                    .is_some_and(|(x, y)| x == y),
+                                _ => true,
+                            }
+                    })
+                }
                 _ => true,
             };
             if !safe {

@@ -1221,7 +1221,7 @@ fn manifest_changes_are_dependency_only() {
         ),
         (
             "Cargo.toml",
-            "[package]\nautotests = true\n[dependencies]\nlib = \"1\"",
+            "[package]\nautotests = true\n[dependencies] # comment\nlib = \"1\"",
             "true",
         ),
     ] {
@@ -1250,6 +1250,49 @@ fn pruned_registration_still_releases_branch() {
     git(&x.target, &["worktree", "prune", "--expire", "now"]);
     w.cleanup().unwrap();
     assert!(git(&x.target, &["branch", "--list", "omgs/*"]).is_empty());
+}
+
+#[test]
+fn dependency_sources_are_pinned() {
+    let lock = "package-lock.json";
+    let registry = "https://registry/a-1";
+    let duplicate = r#"{"require":{},"require":{}}"#;
+    for (name, old, new, ok) in [
+        (lock, registry, "https://other/a-2", false),
+        (lock, registry, "https://registry/a-2", true),
+        (
+            "Cargo.lock",
+            "registry+https://r/1",
+            "registry+https://r/2",
+            true,
+        ),
+        ("Cargo.toml", "\"1\"", "{ git = \"https://repo\" }", false),
+        ("Cargo.toml", "\"1\"", "{ path = \"../other\" }", false),
+        ("package.json", "1", "file:../other", false),
+        ("package.json", "1", "git+https://repo", false),
+        ("package.json", "1", "https://repo", false),
+        ("go.mod", "module a", "module a\nreplace b => ../c", false),
+        ("requirements.txt", "a", "--index-url https://repo", false),
+        ("requirements.txt", "a", "a @ https://repo", false),
+        ("composer.json", "{}", duplicate, false),
+    ] {
+        let render = |s: &str| match name {
+            "package.json" => format!(r#"{{"dependencies":{{"a":"{s}"}}}}"#),
+            "package-lock.json" => format!(r#"{{"resolved":"{s}"}}"#),
+            "Cargo.toml" => format!("[dependencies]\na = {s}"),
+            "Cargo.lock" => format!("source = \"{s}\""),
+            _ => s.into(),
+        };
+        let x = Fixture::new(name, false);
+        fs::write(x.target.join(name), render(old)).unwrap();
+        let w = Workspace::new(&x.target, ID).unwrap();
+        fs::write(w.path().join(name), render(new)).unwrap();
+        assert_eq!(
+            w.capture().unwrap().violations.is_empty(),
+            ok,
+            "{name}: {new}"
+        );
+    }
 }
 
 #[cfg(unix)]

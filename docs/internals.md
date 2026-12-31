@@ -38,8 +38,11 @@ Manifest edits are checked even for explicitly allowed paths. Only dependency
 keys in package.json and composer.json and assignments in recognized Cargo
 and Poetry dependency tables may change. Ambiguous manifests and executable
 manifests such as Gemfile require manual review. Policy violations get one
-retry and preserve the rejected patch. Lockfiles and plain dependency lists
-remain eligible.
+retry and preserve the rejected patch.
+In `pyproject.toml`, standard `[project]` dependencies require
+manual review. Manifests, lockfiles and dependency lists may update versions
+on existing registries. A new URL host, Git or local source, or Go replacement
+directive requires manual review.
 
 A locked execution contract pins the source revision and dispatch IDs.
 Such a run cannot use this pipeline directly. Create a separate linked fix
