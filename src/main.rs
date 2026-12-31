@@ -21,6 +21,7 @@ fn boolean_option(name: &str) -> bool {
         "--require-contract",
         "--screenshots",
         "--json",
+        "--apply",
         "--allow-external",
         "--live",
         "--help",
@@ -31,7 +32,13 @@ fn boolean_option(name: &str) -> bool {
 
 fn free_text_option(name: &str) -> bool {
     [
-        "--cmd", "--note", "--answer", "--detail", "--log", "--reason",
+        "--check-cmd",
+        "--cmd",
+        "--note",
+        "--answer",
+        "--detail",
+        "--log",
+        "--reason",
     ]
     .contains(&name)
 }
@@ -78,7 +85,7 @@ fn validate_output_paths(args: &[String]) -> Result<(), String> {
     for (name, value) in options(args) {
         if matches!(
             name,
-            "--out" | "--run" | "--runs" | "--fix-of" | "--clone-root"
+            "--export" | "--out" | "--run" | "--runs" | "--fix-of" | "--clone-root"
         ) {
             if let Some(value) = value {
                 let path = Path::new(value);
@@ -176,7 +183,7 @@ fn validate_options(cmd: &str, args: &[String]) -> Result<bool, String> {
         }
         "check" => ("--target --out", false),
         "providers" => ("--json", false),
-        "orchestrate" => ("--run --out --target --fix --provider --model --allow-external --context-tokens --timeout-ms", false),
+        "orchestrate" => ("--check-cmd --apply --export --draft-pr --base --run --out --target --fix --provider --model --allow-external --context-tokens --timeout-ms", false),
         "doctor" => ("--live", false),
         "update-check" => ("", false),
         "help" | "--help" | "-h" | "--version" | "-V" => ("", false),
@@ -199,7 +206,8 @@ fn validate_options(cmd: &str, args: &[String]) -> Result<bool, String> {
         if !help && !allowed.split_whitespace().any(|a| a == option) {
             return Err(format!("unknown option '{option}' for {cmd}"));
         }
-        let repeatable = (cmd == "ledger" && option == "--evidence")
+        let repeatable = (cmd == "orchestrate" && option == "--check-cmd")
+            || (cmd == "ledger" && option == "--evidence")
             || (cmd == "status" && ["--counter", "--log"].contains(&option))
             || (cmd == "bench" && option == "--runs")
             || (["status", "report"].contains(&cmd) && option == "--accounting")

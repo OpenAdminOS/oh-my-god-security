@@ -1,10 +1,14 @@
-//! Read-only remediation reports over validated publication records.
+//! Scoped proposals and opt-in verification of confirmed findings.
+//! Model output never applies itself. Apply and publication require verified
+//! checks and terminal approval.
+mod fix;
 use crate::{
     model::{Finding, Verdict},
     paths, platform,
+    policy::Scope,
     proof::redact,
     providers::{Request, OUTPUT},
-    run_artifact as artifact, runmeta,
+    remediation, run_artifact as artifact, runmeta,
 };
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, ops::Range, path::Path};
@@ -22,6 +26,7 @@ struct Snapshot {
     totals: Value,
     secret_paths: BTreeSet<SecretPath>,
     managed: bool,
+    scope: Option<Scope>,
     locked_revision: Option<String>,
     digests: (String, Option<String>),
 }
@@ -93,7 +98,9 @@ fn load(
     run: &Path,
     out: &Path,
     target: Option<&Path>,
+    fix: Option<&str>,
     proposal_name: Option<&str>,
+    verify: bool,
 ) -> Result<Snapshot> {
     runmeta::with_archive_lock(run, || {
         let meta = runmeta::read_optional(run)?;
@@ -122,10 +129,41 @@ fn load(
                 }
             }
         }
+        let scope = match target.filter(|_| proposal_name.is_some()) {
+            Some(t) => Scope::proof(&saved, Some(&t.canonicalize().map_err(|e| e.to_string())?))?,
+            None => None,
+        };
         let data = inputs(run)?;
         let digests = digests(&data);
         let file = crate::shape::findings(&data.0)?;
         let locked_revision = crate::contract::load(&saved)?.map(|c| c.source_ref);
+        // Proof validation can reopen the checkout to verify input manifests.
+        // Screen every location before allowing even that read.
+        if let Some(fp) = fix {
+            let f = file
+                .findings
+                .iter()
+                .find(|f| f.verdict == Verdict::Confirmed && f.fingerprint == fp)
+                .ok_or("fix requires a confirmed fingerprint")?;
+            let scope = scope.as_ref().ok_or("invalid fingerprint")?;
+            if locked_revision.as_ref().is_some_and(|revision| {
+                crate::proof::git_head(scope.target()).as_ref() != Some(revision)
+            }) {
+                return Err("fix target revision differs from locked source_ref".into());
+            }
+            require_locations(f, scope)?;
+            if !verify || sensitive(f) || (!scope.contracted() && scope.spec().whole_repo()) {
+                for loc in locations(f) {
+                    let rel = Path::new(&loc.path);
+                    match platform::open_in(scope.target(), rel, false) {
+                        Ok(_) => (),
+                        // A dirty checkout may omit files present at HEAD.
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                        Err(e) => return Err(format!("cannot admit source (links refused): {e}")),
+                    }
+                }
+            }
+        }
         let view = crate::review::View::for_publication_locked(run, &file, &saved)?;
         if let Some(e) = view.validation_errors().first() {
             return Err(format!("invalid findings: {e}"));
@@ -160,6 +198,7 @@ fn load(
             totals,
             secret_paths,
             managed,
+            scope,
             locked_revision,
             digests,
         })
@@ -227,11 +266,10 @@ fn check_secrets(target: &Path, files: &[Source], hits: &BTreeSet<SecretPath>) -
     Ok(())
 }
 
-fn sources(f: &Finding, target: &Path) -> Result<Vec<Source>> {
+fn require_locations(f: &Finding, scope: &Scope) -> Result<()> {
     if f.locations.len() >= 8 {
         return Err("proposal limited to eight locations".into());
     }
-    let mut files: Vec<Source> = vec![];
     for loc in locations(f) {
         let path = Path::new(&loc.path);
         if !paths::safe_relative(path)
@@ -252,6 +290,17 @@ fn sources(f: &Finding, target: &Path) -> Result<Vec<Source>> {
         {
             return Err("unsafe or vendored location".into());
         }
+        scope.require(&loc.path)?;
+    }
+    Ok(())
+}
+
+fn sources(f: &Finding, scope: &Scope) -> Result<Vec<Source>> {
+    require_locations(f, scope)?;
+    let target = scope.target();
+    let mut files: Vec<Source> = vec![];
+    for loc in locations(f) {
+        let path = Path::new(&loc.path);
         for prior in &files {
             if prior.path != loc.path
                 && paths::overlaps(&target.join(&prior.path), &target.join(path))?
@@ -259,8 +308,9 @@ fn sources(f: &Finding, target: &Path) -> Result<Vec<Source>> {
                 return Err("aliased source locations".into());
             }
         }
-        let bytes = platform::read_bounded_in(target, path, 256 << 10)
-            .map_err(|e| format!("cannot admit source: {e}"))?;
+        let bytes = scope
+            .inventory(path, 256 << 10)
+            .map_err(|e| format!("cannot admit source (links refused): {e}"))?;
         if sensitive(f) {
             continue;
         }
@@ -390,25 +440,74 @@ fn parse(raw: &str, files: &[Source]) -> Result<Value> {
     validate(&v, files)?;
     Ok(v)
 }
+fn source_data(f: &Finding, files: &[Source]) -> Value {
+    let snippets = files
+        .iter()
+        .map(|s| json!({"path":s.path,"excerpt":s.excerpt}))
+        .collect::<Vec<_>>();
+    json!({"finding":entry(f),"source":snippets})
+}
+
+impl Snapshot {
+    fn unchanged(&self, m: &serde_json::Map<String, Value>) -> Result<()> {
+        if let Some(scope) = &self.scope {
+            if Scope::proof(m, Some(scope.target()))?.as_ref() != Some(scope) {
+                return Err("target scope changed; reload before dispatch".into());
+            }
+        }
+        Ok(())
+    }
+    fn archive(&self, run: &Path) -> Result<()> {
+        if runmeta::read_optional(run)?.is_some() {
+            return Err("run metadata appeared; reload before dispatch".into());
+        }
+        Ok(())
+    }
+    fn check_inputs(&self, run: &Path) -> Result<()> {
+        if !inputs(run).is_ok_and(|data| digests(&data) == self.digests) {
+            return Err("findings.json or sensors.json changed or became unreadable during generation. Discarded provider output. Rerun orchestrate.".into());
+        }
+        Ok(())
+    }
+    fn current(&self, run: &Path) -> Result<()> {
+        if self.managed {
+            let m = runmeta::read(run)?;
+            self.unchanged(&m)?;
+            crate::budget::check_family_open_locked(run, &m)
+        } else {
+            self.archive(run)
+        }
+    }
+    fn locked<T>(&self, run: &Path, action: impl FnOnce() -> Result<T>) -> Result<T> {
+        if self.managed {
+            crate::budget::with_family_lock(run, action)
+        } else {
+            runmeta::with_lock(run, action)
+        }
+    }
+}
+
 fn enrich(
     req: &Request,
     run: &Path,
     snapshot: &Snapshot,
     fix: Option<&str>,
-    target: Option<&Path>,
+    pipeline: Option<&mut fix::Pipeline>,
 ) -> Result<Value> {
     if matches!(req.id, "claude" | "codex") && !req.consent {
         return Err("hosted service sends content externally and requires --allow-external".into());
     }
     let records = &snapshot.records;
-    let fix_target = fix.and(target);
-    let initial_head = fix_target.and_then(crate::proof::git_head);
+    let fix_target = snapshot.scope.as_ref().map(Scope::target);
+    let mut initial_head = None;
     let (data, files, class) = if let Some(fp) = fix {
         let f = records
             .iter()
             .find(|f| f.fingerprint == fp)
             .ok_or("fix requires a confirmed fingerprint")?;
-        let target = target.ok_or("fix requires --target")?;
+        let scope = snapshot.scope.as_ref().ok_or("fix requires --target")?;
+        let target = scope.target();
+        initial_head = crate::proof::git_head(target);
         if snapshot
             .locked_revision
             .as_ref()
@@ -416,7 +515,10 @@ fn enrich(
         {
             return Err("fix target revision differs from locked source_ref".into());
         }
-        let files = sources(f, target)?;
+        if let Some(p) = pipeline.filter(|_| !sensitive(f)) {
+            return p.execute(req, run, snapshot, f, target, initial_head.as_deref());
+        }
+        let files = sources(f, scope)?;
         if sensitive(f) {
             let summary = if f.attack_class == "sensor_hit" {
                 "Review the existing brief. Upgrade affected dependencies to a supported patched version. For exposed credentials rotate and remove them."
@@ -426,15 +528,7 @@ fn enrich(
             return Ok(json!({"deterministic":true,"summary":summary,"edits":[]}));
         }
         check_secrets(target, &files, &snapshot.secret_paths)?;
-        let snippets = files
-            .iter()
-            .map(|s| json!({"path":s.path,"excerpt":s.excerpt}))
-            .collect::<Vec<_>>();
-        (
-            json!({"finding":entry(f),"source":snippets}),
-            files,
-            Some(f.attack_class.as_str()),
-        )
+        (source_data(f, &files), files, Some(f.attack_class.as_str()))
     } else {
         (
             Value::Array(
@@ -457,6 +551,7 @@ fn enrich(
         let text = prompt(n, &data, class)?;
         if snapshot.managed {
             runmeta::update(run, |m| {
+                snapshot.unchanged(m)?;
                 crate::contract::check_remediation(
                     run,
                     m,
@@ -468,12 +563,7 @@ fn enrich(
             })?;
         } else {
             // A standalone archive has no family or call counter. Never downgrade a managed run.
-            runmeta::with_lock(run, || {
-                if runmeta::read_optional(run)?.is_some() {
-                    return Err("run metadata appeared; reload before dispatch".into());
-                }
-                Ok(())
-            })?;
+            runmeta::with_lock(run, || snapshot.archive(run))?;
         }
         Ok(text)
     })?;
@@ -563,6 +653,17 @@ fn stage(
             block("Proposed replacement", &edit["new_text"]);
         }
         block("Test idea", &p["test_idea"]);
+        for key in [
+            "status",
+            "risk",
+            "checks",
+            "diagnostics",
+            "files",
+            "patch_sha256",
+            "patch",
+        ] {
+            block(key, &p[key]);
+        }
     }
     tx.text(out.join(format!("{name}.json")), text);
     tx.text(out.join(format!("{name}.md")), md);
@@ -570,6 +671,9 @@ fn stage(
 }
 
 pub fn run(args: &[(&str, Option<&str>)]) -> Result<()> {
+    run_with(args, fix::Services::default())
+}
+fn run_with(args: &[(&str, Option<&str>)], services: fix::Services) -> Result<()> {
     let get = |key: &str| args.iter().find(|(k, _)| *k == key).and_then(|a| a.1);
     let run = Path::new(get("--run").ok_or("orchestrate requires --run")?);
     let out = get("--out").map(Path::new).unwrap_or(run);
@@ -591,6 +695,10 @@ pub fn run(args: &[(&str, Option<&str>)]) -> Result<()> {
     if provider.is_some_and(|p| !matches!(p, "local" | "ollama" | "lm-studio" | "claude" | "codex"))
     {
         return Err("unknown provider".into());
+    }
+    let mut pipeline = fix::Pipeline::options(args, services)?;
+    if fix.is_some() && matches!(provider, Some("claude" | "codex")) && !consent {
+        return Err("hosted service sends content externally and requires --allow-external".into());
     }
     let tokens = get("--context-tokens")
         .unwrap_or("8192")
@@ -617,7 +725,14 @@ pub fn run(args: &[(&str, Option<&str>)]) -> Result<()> {
     let proposal_name = fix
         .filter(|fp| crate::model::is_fingerprint(fp))
         .map(|fp| format!("fix-proposal-{fp}"));
-    let snapshot = load(run, out, target, proposal_name.as_deref())?;
+    let snapshot = load(
+        run,
+        out,
+        target,
+        fix,
+        proposal_name.as_deref(),
+        pipeline.is_some(),
+    )?;
     let records = &snapshot.records;
     platform::create_private_tree(out).map_err(|e| e.to_string())?;
     let result = provider.map(|id| {
@@ -629,7 +744,7 @@ pub fn run(args: &[(&str, Option<&str>)]) -> Result<()> {
             timeout,
             out,
         };
-        enrich(&req, run, &snapshot, fix, target)
+        enrich(&req, run, &snapshot, fix, pipeline.as_mut())
             .map_err(|e| format!("{id}: {}", platform::escape_controls(&redact(&e))))
     });
     let publish = |result: Option<Result<Value>>| -> Result<Option<String>> {
@@ -643,8 +758,14 @@ pub fn run(args: &[(&str, Option<&str>)]) -> Result<()> {
         let mut failure = None;
         match result {
             Some(Ok(v)) if fix.is_some() => {
-                let warning = "Unverified proposal. Owner approval and omgs prove required.";
-                let proposal = json!({"schema_version":1,"warning":warning,"fingerprint":fix,"model_written":v["deterministic"]!=true,"proposal":v});
+                let warning = match v["status"].as_str() {
+                    Some("VerifiedFixed") => {
+                        "Selected checks passed. Owner approval is still required."
+                    }
+                    Some(_) => "Unverified. Manual review required.",
+                    None => "Unverified proposal. Owner approval and omgs prove required.",
+                };
+                let proposal = json!({"schema_version":1,"warning":warning,"fingerprint":fix,"model_written":v["deterministic"]!=true && (v["status"].is_null() || v["patch"].as_str().is_some_and(|p| !p.is_empty())),"proposal":v});
                 stage(
                     &mut tx,
                     out,
@@ -671,15 +792,10 @@ pub fn run(args: &[(&str, Option<&str>)]) -> Result<()> {
         tx.commit()?;
         Ok(failure)
     };
-    let failure = if snapshot.managed && result.is_some() {
-        // Provider I/O is complete. Serialize admission and publication with
-        // cleanup. Closed runs can still receive a deterministic report.
-        crate::budget::with_family_lock(run, || {
-            if !inputs(run).is_ok_and(|data| digests(&data) == snapshot.digests) {
-                return Err("findings.json or sensors.json changed or became unreadable during generation. Discarded provider output. Rerun orchestrate.".into());
-            }
-            let current = runmeta::read(run)?;
-            match crate::budget::check_family_open_locked(run, &current) {
+    let failure = if result.is_some() && (snapshot.managed || pipeline.is_some()) {
+        snapshot.locked(run, || {
+            snapshot.check_inputs(run)?;
+            match snapshot.current(run) {
                 Ok(()) => publish(result),
                 Err(e) => publish(Some(Err(format!("provider output discarded: {e}")))),
             }
@@ -691,7 +807,13 @@ pub fn run(args: &[(&str, Option<&str>)]) -> Result<()> {
         "{} confirmed remediation entries. Wrote orchestration.json and orchestration.md.",
         records.len()
     ));
-    failure.map_or(Ok(()), Err)
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    if let Some(p) = pipeline {
+        p.finish(run, &snapshot)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -821,11 +943,12 @@ mod tests {
             &req,
             &root,
             &Snapshot {
+                scope: Some(Scope::whole(&root).unwrap()),
                 records: vec![f.clone()],
                 ..Default::default()
             },
             Some(&f.fingerprint),
-            Some(&root),
+            None,
         )
         .unwrap();
         assert_eq!(result["deterministic"], true);
@@ -837,7 +960,9 @@ mod tests {
             "src/node_modules/a.js",
         ] {
             f.location.path = path.into();
-            assert!(matches!(sources(&f,&root),Err(e) if e.contains("unsafe")));
+            assert!(
+                matches!(require_locations(&f,&Scope::whole(&root).unwrap()),Err(e) if e.contains("unsafe"))
+            );
         }
         std::fs::remove_dir_all(root).unwrap();
     }

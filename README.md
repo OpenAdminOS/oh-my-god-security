@@ -129,24 +129,39 @@ fails. The command records the error alongside deterministic results and exits n
 Managed runs charge one call against the shared budget at dispatch. Locked runs
 require readiness, a passed pilot and an exact guard provider and model match.
 For a hosted guard, supply `--model` explicitly. Standalone archives without run
-metadata have no shared budget. Managed runs discard provider output if either
-`findings.json` or `sensors.json` changes during generation. Standalone archives
-use the initial snapshot without this publication check.
+metadata have no shared budget. Managed runs and verified workflows discard output
+if `findings.json` or `sensors.json` changes during generation.
 
 For one proposed fix, use
 `omgs orchestrate --run RUN --target REPO --fix FINGERPRINT --provider local`.
 Keep the run and output separate from the target. Review `fix-proposal-<fingerprint>.json`
 and `fix-proposal-<fingerprint>.md` privately. A new proposal attempt clears
 the previous pair for that fingerprint. Locked proposals require target
-HEAD to match the contract revision. Check the working tree separately. Contract
-`scope` and `exclusions` are free text that `--fix` does not enforce.
+HEAD to match the contract revision. All locations must be in the recorded scope.
+Source reads refuse links and hardlinks. Archives without a recorded target use
+the whole supplied target.
 Credential, secret and generic sensor findings get deterministic briefs without
 sending source. Other proposals use bounded excerpts with best-effort redaction.
 Gitleaks and TruffleHog hits in any scoped file block sending source. Semgrep
 hits block it only when the rule name indicates a secret. Other rule names
 do not trigger this protection.
-Rotate and remove the secret first. Model text cannot change verdicts, gate decisions or target
-files. Obtain owner approval and verify with `omgs prove` before accepting a fix.
+Rotate and remove the secret first. Model output cannot change verdicts or apply itself.
+
+By default, `--fix` only proposes edits. Add `--check-cmd "project test"` with your
+project command, repeating the option for additional checks. Git workspaces start
+at HEAD and temporarily register a branch and worktree. The sandbox reproduces
+the retained failure, then checks the patch against that regression and each
+command. One retry can send bounded, best-effort-redacted check output to the
+provider. Contracted or restricted runs require manual review.
+
+Choose at most one action with these checks. `--export DIR` writes a private
+review bundle in a new directory, including an unverified patch when available.
+`--apply` updates the local target. `--draft-pr OWNER/REPO --base BRANCH` contacts
+the repository host and publishes a draft. Both require passing checks and
+typing `yes` at the terminal. Verification covers only the selected checks.
+Review the patch and obtain owner approval. The command exits nonzero for
+manual review or unsuccessful actions.
+
 The default `--context-tokens` is 8192 (maximum 262144) including a 2048-token
 output reserve. The default `--timeout-ms` is 180000 (range 1–600000).
 
