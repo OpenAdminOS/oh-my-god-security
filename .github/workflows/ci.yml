@@ -27,7 +27,9 @@ jobs:
         # MXC's macOS executor needs macOS 15 or later on Apple Silicon.
         os: [macos-15, ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # The macOS suite alone uses almost 30 minutes. Allow runner variance
+    # without changing any test or individual deadline.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

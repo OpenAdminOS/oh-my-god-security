@@ -31,6 +31,7 @@ pub mod policy;
 pub mod proof;
 pub mod proof_inputs;
 pub mod providers;
+pub mod remediation;
 pub mod report;
 pub mod review;
 pub mod route;

@@ -29,6 +29,7 @@ pub struct Scratch {
     root: PathBuf,
     lock: Option<File>,
     removed: bool,
+    pub(crate) defer_removal: bool,
     parent_handle: File,
     root_handle: File,
 }
@@ -50,7 +51,7 @@ impl Scratch {
         kind: &str,
         check: impl FnOnce(&Path) -> Result<(), String>,
     ) -> Result<Self, String> {
-        if !["gate", "sensor"].contains(&kind) {
+        if !["gate", "sensor", "fix"].contains(&kind) {
             return Err("invalid scratch kind".into());
         }
         platform::check_private_dir(parent).map_err(|e| e.to_string())?;
@@ -94,6 +95,7 @@ impl Scratch {
                         root,
                         lock: Some(lock),
                         removed: false,
+                        defer_removal: false,
                         parent_handle,
                         root_handle,
                     })
@@ -146,6 +148,9 @@ impl Scratch {
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
+        if self.defer_removal {
+            return;
+        }
         if let Err(e) = self.cleanup() {
             crate::out::err(&platform::escape_controls(&e));
         }
@@ -189,10 +194,13 @@ fn name_for(root: &Path) -> Result<String, String> {
         .ok_or_else(|| "invalid scratch name".into())
 }
 fn valid_name(name: &str) -> bool {
-    ["omgs-gate-", "omgs-sensor-"].iter().any(|prefix| {
-        name.strip_prefix(prefix)
-            .is_some_and(|nonce| nonce.len() == 64 && nonce.bytes().all(|b| b.is_ascii_hexdigit()))
-    })
+    ["omgs-gate-", "omgs-sensor-", "omgs-fix-"]
+        .iter()
+        .any(|prefix| {
+            name.strip_prefix(prefix).is_some_and(|nonce| {
+                nonce.len() == 64 && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        })
 }
 fn validate_held(root: &File, name: &str) -> Result<(), String> {
     validate_held_checked(root, name, &|| Ok(()))
@@ -276,6 +284,20 @@ fn remove_layout(
     fs::remove_file(root, std::ffi::OsStr::new(LOCK))?;
     fs::remove_root(parent, path.file_name().unwrap(), root)
 }
+fn reservation(root: &File) -> std::io::Result<Vec<u8>> {
+    use std::ffi::OsStr;
+    let payload = fs::open(root, OsStr::new(PAYLOAD), true)?;
+    let file = fs::open(
+        &payload,
+        OsStr::new(crate::remediation::workspace::RECORD),
+        false,
+    )?;
+    platform::check_private_file(&file)?;
+    if !platform::is_single_link_file(&file)? {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    platform::read_bounded_file(file, 65536)
+}
 fn recover_in(parent: &Path) -> Result<Vec<String>, String> {
     let held = fs::open_parent(parent).map_err(|e| e.to_string())?;
     recover_held(parent, &held, &crate::supervise::check_interrupted, || {})
@@ -286,11 +308,15 @@ fn recover_held(
     check: &impl Fn() -> std::io::Result<()>,
     mut after_validate: impl FnMut(),
 ) -> Result<Vec<String>, String> {
+    let deadline = crate::clone::Deadline::after(12000);
     let mut warnings = Vec::new();
     for name in fs::names_checked(held, check).map_err(|e| e.to_string())? {
         check().map_err(|e| e.to_string())?;
         let name_text = name.to_string_lossy();
-        if !name_text.starts_with("omgs-gate-") && !name_text.starts_with("omgs-sensor-") {
+        if !["omgs-gate-", "omgs-sensor-", "omgs-fix-"]
+            .iter()
+            .any(|prefix| name_text.starts_with(prefix))
+        {
             continue;
         }
         let path = parent.join(&name);
@@ -312,6 +338,13 @@ fn recover_held(
             let root = fs::pin_removal(&root).map_err(|e| e.to_string())?;
             validate_held_checked(&root, &name_text, check)?;
             after_validate();
+            if name_text.starts_with("omgs-fix-") {
+                match reservation(&root) {
+                    Ok(bytes) => crate::remediation::workspace::recover(&path, &bytes, deadline)?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
             remove_layout(held, &root, &path, &mut Some(lock), check, |root| {
                 fs::remove_checked(root, std::ffi::OsStr::new(PAYLOAD), check)
             })

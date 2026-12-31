@@ -3,6 +3,90 @@
 Start with the [README](../README.md) for installation and a first review.
 This page preserves the detailed execution and operator contracts.
 
+## Remediation library
+
+`remediation::prepare` takes an existing finding. Supply the target root for
+binary header checks and the retained sensor report for secret attribution.
+The result is a manual checklist or a review brief. The path list is proposed
+scope only. A brief grants no permission to edit, execute or publish changes.
+Planning creates no checkout. Use `FixBrief::with_record` for the retained
+test path and redacted command, and `export_run_review` for a validated handoff.
+
+`remediation::workspace::Workspace::new` starts Git checkouts at HEAD.
+Untracked edits and ignored dependencies are absent, and submodules are
+not populated. Use `Workspace::folder` explicitly for a non-Git folder nested
+in a repository. Folder copies include ignored files in the baseline.
+Embedded Git metadata is refused before staging, including in folder copies.
+Confine writers to the checkout. The private index and administrative data
+outside it must remain trusted. Call `cleanup` to surface removal failures.
+After a crash, scratch recovery checks repository identities, the reservation
+reflog entry, branch tip and worktree registration before removing stale Git
+state. Mismatches can leave a branch or registration for manual inspection.
+If a linked target worktree is deleted after a crash, inspect the main
+repository and manually delete any leftover `omgs/fix-<id>` branch.
+
+`remediation::remediate` checks the original retained regression in MXC before
+dispatch. A patch must pass policy, the same regression and every supplied
+project command. Supply at least one command. A failed candidate gets one
+retry. Missing execution support, exhausted allowances and provider errors
+leave the result in manual review. Contracted runs and runs with a restricted
+target scope require manual review. Managed runs charge each dispatch and
+admit each sandbox command separately. Project commands default to 600,000 ms
+each. Set `Request::build_timeout_ms` to override that limit. The retained
+test keeps its recorded timeout. Baseline timeouts stop dispatch. A timeout
+after a change can trigger the one retry.
+
+Manifest edits are checked even for explicitly allowed paths. Only version
+ranges in npm and Composer dependency fields, Cargo dependency assignments
+without source overrides and versioned requirements are eligible. npm and Cargo
+lockfiles must retain the same source set, even when removing the final
+package from a registry. npm checks every locked package, including workspace
+dependencies. npm lockfiles with bundled dependencies or packages shipping
+their own shrinkwrap always require manual review.
+Registry bumps need a new integrity hash and a tarball URL
+matching the full package name and version. Existing integrity-only entries may
+stay integrity-only. Both npm trees must agree on package versions. Workspace
+directories allow only dependency range changes.
+Changes to hash-pinned multi-line requirements and requirements with trailing
+comments need manual review. New Go requirements need matching module
+hashes in the captured `go.sum`. Go replacements require manual review.
+pnpm, Yarn, Poetry, uv, Composer, Bun and Pipfile lockfiles, executable manifests and
+`pyproject.toml` (including `[project]` dependencies) require manual review.
+Policy violations get one retry and preserve the rejected patch.
+
+A locked execution contract pins the source revision and dispatch IDs.
+Such a run cannot use this pipeline directly. Create a separate linked fix
+run with its own approved revision and dispatch bindings for the contracted
+workflow, or export the handoff for manual review. Keep the original lock.
+
+`remediate_with_verifier` trusts the supplied verifier to authorize shipping.
+For an attributed sensor hit, the default verifier reruns the offline sensors
+on the isolated baseline and each candidate using disposable private storage.
+Use `ReportVerifier::new` to supply fresh reports for the provided checkout.
+Both paths check retained identities across line changes and refuse incomplete
+coverage, missing original files and matching issues newly reported elsewhere.
+
+Only `VerifiedFixed` results can be applied or published. Inspect the patch
+digest and files in the apply callback. Apply rehearses the patch on copies
+of affected files and installs synced temporary siblings by rename.
+Read-only inputs are refused. Failed writes, interrupted operations and failed
+checks trigger reverse-order rollback. If restoration fails, inspect the
+reported private backup directory for original bytes before retrying.
+Remove that directory after recovery. Publication also requires confirming
+the GitHub repository, visibility, branches and draft text. The local HEAD
+must already be contained in the selected remote base. Push uses only the
+GitHub CLI credential helper with the same authentication environment as
+draft creation. Push keeps system and global proxy and CA settings.
+Publication errors include bounded, redacted diagnostics. A local retention
+failure reports the pushed commit.
+After retention the branch survives even if draft creation fails. `Remediation::export`
+includes status and diagnostics and uses the validated handoff when the run
+contains findings. The exported patch may contain sensitive text.
+
+`remediation::export_review` writes a caller-supplied patch verbatim and a
+manual review prompt to a new directory outside the target. Check the patch
+for sensitive contents before sharing. Only the brief diagnostics are redacted.
+
 ## Remediation reports
 
 `omgs orchestrate --run RUN` reads the validated publication view under the archive

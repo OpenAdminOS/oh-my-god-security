@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Added library support for classifying existing findings, preparing defensive
+  review briefs and routing secrets and compiled artifacts to manual checklists.
+- Added isolated Git and folder workspaces with candidate patch checks and
+  manual review export.
+- Added sandbox regression and project checks, one retry, and confirmation
+  gates for working-tree application and draft pull requests.
+- Added recovery for abandoned fix worktrees, rollback for failed local
+  writes and isolated draft publication credentials. Refuse nested Git
+  metadata and missing or relocated evidence during patch verification.
+- Recheck attributed findings with offline sensors on the isolated baseline
+  and each candidate. Missing coverage requires manual review.
+- Install rehearsed changes with per-file replacement and retain private
+  originals if rollback fails. Preserve Git proxy and CA configuration for
+  pushes and surface redacted publication errors.
 - Added `omgs providers`, informational doctor checks and local model recommendations.
 - Added deterministic confirmed remediation reports with optional provider summaries
   and owner-reviewed fix proposals. Hosted use requires explicit external consent.
