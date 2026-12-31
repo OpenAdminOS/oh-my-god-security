@@ -447,6 +447,32 @@ fn malformed_output_is_a_gap_without_persisting_partial_hits_or_secrets() {
 }
 
 #[test]
+fn gitleaks_failure_gaps_include_version_requirement() {
+    if !ready() {
+        return;
+    }
+    for (exit, reason) in [
+        (
+            126,
+            "scan failed, timed out, or output incomplete (exit=126)",
+        ),
+        (0, "malformed JSON output or missing required metadata"),
+    ] {
+        let f = Fixture::new();
+        f.tool("gitleaks", "", exit);
+        f.tool("trufflehog", "invalid", exit);
+        let report = read(&f.init("run").join("sensors.json"));
+        let gaps = report["gaps"].as_array().unwrap();
+        let expected = format!("gitleaks: {reason}; check the installed version (OMGS requires gitleaks 8.23.0 or newer)");
+        assert!(gaps.contains(&json!(expected)), "{gaps:?}");
+        assert!(!gaps
+            .iter()
+            .any(|g| g.as_str().unwrap().starts_with("trufflehog:")
+                && g.as_str().unwrap().contains("8.23.0")));
+    }
+}
+
+#[test]
 fn capped_and_failed_scans_are_gaps_not_zero_hit_successes() {
     if !ready() {
         return;

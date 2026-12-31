@@ -594,9 +594,14 @@ fn run_offline(
     report
         .gaps
         .extend(gaps.into_iter().map(|g| format!("{tool}: {g}")));
+    let version_hint = if tool == "gitleaks" {
+        "; check the installed version (OMGS requires gitleaks 8.23.0 or newer)"
+    } else {
+        ""
+    };
     if code != 0 && !(matches!(tool, "osv-scanner" | "semgrep" | "gitleaks") && code == 1) {
         report.gaps.push(format!(
-            "{tool}: scan failed, timed out, or output incomplete (exit={code})"
+            "{tool}: scan failed, timed out, or output incomplete (exit={code}){version_hint}"
         ));
         return;
     }
@@ -638,7 +643,7 @@ fn run_offline(
             report.hits.extend(hits);
         }
         Err(()) => report.gaps.push(format!(
-            "{tool}: malformed JSON output or missing required metadata"
+            "{tool}: malformed JSON output or missing required metadata{version_hint}"
         )),
     }
 }
