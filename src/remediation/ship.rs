@@ -222,7 +222,10 @@ impl Remediation {
     }
 
     pub fn export(&self, destination: &Path) -> Result<(), String> {
-        let brief = self.brief.as_ref().ok_or("checklist has no patch")?;
+        let brief = self
+            .brief
+            .as_ref()
+            .ok_or_else(|| format!("{:?}: no patch to export; see fix proposal", self.status))?;
         let status = format!(
             "{:?}\n\n{}",
             self.status,
