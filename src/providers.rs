@@ -142,7 +142,15 @@ fn models(id: &str, port: u16, end: Instant) -> Result<Vec<Model>> {
             return Err("duplicate model".into());
         }
         if ollama {
+            let bert = |v: &Value| {
+                v.as_str()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("bert"))
+            };
             if cloud(name)
+                || bert(&m["details"]["family"])
+                || m["details"]["families"]
+                    .as_array()
+                    .is_some_and(|families| families.iter().any(bert))
                 || ["remote_host", "remote_model"]
                     .iter()
                     .any(|k| m.get(k).is_some_and(|v| v != ""))
@@ -154,10 +162,12 @@ fn models(id: &str, port: u16, end: Instant) -> Result<Vec<Model>> {
             return Err("invalid runtime model metadata".into());
         } else if (!legacy
             && (m["state"] != "loaded" || !matches!(m["type"].as_str(), Some("llm" | "vlm"))))
-            || name.to_lowercase().contains("embed")
             || m["type"] == "embeddings"
             || m["type"] == "embedding"
         {
+            continue;
+        }
+        if name.to_ascii_lowercase().contains("embed") {
             continue;
         }
         let context = m
@@ -332,13 +342,14 @@ impl Request<'_> {
                 payload["max_tokens"] = json!(OUTPUT);
                 ("/v1/chat/completions", "/choices/0/message/content")
             };
-            let response = http(port, path, Some(payload), end)?;
+            let chat_error = |e: &str| format!("{id} model {}: {e}", m.name);
+            let response = http(port, path, Some(payload), end).map_err(|e| chat_error(&e))?;
             let content = response
                 .pointer(selector)
                 .and_then(Value::as_str)
-                .ok_or("invalid chat response")?;
+                .ok_or_else(|| chat_error("invalid chat response"))?;
             if content.trim().is_empty() {
-                return Err(format!("{id} returned empty message content"));
+                return Err(chat_error("empty message content"));
             }
             return Ok(content.to_owned());
         }
@@ -574,9 +585,13 @@ mod tests {
     #[test]
     fn local_selection() {
         let version = ok(json!({"version":"1"}));
-        let tags = ok(
-            json!({"models":[{"name":"a:cloud"},{"name":"b-cloud"},{"name":"cloud"},{"name":"c","remote_model":"hosted"},{"name":"d","remote_host":"remote"},{"name":"z"}]}),
-        );
+        let tags = ok(json!({"models":[
+            {"name":"a:cloud"},{"name":"b-cloud"},{"name":"cloud"},
+            {"name":"c","remote_model":"hosted"},{"name":"d","remote_host":"remote"},
+            {"name":"nomic-EMBED-text:latest"},{"name":"bge-m3","details":{"family":"BERT"}},
+            {"name":"all-minilm","details":{"families":[null,"other","nomic-bert"]}},
+            {"name":"z","details":42}
+        ]}));
         let req = Request {
             id: "local",
             model: None,
@@ -612,19 +627,21 @@ mod tests {
         assert!(
             requests[2].contains("\"think\":false") && requests[2].contains("\"format\":\"json\"")
         );
-        let (port, server) = serve(
-            vec![
-                version.clone(),
-                tags.clone(),
-                ok(json!({"message":{"content":""}})),
-            ],
-            false,
-        );
-        assert!(req
-            .local(|_, _, _| Ok("hello".into()), &[("ollama", port)])
-            .unwrap_err()
-            .contains("empty message"));
-        server.join().unwrap();
+        for (reply, reason) in [
+            (ok(json!({"message":{"content":""}})), "empty message"),
+            (ok(json!({})), "invalid chat response"),
+            ("HTTP/1.0 500 Error\r\n\r\n".into(), "HTTP request refused"),
+        ] {
+            let (port, server) = serve(vec![version.clone(), tags.clone(), reply], false);
+            let error = req
+                .local(|_, _, _| Ok("hello".into()), &[("ollama", port)])
+                .unwrap_err();
+            assert!(
+                error.contains("model z:") && error.contains(reason),
+                "{error}"
+            );
+            server.join().unwrap();
+        }
         let (port, server) = serve(vec![version, tags], false);
         assert!(Request {
             model: Some("d"),
