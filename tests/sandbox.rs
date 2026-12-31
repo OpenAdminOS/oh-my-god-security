@@ -4312,6 +4312,65 @@ fn planted_fifo_markers_never_block_the_capture_helper() {
 }
 
 #[test]
+fn unknown_backend_refuses_before_lookup_and_never_runs_a_workload() {
+    let d = scratch("backend-refusal");
+    for (args, exit) in [
+        (vec!["doctor"], 1),
+        (vec!["doctor", "--live"], 3),
+        (vec!["prove", "--cmd", "echo WORKLOAD_STARTED"], 3),
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"))
+            .args(&args)
+            .env("OMGS_HOME", &d)
+            .env("OMGS_MXC_EXEC", d.join("absent"))
+            .env("OMGS_SANDBOX_BACKEND", "invalid\nvalue")
+            .output()
+            .unwrap();
+        let t = text(&out);
+        assert_eq!(out.status.code(), Some(exit), "{t}");
+        assert!(t.contains("invalid OMGS_SANDBOX_BACKEND"), "{t}");
+        assert!(!t.contains("WORKLOAD_STARTED") && !t.contains("invalid\nvalue"));
+        assert!(!t.contains("OMGS_MXC_EXEC is set"), "{t}");
+        if args[0] == "doctor" {
+            assert!(
+                t.contains("availability=misconfigured") && t.contains("hint: Unset"),
+                "{t}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn doctor_distinguishes_unavailable_and_mismatched_executors() {
+    if omgs::sandbox::this_executor().is_err() {
+        return;
+    }
+    let d = scratch("backend-digest");
+    let path = d.join("executor");
+    for (selection, expected) in [("auto", "executor_missing"), ("mxc", "digest_mismatch")] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"))
+            .arg("doctor")
+            .env("OMGS_HOME", &d)
+            .env("OMGS_MXC_EXEC", &path)
+            .env("OMGS_SANDBOX_BACKEND", selection)
+            .output()
+            .unwrap();
+        let t = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{t}");
+        assert!(
+            t.contains(&format!(
+                "mxc {}, availability={expected}",
+                omgs::sandbox::MXC_VERSION
+            )),
+            "{t}"
+        );
+        std::fs::write(&path, "wrong executor").unwrap();
+    }
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
 fn remediation_validation_regression() {
     use omgs::remediation::{remediate, FixBrief, FixProvider, Request, Status};
     if !mxc_ready() {

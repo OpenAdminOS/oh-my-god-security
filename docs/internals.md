@@ -13,6 +13,7 @@ Planning creates no checkout. Use `FixBrief::with_record` for the retained
 test path and redacted command, and `export_run_review` for a validated handoff.
 
 `remediation::workspace::Workspace::new` starts Git checkouts at HEAD.
+A temporary branch and worktree registration exist in Git metadata during the run.
 Untracked edits and ignored dependencies are absent, and submodules are
 not populated. Use `Workspace::folder` explicitly for a non-Git folder nested
 in a repository. Folder copies include ignored files in the baseline.
@@ -91,7 +92,12 @@ for sensitive contents before sharing. Only the brief diagnostics are redacted.
 
 `omgs orchestrate --run RUN` reads the validated publication view under the archive
 lock. The snapshot contains confirmed remediation entries and optional unreviewed
-sensor aggregates. Provider output stays separate. For proposals the guide selector
+sensor aggregates. Fixes screen all locations before proof validation and read
+single-link files through the saved scope. `--check-cmd` selects isolated
+verification. A retry includes bounded, best-effort-redacted check output.
+Publication precedes export, apply or draft creation. The CLI rechecks inputs,
+scope and family state before shipping and after terminal confirmation.
+Provider output stays separate. For proposals the guide selector
 includes fixer restrictions and relevant intent questions, with a byte estimate of
 one token per three bytes rounded up. Each edit must match unique text inside a
 sent excerpt and avoid redacted lines and other edits. See the [provider and
@@ -318,9 +324,18 @@ owner-private artifact policy; it is never copied into the workspace.
 
 ## Optional local sensors
 
-`audit init` and `check` look for installed sensors on PATH (PATH plus native
-PATHEXT extensions on Windows). They read source and dependency files as data,
-never run target builds, tests or package scripts, and install nothing.
+`audit init` and `check` look first in `<OMGS data dir>/scanners/` for
+`gitleaks`, `semgrep`, `trufflehog` and `osv-scanner` (add `.exe` on Windows).
+The operator supplies and verifies these executables. OMGS installs nothing.
+Use an owner-private directory and regular, single-link files owned by the
+current user. On Unix use mode 0700 for the directory and executables.
+Group or world write access and set-ID bits on executables are refused.
+
+An absent entry permits a PATH lookup with native PATHEXT extensions on
+Windows. An unsafe directory or invalid entry produces a gap and blocks
+PATH substitution. `omgs doctor` reports the selected path, its source and
+missing local prerequisites without launching any scanner. Sensor inputs
+are data only. Sensors never run target builds, tests or package scripts.
 `audit init --no-sensors` skips them.
 
 All sensor scanners run inside the same SHA-256 pinned Microsoft MXC executors

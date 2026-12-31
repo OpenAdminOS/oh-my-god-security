@@ -343,7 +343,7 @@ pub fn check_numeric_fields(meta: &Map<String, Value>) -> Result<(), String> {
                 "green-fixer" => "guard",
                 other => other,
             };
-            if !attempts.get(id).is_some_and(|a| a.role == expected) {
+            if attempts.get(id).is_none_or(|a| a.role != expected) {
                 return Err("accounting key must match a recorded attempt and role".into());
             }
         }

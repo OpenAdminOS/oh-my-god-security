@@ -96,7 +96,10 @@ credentials or telemetry and has a short deadline and output cap. `watch` serves
 only loopback HTTP, and its status needs a per-run token in the printed URL; keep that URL to
 yourself. The installer downloads release assets over
 HTTPS after consent. Sensors use local tools and local data inside MXC with the
-network denied. Semgrep requires an existing local rules file or directory in
+network denied. `omgs doctor` shows [operator-installed sensors](docs/internals.md#optional-local-sensors),
+their paths and missing prerequisites. A private `<OMGS data dir>/scanners/`
+entry takes precedence over PATH. Invalid entries block substitution.
+Semgrep requires an existing local rules file or directory in
 `OMGS_SEMGREP_CONFIG`; registry shorthand and URL values do not enable fetching.
 Download rules separately before scanning if needed. OSV database preparation is
 opt-in and separate from proof execution. At this revision the binary only detects
@@ -149,24 +152,39 @@ fails. The command records the error alongside deterministic results and exits n
 Managed runs charge one call against the shared budget at dispatch. Locked runs
 require readiness, a passed pilot and an exact guard provider and model match.
 For a hosted guard, supply `--model` explicitly. Standalone archives without run
-metadata have no shared budget. Managed runs discard provider output if either
-`findings.json` or `sensors.json` changes during generation. Standalone archives
-use the initial snapshot without this publication check.
+metadata have no shared budget. Managed runs and verified workflows discard output
+if `findings.json` or `sensors.json` changes during generation.
 
 For one proposed fix, use
 `omgs orchestrate --run RUN --target REPO --fix FINGERPRINT --provider local`.
 Keep the run and output separate from the target. Review `fix-proposal-<fingerprint>.json`
 and `fix-proposal-<fingerprint>.md` privately. A new proposal attempt clears
 the previous pair for that fingerprint. Locked proposals require target
-HEAD to match the contract revision. Check the working tree separately. Contract
-`scope` and `exclusions` are free text that `--fix` does not enforce.
+HEAD to match the contract revision. All locations must be in the recorded scope.
+Source reads refuse links and hardlinks. Archives without a recorded target use
+the whole supplied target.
 Credential, secret and generic sensor findings get deterministic briefs without
 sending source. Other proposals use bounded excerpts with best-effort redaction.
 Gitleaks and TruffleHog hits in any scoped file block sending source. Semgrep
 hits block it only when the rule name indicates a secret. Other rule names
 do not trigger this protection.
-Rotate and remove the secret first. Model text cannot change verdicts, gate decisions or target
-files. Obtain owner approval and verify with `omgs prove` before accepting a fix.
+Rotate and remove the secret first. Model output cannot change verdicts or apply itself.
+
+By default, `--fix` only proposes edits. Add `--check-cmd "project test"` with your
+project command, repeating the option for additional checks. Git workspaces start
+at HEAD and temporarily register a branch and worktree. The sandbox reproduces
+the retained failure, then checks the patch against that regression and each
+command. One retry can send bounded, best-effort-redacted check output to the
+provider. Contracted or restricted runs require manual review.
+
+Choose at most one action with these checks. `--export DIR` writes a private
+review bundle in a new directory, including an unverified patch when available.
+`--apply` updates the local target. `--draft-pr OWNER/REPO --base BRANCH` contacts
+the repository host and publishes a draft. Both require passing checks and
+typing `yes` at the terminal. Verification covers only the selected checks.
+Review the patch and obtain owner approval. The command exits nonzero for
+manual review or unsuccessful actions.
+
 The default `--context-tokens` is 8192 (maximum 262144) including a 2048-token
 output reserve. The default `--timeout-ms` is 180000 (range 1–600000).
 
@@ -402,6 +420,7 @@ secrets are listed separately in [SECURITY.md](SECURITY.md#release-owner-configu
 | `OMGS_RELEASE_BASE` | Installer only: HTTPS release asset base or absolute offline bundle directory; defaults to the tag from `skill/VERSION`. A custom source still requires checksums, signatures and pins. |
 | `OMGS_UPDATE_REMOTE` | Update-check tag source; defaults to `https://github.com/OpenAdminOS/oh-my-god-security.git`. Supports HTTPS mirrors and local Git repositories, passed as one argument without a shell. Other Git transports are disabled. Empty or failed lookups are silent. |
 | `OMGS_OSV_DB` | Existing offline OSV cache root, containing `osv-scanner/<ecosystem>/all.zip`; defaults to `<OMGS data dir>/osv-db`. |
+| `OMGS_SANDBOX_BACKEND` | Unset, empty, `auto` and `mxc` select pinned MXC. Any other value blocks proofs and sensors. Run `omgs doctor` for the availability code and guidance. |
 | `OMGS_MXC_EXEC` | Explicit executor path, authoritative and SHA-256 pinned; otherwise data directory then PATH. |
 | `OMGS_BROWSER` | Absolute path of the headless browser `prove --screenshots` uses; its directory becomes a read-only grant. Defaults to Chrome, Edge or Chromium install locations on Linux; required on macOS; screenshots are unavailable on Windows. |
 | `OMGS_SCREENSHOT` | Set inside `prove --screenshots` workloads to the capture helper in scratch. |

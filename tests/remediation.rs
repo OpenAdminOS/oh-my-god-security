@@ -48,6 +48,17 @@ impl Fixture {
         let target = target.canonicalize().unwrap();
         let mut spec = omgs::policy::Scope::whole(&target).unwrap().spec().clone();
         spec.include = vec![omgs::contract::Rule::Path { path: "app".into() }];
+        self.bind_scope(meta, &target, revision, spec);
+    }
+    #[cfg(unix)]
+    fn bind_scope(
+        &self,
+        meta: &mut Value,
+        target: &Path,
+        revision: &str,
+        spec: omgs::contract::TargetScope,
+    ) {
+        let target = target.canonicalize().unwrap();
         meta["target"] = json!(target);
         meta["source_ref"] = json!(revision);
         meta["target_scope"] = json!(spec);
@@ -437,6 +448,31 @@ fn locked_proposal_checks_head_before_charging() {
     assert!(!f.0.join("prompt-copy").exists());
     assert_eq!(f.read("run-metadata.json"), meta);
     fs::write(&head, revision).unwrap();
+    let review = f
+        .cmd()
+        .env("HOME", &f.0)
+        .args([
+            "--provider",
+            "codex",
+            "--model",
+            "example",
+            "--allow-external",
+            "--fix",
+            "omgs-d7c7756a1f68ec92",
+            "--check-cmd",
+            "test",
+            "--target",
+        ])
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(
+        !review.status.success()
+            && String::from_utf8_lossy(&review.stderr).contains("NeedsManualReview"),
+        "{review:?}"
+    );
+    assert!(!f.0.join("prompt-copy").exists());
+    assert_eq!(f.read("run-metadata.json"), meta);
     let r = fix();
     assert!(r.status.success(), "{r:?}");
     assert_eq!(f.read("run-metadata.json")["agent_calls_used"], 1);
@@ -579,5 +615,193 @@ fn changed_inputs_discard_provider_output() {
             let name = name.to_string_lossy();
             !name.starts_with("fix-proposal") && !name.starts_with("orchestration.")
         }));
+    }
+}
+
+#[test]
+fn pipeline_options_require_explicit_verification() {
+    let f = Fixture::new();
+    for (args, reason) in [
+        (vec!["--check-cmd", "test"], "--fix"),
+        (vec!["--apply"], "--check-cmd"),
+        (vec!["--export", "new"], "--check-cmd"),
+        (vec!["--draft-pr", "owner/repo"], "--base"),
+        (vec!["--base", "main"], "--draft-pr"),
+        (
+            vec!["--draft-pr", "owner/repo", "--base", "main"],
+            "--check-cmd",
+        ),
+        (
+            vec!["--apply", "--export", "new", "--check-cmd", "test"],
+            "mutually exclusive",
+        ),
+        (
+            vec![
+                "--draft-pr",
+                "owner/repo",
+                "--base",
+                "main",
+                "--apply",
+                "--check-cmd",
+                "test",
+            ],
+            "mutually exclusive",
+        ),
+        (vec!["--fix", "id", "--check-cmd", "test"], "--target"),
+        (
+            vec![
+                "--fix",
+                "id",
+                "--target",
+                "absent",
+                "--provider",
+                "codex",
+                "--check-cmd",
+                "--test",
+                "--check-cmd",
+                "test",
+            ],
+            "--allow-external",
+        ),
+    ] {
+        let output = f.cmd().args(args).output().unwrap();
+        assert!(
+            !output.status.success() && String::from_utf8_lossy(&output.stderr).contains(reason),
+            "{output:?}"
+        );
+    }
+    assert!(!f.0.join("run/orchestration.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn scope_precedes_source_and_dispatch() {
+    use omgs::contract::Rule;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    fn inspect(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                inspect(&path)
+            } else {
+                assert!(!String::from_utf8_lossy(&fs::read(path).unwrap())
+                    .contains("EXCLUDED_SENTINEL"));
+            }
+        }
+    }
+    for case in [
+        "exclude",
+        "include",
+        "mixed",
+        "link",
+        "hardlink",
+        "credential",
+        "allowed",
+        "restricted",
+    ] {
+        let f = Fixture::new();
+        let target = f.0.join("repo");
+        let run = f.0.join("run");
+        let source = target.join("app/api/a/route.ts");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::create_dir(target.join("private")).unwrap();
+        let excluded = target.join("private/hidden");
+        fs::write(&excluded, "EXCLUDED_SENTINEL").unwrap();
+        fs::write(&source, "return value;").unwrap();
+        let mut spec = omgs::policy::Scope::whole(&target).unwrap().spec().clone();
+        spec.exclude = vec![Rule::Path {
+            path: "private".into(),
+        }];
+        if case == "include" {
+            spec.exclude.clear();
+            spec.include = vec![Rule::Path { path: "app".into() }];
+        }
+        let mut meta = f.read("run-metadata.json");
+        f.bind_scope(&mut meta, &target, "working tree", spec);
+        omgs::runmeta::write_atomic(&run.join("run-metadata.json"), &meta.to_string()).unwrap();
+        let mut findings = f.read("findings.json");
+        let first = &mut findings["findings"][0];
+        if case == "credential" {
+            let class = "secret_disclosure";
+            first["attack_class"] = json!(class);
+            first["fingerprint"] = json!(omgs::fingerprint(
+                class,
+                first["entry_point"].as_str().unwrap(),
+                first["sink"].as_str().unwrap(),
+                first["boundary"].as_str().unwrap()
+            ));
+            let mut proof = f.read("proofs/1.json");
+            proof["finding"] = first["fingerprint"].clone();
+            omgs::runmeta::write_atomic(&run.join("proofs/1.json"), &proof.to_string()).unwrap();
+        }
+        match case {
+            "mixed" => {
+                first["locations"] = json!([{"path":"private/hidden"}]);
+                fs::set_permissions(&source, fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            "link" | "hardlink" => {
+                fs::remove_file(&source).unwrap();
+                if case == "link" {
+                    symlink(&excluded, &source).unwrap()
+                } else {
+                    fs::hard_link(&excluded, &source).unwrap()
+                }
+            }
+            "allowed" => {
+                first["trace"] = json!([
+                    {"location":{"path":"vendor/lib.rs","line":1},"note":"library call"},
+                    {"location":{"path":"private/hidden","line":1},"note":"internal call"}
+                ]);
+                fs::set_permissions(&excluded, fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            "restricted" => (),
+            _ => {
+                first["location"]["path"] = json!("private/hidden");
+                fs::set_permissions(&excluded, fs::Permissions::from_mode(0o000)).unwrap();
+            }
+        }
+        let fp = first["fingerprint"].as_str().unwrap().to_owned();
+        omgs::runmeta::write_atomic(&run.join("findings.json"), &findings.to_string()).unwrap();
+        f.fake("codex",r#"echo '{"summary":"guard","test_idea":"check","edits":[{"path":"app/api/a/route.ts","old_text":"return value;","new_text":"return checked;"}]}' > message"#);
+        let mut cmd = f.cmd();
+        cmd.env("HOME", &f.0)
+            .args([
+                "--provider",
+                "codex",
+                "--allow-external",
+                "--fix",
+                &fp,
+                "--target",
+            ])
+            .arg(&target);
+        if case == "restricted" {
+            cmd.args(["--check-cmd", "test"]);
+        }
+        let o = cmd.output().unwrap();
+        assert_eq!(o.status.success(), case == "allowed", "{case}: {o:?}");
+        assert_eq!(f.0.join("prompt-copy").exists(), case == "allowed");
+        if case == "allowed" {
+            let prompt = fs::read_to_string(f.0.join("prompt-copy")).unwrap();
+            assert!(prompt.contains("return value;"));
+            for hidden in ["vendor/lib.rs", "private/hidden", "EXCLUDED_SENTINEL"] {
+                assert!(!prompt.contains(hidden));
+            }
+            assert_eq!(f.read("run-metadata.json")["agent_calls_used"], 1);
+        } else {
+            assert_eq!(
+                f.read("run-metadata.json")["agent_calls_used"],
+                meta["agent_calls_used"]
+            );
+            let expected = match case {
+                "restricted" => "NeedsManualReview",
+                "link" | "hardlink" => "link",
+                _ => "outside target scope",
+            };
+            assert!(
+                String::from_utf8_lossy(&o.stderr).contains(expected),
+                "{case}: {o:?}"
+            );
+        }
+        inspect(&run);
     }
 }

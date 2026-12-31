@@ -18,8 +18,10 @@ Run output describes vulnerabilities in the audited codebase. Keep it outside th
 
 Use only trusted local runtime endpoints and coding CLI installations. Selecting an
 external remediation provider with `--allow-external` can disclose finding details
-and source excerpts. Redaction cannot guarantee removal of all sensitive data.
-Treat proposals as untrusted text. Obtain owner approval and replay the proof.
+and scoped source excerpts. With `--check-cmd`, a retry may also send bounded
+check output. Redaction is best effort. Protect patches and exports as source.
+Treat proposals as untrusted. Applying or publishing a draft requires passing
+the selected checks and terminal approval. Review the destination before sharing.
 
 ## Verifying a release
 

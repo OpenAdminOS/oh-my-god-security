@@ -1433,3 +1433,144 @@ fn gitleaks_ignore_files_are_removed_from_the_staged_input() {
     assert!(f.target.join("vendor/.gitleaksignore").exists());
     assert!(f.target.join("tests/.gitleak\u{17f}ignore").exists());
 }
+
+#[test]
+fn invalid_backend_selection_prevents_sensor_execution() {
+    let f = Fixture::new();
+    f.tool("trufflehog", "", 0);
+    let out = Command::new(env!("CARGO_BIN_EXE_omgs"))
+        .args(["check", "--target"])
+        .arg(&f.target)
+        .env("OMGS_HOME", f.root.join("home"))
+        .env("PATH", &f.bin)
+        .env("OMGS_SANDBOX_BACKEND", "disabled")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("invalid OMGS_SANDBOX_BACKEND"), "{text}");
+    assert!(!text.contains("trufflehog ran"), "{text}");
+    assert_no_scratch(&f.root.join("home"));
+}
+
+fn bundled_tool(f: &Fixture, name: &str) -> PathBuf {
+    let dir = f.root.join("home/scanners");
+    omgs::platform::create_private_tree(&dir).unwrap();
+    dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+}
+
+#[test]
+fn doctor_reports_optional_tools_and_local_prerequisites_without_running_them() {
+    let f = Fixture::new();
+    let doctor = || {
+        let out = f
+            .command(&["doctor"])
+            .env("PATH", &f.bin)
+            .env_remove("OMGS_SEMGREP_CONFIG")
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        if text.contains("availability=ready") {
+            assert!(out.status.success(), "{text}");
+        }
+        text
+    };
+    let text = doctor();
+    for tool in omgs::sensors::SCANNERS {
+        assert!(
+            text.contains(&format!("sensor {}: not installed", tool.name())),
+            "{text}"
+        );
+    }
+    assert!(text.contains("OMGS_SEMGREP_CONFIG") && text.contains("OMGS_OSV_DB"));
+    f.tool("trufflehog", "", 0);
+    let path = bundled_tool(&f, "trufflehog");
+    let from_path = f.bin.join(path.file_name().unwrap());
+    assert!(doctor().contains(&format!("{} (PATH)", from_path.display())));
+    std::fs::create_dir(&path).unwrap();
+    let text = doctor();
+    assert!(
+        text.contains("trufflehog: invalid bundled scanner"),
+        "{text}"
+    );
+    assert!(!text.contains(&format!("{} (PATH)", from_path.display())));
+    assert_no_scratch(&f.root.join("home"));
+}
+
+#[test]
+fn bundled_scanner_takes_precedence_and_stays_inside_mxc() {
+    if !ready() {
+        return;
+    }
+    let f = Fixture::new();
+    f.tool("gitleaks", "[]", 0);
+    let path = bundled_tool(&f, "gitleaks");
+    let from_path = f.bin.join(path.file_name().unwrap());
+    omgs::platform::write_private_new(&path, &std::fs::read(&from_path).unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(&from_path, "invalid executable").unwrap();
+    let out = f.cli(&["doctor"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains(&format!("{} (bundled)", path.display())),
+        "{text}"
+    );
+    let run = f.init("bundled");
+    let report = omgs::sensors::read_report(&run).unwrap().unwrap();
+    assert!(
+        report.tools_run.iter().any(|t| t == "gitleaks"),
+        "{:?}",
+        report.gaps
+    );
+}
+
+#[test]
+fn invalid_bundle_is_a_gap_even_when_path_has_an_executable() {
+    let f = Fixture::new();
+    f.tool("trufflehog", "", 0);
+    let path = bundled_tool(&f, "trufflehog");
+    let check = || {
+        let out = f
+            .command(&["check", "--target"])
+            .arg(&f.target)
+            .env("PATH", &f.bin)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(out.status.success(), "{text}");
+        assert!(
+            text.contains("sensor gap: trufflehog: invalid bundled scanner"),
+            "{text}"
+        );
+        assert!(text.contains("PATH fallback refused"), "{text}");
+        assert!(!text.contains("trufflehog ran"), "{text}");
+        assert_no_scratch(&f.root.join("home"));
+    };
+    let installed = f.bin.join(path.file_name().unwrap());
+    std::fs::hard_link(&installed, &path).unwrap();
+    check();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        std::fs::remove_file(&path).unwrap();
+        symlink(&installed, &path).unwrap();
+        check();
+        std::fs::remove_file(&path).unwrap();
+        symlink(f.root.join("absent"), &path).unwrap();
+        check();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::copy(&installed, &path).unwrap();
+        for mode in [0o600, 0o777, 0o4700] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            check();
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
+        symlink(&f.bin, path.parent().unwrap()).unwrap();
+        check();
+    }
+}

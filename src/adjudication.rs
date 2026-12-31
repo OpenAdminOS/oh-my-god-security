@@ -117,7 +117,7 @@ pub fn parse(text: &str) -> Result<Evaluation, String> {
         return Err("leads must be an array of objects".into());
     }
     if v.get("attempt")
-        .is_some_and(|a| !a.as_str().is_some_and(|s| !s.trim().is_empty()))
+        .is_some_and(|a| a.as_str().is_none_or(|s| s.trim().is_empty()))
     {
         return Err("attempt must be a nonblank string when present".into());
     }
@@ -188,7 +188,7 @@ pub fn dispositions(text: &str) -> Result<Dispositions, String> {
         for key in ["attempt_ref", "blocker_ref"] {
             if unit
                 .get(key)
-                .is_some_and(|v| !v.as_str().is_some_and(|s| !s.trim().is_empty()))
+                .is_some_and(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
             {
                 return Err(format!("{key} must be a nonblank string when present"));
             }
