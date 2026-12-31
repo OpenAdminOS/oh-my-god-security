@@ -3,6 +3,16 @@
 Start with the [README](../README.md) for installation and a first review.
 This page preserves the detailed execution and operator contracts.
 
+## Remediation reports
+
+`omgs orchestrate --run RUN` reads the validated publication view under the archive
+lock. The snapshot contains confirmed remediation entries and optional unreviewed
+sensor aggregates. Provider output stays separate. For proposals the guide selector
+includes fixer restrictions and relevant intent questions, with a byte estimate of
+one token per three bytes rounded up. Each edit must match unique text inside a
+sent excerpt and avoid redacted lines and other edits. See the [provider and
+privacy rules](../README.md#confirmed-remediation).
+
 ## Hand results to a fixer
 
 `omgs report --findings RUN/findings.json --out RUN` writes `REPORT.md`,

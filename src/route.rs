@@ -1,7 +1,4 @@
-//! Model routing per role with recorded fallbacks. The CLI never calls a
-//! model: it tells the orchestrator which model to use for a role and records
-//! every reroute after a refusal, so a refusal becomes a recorded reroute
-//! instead of a stalled run.
+//! Records role routing and refusals without invoking a provider.
 
 use serde::Deserialize;
 use std::collections::BTreeMap;

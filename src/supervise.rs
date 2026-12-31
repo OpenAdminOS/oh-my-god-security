@@ -1351,9 +1351,25 @@ pub(crate) fn run_monitored(
 
 #[derive(Default)]
 pub(crate) struct RunControl<'a> {
+    pub(crate) stdin: Option<std::fs::File>,
     pub(crate) cancellation: Option<&'a AtomicBool>,
     #[cfg(target_os = "macos")]
     pub(crate) capture: Option<&'a CapturePlan>,
+}
+
+pub fn run_with_stdin(cmd: Command, limits: &Limits, stdin: std::fs::File) -> Supervised {
+    run_controlled(
+        cmd,
+        limits,
+        None,
+        None,
+        None,
+        true,
+        RunControl {
+            stdin: Some(stdin),
+            ..Default::default()
+        },
+    )
 }
 
 pub(crate) fn run_inner(
@@ -1373,6 +1389,7 @@ pub(crate) fn run_inner(
         expect_marker,
         check_signals,
         RunControl {
+            stdin: None,
             cancellation,
             #[cfg(target_os = "macos")]
             capture: None,
@@ -1506,7 +1523,7 @@ pub(crate) fn run_controlled(
         }
         cmd.creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
     }
-    cmd.stdin(Stdio::null());
+    cmd.stdin(control.stdin.map_or_else(Stdio::null, Stdio::from));
     #[cfg(target_os = "macos")]
     let (stdout, stderr) = match control.capture.map_or_else(
         || capture_pipe().and_then(|out| capture_pipe().map(|err| [out, err])),

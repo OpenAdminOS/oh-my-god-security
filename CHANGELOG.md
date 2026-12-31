@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added `omgs providers`, informational doctor checks and local model recommendations.
+- Added deterministic confirmed remediation reports with optional provider summaries
+  and owner-reviewed fix proposals. Hosted use requires explicit external consent.
+
 ### Review reliability
 
 - Version 2 execution contracts lock source revision, role provider/model/location, structured

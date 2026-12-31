@@ -21,7 +21,7 @@ Acceptance test for this directive: a new user goes from zero to a first proven 
 
 1. Users, revised after field testing: everyone who ships code with agents, served by one engine with persona modes rather than separate products. Builder mode serves product, script, and small tool authors reviewing their own work before shipping, with plain language intent questions, visual proof, and fix briefs their agent can act on. Inheritor mode serves AppSec, platform engineers, and maintainers auditing code they did not write, with full traces, SARIF, and coverage detail. Team mode serves larger products with gate or advisory CI behavior and base-branch policy. Persona modes change defaults, report depth, and budget profiles only. The evidence bar, proof tiers, and sandbox rules are identical for everyone.
 2. Cloudflare's security-audit-skill stays upstream and pinned. Attack class pack content is contributed back upstream where possible. OMGS owns only the deterministic layer upstream does not ship: the runner, scanners as sensors, finding identity across runs, sandbox proof execution, budgets, modes and the public benchmark.
-3. Amended on 2026-12-30: the deterministic layer never calls a model. Reasoning comes from the user's agent, from a headless agent in CI under a tool allowlist the runner enforces, or from an optional internal orchestrator (`src/orchestrator.rs`) under the limits in "2026-12-30: internal orchestration, desktop app and hard target scope". Schema validation, deduplication, identity, sensors, budgets, gates and proof execution are code, not prompts.
+3. Amended 2026-12-30. The OMGS CLI is deterministic by default. Only `omgs orchestrate` with an explicit `--provider` may call a model. Output is unverified and cannot gate, confirm findings or apply edits. The user's agent does the reasoning locally, or a headless agent does it in CI under a tool allowlist the runner enforces. Schema validation, deduplication, identity, sensors, budgets, gates and proof execution are code, not prompts. Limits for the orchestrator, the desktop app and target scope are in "2026-12-30: internal orchestration, desktop app and hard target scope".
 4. Gate mode and advisory mode both ship, and the user can switch between them. In gate mode only deterministic artifacts block a merge: a committed failing security test or a scanner rule. Model output never blocks. In advisory mode nothing blocks. The mode lives in committed policy loaded from the base branch under normal code owner review, never from a pull request head, so no change can switch off its own gate. A security test is gate-authorized only by the base policy registry after owner review; gate reruns its exact recipe contract against committed head files with a fresh nonce. Saved run findings, proof records and policy snapshots never authorize blocking.
 5. Proof is a tiered ladder, and a finding earns the tier it actually reached:
    - Level 0, traced: a complete source trace from input to sink. Candidate only, never confirmed. Traced findings must omit `proof_ref` and retain the trace in `evidence`.
@@ -94,7 +94,7 @@ Three supported entry points, all zero config by default:
 
 1. Skill install, the primary path: the user installs the skill with one Skills CLI command or asks their agent to add it, then says "run an OMGS security review on this project". On first run the skill bootstraps the signed binary through its bundled install script, verifying the checksum, and the agent continues into the audit without further user steps.
 2. Human install: the user installs the signed binary and runs `omgs setup` once. Setup is a terminal wizard: it detects the installed coding agents, installs the skill pack into each, verifies the MXC backend enforces its policy, writes the default policy, and offers the gate or advisory choice. Every setup step also works through flags with no interaction, for agents and scripts.
-3. Skill install: the pack installs into any agent that supports skills, with a plain instruction file fallback for agents without a skill system. Model agnostic by construction, because this path never calls a model and holds no provider keys. Users keep the agent and subscription they already have.
+3. Skill install: the pack installs into any agent that supports skills, with a plain instruction file fallback for agents without a skill system. Model agnostic by construction, because the review workflow requires no provider keys in OMGS. Users keep the agent and subscription they already have.
 
 Defaults that protect the prime directive: no account, no telemetry, no OMGS server, no Docker requirement, no Node or other language runtime requirement, and sensible defaults for budget, profile and mode that the user can change later in the committed policy file. The audit command shows the budget and mode before spending anything and writes the report outside the tree.
 
@@ -108,11 +108,11 @@ Every run produces three views of the same verified records. `findings.json` and
 
 ## Privacy and network
 
-OMGS itself sends nothing anywhere. There is no OMGS server, no telemetry and no analytics, reports stay on the local machine outside the target tree, and target code inside the sandbox has no external network access, so the app under test cannot phone home during proof execution.
+Amended 2026-12-30. OMGS has no telemetry, analytics or hosted service. Reports stay in private storage outside the target tree. Sandbox proofs deny external network access. Installation, updates, remote clones and the user’s own agent can use the network.
 
-Two flows do leave the computer, and public wording must never hide them. First, installation and updates download packages from their normal public sources. After installation, the deterministic checks can run offline against locally present tools and data. Second, the hunting and verification agents read the code, and that context goes to whichever model provider the user's chosen agent uses, exactly as it does in normal coding agent use. The deterministic CLI adds no new recipient, because it never calls a model. When the user chooses the internal orchestrator, scoped code goes only to the provider, model and location locked in that run's execution contract. A run is fully local only when the user pairs OMGS with a locally hosted model, with the quality tradeoffs that implies.
+Only `omgs orchestrate --provider` requests model output. Local runtime requests stay on loopback and exclude known hosted tags. Users must trust the runtime to keep processing local. Hosted coding CLIs require `--allow-external` and may send confirmed finding details and selected redacted source excerpts to their provider. Model output never gates, confirms findings or edits the target. After installation, deterministic checks can run offline against local tools and data. Hunting and verification agents send code context to the user's chosen model provider.
 
-Approved public wording: no OMGS cloud, no telemetry, your code goes only where your agent already sends it. The unqualified claim that nothing leaves the computer is not approved.
+Approved public wording: no OMGS cloud, no telemetry. Your agent and any remediation provider you select may receive code context. The unqualified claim that nothing leaves the computer is not approved.
 
 ## v0 scope boundary
 
@@ -366,18 +366,22 @@ substitutes for the live sealed-anchor certificate used by a clean proof.
 
 ## 2026-12-30: internal orchestration, desktop app and hard target scope
 
-This decision permits two additions and tightens target access. It does not
-claim that either addition has shipped.
+This decision permits two additions and tightens target access. The orchestrator's
+first part, `omgs orchestrate`, has shipped. The desktop app has not.
 
-**Internal orchestrator.** A Rust module, `src/orchestrator.rs`, may call models
-to drive the review roles. It is optional; the skill path stays the primary path
-and needs no provider key. The orchestrator is a caller of the deterministic
-layer, not part of it. It may use only the provider, model and location locked
-in the run's execution contract, and it never switches them after a refusal.
-It reaches the target only through the scoped operations below and existing
-sandbox proofs. It gets no general shell and no raw filesystem or network tool.
-Model output never blocks a merge, confirms a finding without the existing
-proof and adjudication rules, or changes scope, policy or budget.
+**Internal orchestrator.** A Rust module, `src/orchestrator.rs`, may call models.
+It is optional; the skill path stays the primary path and needs no provider key.
+It calls a model only when the user names a provider, and a hosted provider also needs
+explicit consent. In a contracted run it may use only the provider and model
+locked for the role, and it never switches them after a refusal. It gets no
+general shell. Model output is unverified. It never blocks a merge, confirms
+a finding, applies an edit, or changes scope, policy or budget.
+
+The orchestrator must reach the target only through the scoped operations below.
+`omgs orchestrate --fix` does not do this yet. It reads the files named by a
+confirmed finding with its own path, size and secret checks, and does not consult
+the target scope. Until that is connected, scope exclusions do not limit what a
+fix proposal reads or sends to the selected provider.
 
 **Desktop app.** An offline Tauri application may wrap the Rust core. It calls
 the same Rust functions and has no separate policy. It loads only bundled
@@ -388,8 +392,9 @@ or OMGS server. It is not a web app, and no hosted version is allowed.
 local folders and local executables only. OMGS never scans a website, live or
 production system, remote host or URL. Fetching a repository to create a local
 clone is a separate step, not a scan. Deterministic checks and proofs need no
-network. The one permitted orchestrator connection is to the model endpoint
-approved in the contract; with a locally hosted model, it stays on the machine.
+network. The one permitted orchestrator connection is to the provider the user
+selected, which must match the contract when one is locked. With a locally
+hosted model, it stays on the machine.
 
 **Structured scope.** Execution contract version 2 replaces free-text `scope`
 and `exclusions` with one structured `scope`: a target (`git_repo`,
@@ -406,7 +411,8 @@ narrower one. The contract must carry the same scope. A linked fix inherits it.
 
 **Enforcement.** `src/policy.rs` owns the decision. Inventory, sensors, proof
 staging, proof validation, replay, mapping and handoff read the target through
-it. A link is followed only if its physical destination is also in scope. Under
+it. The orchestrator is not converted yet, as stated above. A link is followed
+only if its physical destination is also in scope. Under
 a contract, a link in scope that resolves outside it, or does not resolve, stops
 proof staging. The remedy is to exclude that link. Content outside the scope is
 never copied into a proof or sensor workspace.
