@@ -1332,6 +1332,26 @@ fn dependency_sources_are_pinned() {
     .to_string();
     let split = json!({"lockfileVersion":2,"packages":{"node_modules/a":b},"dependencies":{"a":a}});
     let nested = json!({"dependencies":{"c":{"version":"1","dependencies":{"a":a}}}}).to_string();
+    let ws = |v, item: &serde_json::Value| {
+        json!({"lockfileVersion":v,"packages":{
+        "node_modules/a":a,"packages/app":{"dependencies":{"a":"^1"}},
+        "packages/app/node_modules/a":item}})
+        .to_string()
+    };
+    let mut stale_entry = a.clone();
+    stale_entry["version"] = json!("1.2.8");
+    let ws2 = ws(2, &a);
+    let ws3 = ws(3, &a);
+    let extra = json!({"packages":{"node_modules/a":a,"packages/app":{"dependencies":{"a":"^1"}}}})
+        .to_string();
+    let v1 = json!({"lockfileVersion":1,"dependencies":{"p":{"version":"2",
+        "dependencies":{"a":{"version":"1","bundled":true}}}}})
+    .to_string();
+    let v3 = json!({"lockfileVersion":3,"packages":{"node_modules/p/node_modules/a":
+        {"version":"1","inBundle":true}}})
+    .to_string();
+    let scoped = |s: &str| s.replace("/a", "/@one/a").replace("/-/@one/a", "/-/a");
+    let wrong = scoped(&y).replace("registry/@one", "registry/@two");
     let moved = nested.replace("1.2.5", "1.2.8");
     let old_lock = "[[package]]\nname = \"a\"\nversion = \"1\"\nchecksum = \"abc\"";
     let updated = old_lock.replace('1', "2");
@@ -1370,6 +1390,23 @@ fn dependency_sources_are_pinned() {
         (lock, "6.7.0", "6.13.0", true),
         ("composer.lock", repo, other, false),
         ("pnpm-lock.yaml", "version: 1", "version: 2", false),
+        (lock, &ws2, &ws(2, &stale_entry), false),
+        (lock, &ws3, &ws(3, &stale_entry), false),
+        (lock, &ws3, &ws(3, &b), true),
+        (lock, &extra, &ws3, true),
+        (lock, &ws3, &extra, true),
+        (lock, &v1, &v1.replace("\"1\"", "\"3\""), false),
+        (lock, &v3, &v3.replace("\"1\"", "\"3\""), false),
+        (lock, &v3, &v3.replace("true", "false"), false),
+        (lock, &ws3, &ws3.replace("^1", "file:../other"), false),
+        (
+            lock,
+            &x,
+            &x.replace("{\"integrity", "{\"link\":false,\"integrity"),
+            false,
+        ),
+        (lock, &scoped(&x), &wrong, false),
+        (lock, &scoped(&x), &scoped(&y), true),
         (lock, &x, &stale, false),
         (lock, &x, &no_hash(&x, "A"), false),
         (lock, &x, &bad_url, false),

@@ -244,6 +244,12 @@ fn origin(s: &str) -> String {
 
 type Entries<'a> = BTreeMap<(bool, String), &'a Value>;
 
+fn npm_name(path: &str) -> Option<&str> {
+    path.rsplit_once("/node_modules/")
+        .map(|(_, n)| n)
+        .or_else(|| path.strip_prefix("node_modules/"))
+}
+
 fn npm_entries(root: &Value) -> Option<(BTreeSet<String>, Entries<'_>)> {
     let mut sources = BTreeSet::new();
     let mut entries = Entries::new();
@@ -259,15 +265,26 @@ fn npm_entries(root: &Value) -> Option<(BTreeSet<String>, Entries<'_>)> {
             sources.insert(format!("version:{s}"));
         }
         if let (false, Some(tree)) = (flat, v.get("dependencies")) {
+            // v2 nests workspace dependencies under the link in its legacy tree.
+            let link = &root["packages"][path.as_str()];
+            let path = if !path.is_empty() && link["link"] == true {
+                link["resolved"].as_str()?
+            } else {
+                &path
+            };
             let sep = if path.is_empty() { "" } else { "/" };
             for (name, item) in tree.as_object()? {
                 stack.push((false, format!("{path}{sep}node_modules/{name}"), item));
             }
         }
-        if path.starts_with("node_modules/") && v["link"] != true {
-            entries.insert((flat, path), v);
-        } else if !path.is_empty() {
-            sources.insert(format!("link:{path}"));
+        if !path.is_empty() {
+            v.as_object()?;
+            if npm_name(&path).is_none() || v["link"] == true {
+                sources.insert(format!("link:{path}"));
+            }
+            if entries.insert((flat, path), v).is_some() {
+                return None;
+            }
         }
     }
     Some((sources, entries))
@@ -283,42 +300,68 @@ fn integrity(s: &str) -> bool {
     data.is_some_and(|h| h.bytes().all(base64))
 }
 
+fn workspace_ranges(a: &Value, b: &Value) -> Option<()> {
+    for (x, y) in [(a, b), (b, a)] {
+        for (k, v) in x.as_object()? {
+            if y.get(k) == Some(v) {
+                continue;
+            }
+            let fields = [
+                "dependencies",
+                "devDependencies",
+                "optionalDependencies",
+                "peerDependencies",
+            ];
+            fields.contains(&k.as_str()).then_some(())?;
+            for (n, r) in v.as_object()? {
+                if y[k].get(n) != Some(r) {
+                    r.as_str().filter(|s| version(s))?;
+                }
+            }
+        }
+    }
+    Some(())
+}
+
 fn npm_pinned(x: &Value, y: &Value) -> Option<bool> {
     let (before, old) = npm_entries(x)?;
     let (after, new) = npm_entries(y)?;
-    let required = |k: &str| old.values().chain(new.values()).any(|e| e.get(k).is_some());
-    let (url, hash) = (required("resolved"), required("integrity"));
     for (key, &v) in &new {
         let a = old.get(key).copied().unwrap_or(&Value::Null);
-        let name = key.1.rsplit("node_modules/").next()?;
-        if let Some(d) = new.get(&(!key.0, key.1.clone())) {
-            (d["version"] == v["version"]).then_some(())?;
-        }
-        if !key.0 && after.contains(&format!("link:{}", key.1)) {
+        let Some(name) = npm_name(&key.1) else {
+            workspace_ranges(a, v)?;
             continue;
+        };
+        if key.0 && v["link"] != true {
+            if let Some(d) = new.get(&(false, key.1.clone())) {
+                (d["version"] == v["version"]).then_some(())?;
+            }
+        }
+        let same = |k: &str| a.get(k) == v.get(k);
+        if !a.is_null() {
+            for k in ["name", "link", "bundled", "inBundle"] {
+                same(k).then_some(())?;
+            }
+            if same("version") {
+                (same("resolved") && same("integrity")).then_some(())?;
+                continue;
+            }
         }
         (v.get("name").is_none() || v["name"] == name).then_some(())?;
-        let ver = v["version"].as_str().filter(|s| version(s))?;
-        (!v["resolved"].as_str().unwrap_or("").starts_with("git")).then_some(())?;
-        for (k, needed) in [("resolved", url), ("integrity", hash)] {
-            if !a.is_null() && a["version"] == v["version"] {
-                (a.get(k) == v.get(k)).then_some(())?;
-                continue;
-            }
-            if v.get(k).is_none() && a.get(k).is_none() && (!a.is_null() || !needed) {
-                continue;
-            }
-            let value = v[k].as_str()?;
-            let base = name.rsplit('/').next()?;
-            let valid = if k == "integrity" {
-                integrity(value)
-            } else {
-                value.starts_with("https://")
-                    && value.ends_with(&format!("/{base}-{ver}.tgz"))
-                    && !value.contains(['?', '#'])
-            };
-            (valid && a[k] != v[k]).then_some(())?;
+        for k in ["link", "bundled", "inBundle"] {
+            (v.get(k).is_none() || v[k] == false).then_some(())?;
         }
+        let ver = v["version"].as_str().filter(|s| version(s))?;
+        (integrity(v["integrity"].as_str()?) && !same("integrity")).then_some(())?;
+        if a["integrity"].is_string() && a.get("resolved").is_none() && v.get("resolved").is_none()
+        {
+            continue;
+        }
+        let url = v["resolved"].as_str()?.strip_prefix("https://")?;
+        let base = name.rsplit('/').next()?;
+        let suffix = format!("/{name}/-/{base}-{ver}.tgz");
+        (!same("resolved") && !url.contains(['?', '#', '\\']) && url.ends_with(&suffix))
+            .then_some(())?;
     }
     Some(before == after)
 }
