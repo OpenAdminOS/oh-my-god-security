@@ -20,6 +20,9 @@ const NEEDS_NOTE: [&str; 3] = ["deferred", "blocked", "out_of_scope"];
 /// as an empty ledger that would pass every coverage check.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Ledger {
+    /// Bound from trusted run context, never from ledger JSON.
+    #[serde(skip)]
+    pub scope: Option<crate::policy::Scope>,
     pub units: Vec<Unit>,
     /// Fields this version does not know, kept so a rewrite never drops data.
     #[serde(flatten)]

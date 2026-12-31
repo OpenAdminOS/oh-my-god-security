@@ -112,7 +112,7 @@ pub fn carried(key: &str) -> bool {
         .contains(&key.as_str())
 }
 
-fn bounded(mut cmd: Command, deadline: &Deadline, cap: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn bounded(mut cmd: Command, deadline: &Deadline, cap: u64) -> Result<Vec<u8>, String> {
     let wall_ms = deadline.left(cap)?;
     let result = crate::supervise::run(
         {
@@ -240,7 +240,7 @@ pub fn pin(host: &str, addrs: &[IpAddr]) -> String {
 
 /// A Git command with only the kept host environment, so GIT_CONFIG_*,
 /// GIT_TRACE* and every other Git variable from the caller are dropped.
-fn host_git(git: &Path) -> Command {
+pub(crate) fn host_git(git: &Path) -> Command {
     let mut c = Command::new(git);
     c.env_clear();
     for (key, value) in std::env::vars_os() {
@@ -264,13 +264,24 @@ fn kept(name: &str, windows: bool) -> bool {
 
 /// An isolated Git command for a review clone.
 pub fn git(git: &Path, carried: &[(String, Option<String>)], pin: Option<&str>) -> Command {
+    isolated_git(git, carried, pin, true)
+}
+
+pub(crate) fn isolated_git(
+    git: &Path,
+    carried: &[(String, Option<String>)],
+    pin: Option<&str>,
+    empty_attrs: bool,
+) -> Command {
     let mut c = host_git(git);
     c.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", null_device())
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .arg(format!("--attr-source={EMPTY_TREE}"));
+        .env("GIT_NO_REPLACE_OBJECTS", "1");
+    if empty_attrs {
+        c.arg(format!("--attr-source={EMPTY_TREE}"));
+    }
     for (key, value) in carried {
         c.arg("-c").arg(match value {
             Some(v) => format!("{key}={v}"),

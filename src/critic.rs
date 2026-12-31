@@ -349,13 +349,31 @@ fn critique_dir_inner(
     sensors: Option<&crate::sensors::SensorsReport>,
     #[cfg(test)] before_read: impl FnOnce(),
 ) -> Result<CriticReport, String> {
-    let ledger: Ledger = crate::shape::ledger(&crate::run_artifact::text(
+    let mut ledger: Ledger = crate::shape::ledger(&crate::run_artifact::text(
         dir,
         Path::new("coverage-ledger.json"),
         crate::run_artifact::LEDGER_BYTES,
     )?)
     .map_err(|e| format!("parse coverage-ledger.json: {e}"))?;
-    crate::mapping::validate_run_root(&ledger, dir)?;
+    let meta = crate::runmeta::read_optional(dir)?.unwrap_or_default();
+    let target = meta.get("target").and_then(serde_json::Value::as_str);
+    if target
+        .map(|p| crate::policy::Scope::missing(Path::new(p)))
+        .transpose()?
+        == Some(true)
+    {
+        // Archived evidence remains verifiable. Never resolve a partition
+        // against an editable ledger root without the original checkout.
+        if ledger
+            .extra
+            .remove("scope_root")
+            .is_some_and(|p| p.as_str() != target)
+        {
+            return Err("scope_root must match the archived run target".into());
+        }
+    } else {
+        crate::mapping::bind_run(&mut ledger, dir)?;
+    }
     // Every candidates*.json must be a readable regular file: a symlink, a
     // directory, or an unreadable entry is an error, never silently skipped,
     // so no hunter handoff can disappear from reconciliation.
@@ -398,7 +416,6 @@ fn critique_dir_inner(
     report
         .gaps
         .extend(crate::attempts::ledger_gaps(dir, &ledger)?);
-    let meta = crate::runmeta::read_optional(dir)?.unwrap_or_default();
     let attempts = crate::attempts::states(&crate::attempts::history(&meta)?)?;
     for role in ["verifier", "evaluator"] {
         if !attempts

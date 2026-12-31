@@ -569,6 +569,11 @@ pub fn stage(run: &Path, file: &FindingsFile) -> Result<String, String> {
         )?;
         let test = relative_test(p.test.as_deref().ok_or("proof has no test")?)?;
         let target = PathBuf::from(p.target.as_deref().ok_or("proof has no target")?);
+        let scope = crate::policy::Scope::proof(
+            &crate::runmeta::read_optional(run)?.unwrap_or_default(),
+            Some(&target),
+        )?
+        .ok_or("missing proof target")?;
         outside(run, &target)?;
         target_known = true;
         if !p.harness.is_empty() {
@@ -576,18 +581,12 @@ pub fn stage(run: &Path, file: &FindingsFile) -> Result<String, String> {
             for (file, bytes) in harness.files.iter().zip(harness.contents) {
                 // Git records the executable bit; the proof record retains the full mode.
                 let executable = cfg!(unix) && file.mode & 0o111 != 0;
-                add_staged_test(&mut tests, &target, &file.path, bytes, executable)?;
+                add_staged_test(&mut tests, &scope, &file.path, bytes, executable)?;
             }
             continue;
         }
-        let source = if p.test_from.is_some() {
-            run.join("proofs").join(p.n.to_string()).join("test-draft")
-        } else {
-            target.join(&test)
-        };
         if p.test_from.is_none() {
-            if p.test_sha256.is_none() || crate::sha256::digest_file(&source).ok() != p.test_sha256
-            {
+            if p.test_sha256.is_none() || scope.hash(&test).ok() != p.test_sha256 {
                 return Err("accepted proof test digest changed".into());
             }
             continue;
@@ -604,7 +603,7 @@ pub fn stage(run: &Path, file: &FindingsFile) -> Result<String, String> {
         #[cfg(unix)]
         let executable = {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::metadata(&source)
+            std::fs::metadata(run.join("proofs").join(p.n.to_string()).join("test-draft"))
                 .map_err(|e| e.to_string())?
                 .permissions()
                 .mode()
@@ -613,7 +612,7 @@ pub fn stage(run: &Path, file: &FindingsFile) -> Result<String, String> {
         };
         #[cfg(not(unix))]
         let executable = false;
-        add_staged_test(&mut tests, &target, &test, bytes, executable)?;
+        add_staged_test(&mut tests, &scope, &test, bytes, executable)?;
     }
     if !target_known {
         return Err("stage needs a recorded target to establish that the run is outside it".into());
@@ -643,16 +642,14 @@ pub fn stage(run: &Path, file: &FindingsFile) -> Result<String, String> {
 
 fn add_staged_test(
     tests: &mut BTreeMap<String, (String, bool)>,
-    target: &Path,
+    scope: &crate::policy::Scope,
     path: &str,
     bytes: Vec<u8>,
     executable: bool,
 ) -> Result<(), String> {
     let test = relative_test(path)?;
     // Never propose replacement of an existing target entry, including dangling symlinks.
-    if std::fs::symlink_metadata(target.join(&test)).is_ok() {
-        return Err(format!("proposed path already exists in target: {test}"));
-    }
+    scope.draft(&test)?;
     let text =
         String::from_utf8(bytes).map_err(|_| "proof test is not UTF-8; cannot emit text patch")?;
     if text.contains('\0') {

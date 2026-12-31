@@ -105,9 +105,7 @@ pub fn deduplicate_hits(hits: &mut Vec<SensorHit>) {
 /// Run deterministic sensor tools against source text. Sensors never execute
 /// target code. Raw scanner output can contain matched secret values, so only
 /// rule, file, line and opaque occurrence identities are retained; the raw report is deleted.
-pub fn run_sensors(target: &Path, artifacts: &Path) -> SensorsReport {
-    let target = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
-    let target = target.as_path();
+pub fn run_sensors(scope: &crate::policy::Scope, artifacts: &Path) -> SensorsReport {
     let mut report = SensorsReport {
         tools_run: Vec::new(),
         tools_unavailable: Vec::new(),
@@ -127,7 +125,7 @@ pub fn run_sensors(target: &Path, artifacts: &Path) -> SensorsReport {
         return report;
     };
     for scanner in SCANNERS {
-        run_offline(scanner, target, artifacts, &mut report, &mut identities);
+        run_offline(scanner, scope, artifacts, &mut report, &mut identities);
     }
     deduplicate_hits(&mut report.hits);
     report
@@ -283,13 +281,45 @@ fn array(value: &serde_json::Value) -> Result<&Vec<serde_json::Value>, ()> {
     value.as_array().ok_or(())
 }
 
+// Parser-only callers need no filesystem access. Live scanners supply
+// the pinned scope for size and executable classification.
+trait HitTarget {
+    fn root_path(&self) -> &Path;
+    fn classify_hit(&self, p: &Path) -> Result<crate::paths::Class, ()> {
+        Ok(crate::paths::classify(&crate::paths::display(p)))
+    }
+}
+impl HitTarget for Path {
+    fn root_path(&self) -> &Path {
+        self
+    }
+}
+#[cfg(test)]
+impl HitTarget for std::path::PathBuf {
+    fn root_path(&self) -> &Path {
+        self
+    }
+}
+impl HitTarget for crate::policy::Scope {
+    fn root_path(&self) -> &Path {
+        self.root()
+    }
+    fn classify_hit(&self, p: &Path) -> Result<crate::paths::Class, ()> {
+        if !self.permits(p) {
+            return Err(());
+        }
+        Ok(self.classify(p))
+    }
+}
 fn metadata_hit(
     tool: &str,
     rule: &str,
     file: &str,
     line: Option<u64>,
-    target: &Path,
+    target: &(impl HitTarget + ?Sized),
 ) -> Result<SensorHit, ()> {
+    let source = target;
+    let target = target.root_path();
     #[cfg(windows)]
     let target_display = crate::platform::mxc_path(target);
     #[cfg(windows)]
@@ -307,7 +337,7 @@ fn metadata_hit(
     if !crate::paths::safe_relative(relative) || line == Some(0) {
         return Err(());
     }
-    let class = crate::paths::classify_file(target, relative);
+    let class = source.classify_hit(relative)?;
     let mut hit = SensorHit {
         tool: tool.into(),
         rule: crate::platform::escape_controls(rule),
@@ -328,7 +358,7 @@ fn metadata_hit(
 /// valid zero-hit scan, but any non-JSON line or missing identity aborts it.
 fn trufflehog_hits_with_identity(
     output: &str,
-    target: &Path,
+    target: &(impl HitTarget + ?Sized),
     identities: &mut OccurrenceCoordinator,
 ) -> Result<Vec<SensorHit>, ()> {
     let mut hits = Vec::new();
@@ -365,7 +395,7 @@ fn trufflehog_hits_with_identity(
     Ok(hits)
 }
 
-fn osv_hits(output: &str, target: &Path) -> Result<Vec<SensorHit>, ()> {
+fn osv_hits(output: &str, target: &(impl HitTarget + ?Sized)) -> Result<Vec<SensorHit>, ()> {
     let v = crate::shape::strict_json(output).map_err(|_| ())?;
     let mut hits = Vec::new();
     for source in array(field(&v, "results")?)? {
@@ -428,7 +458,7 @@ pub(crate) const SEMGREP_MAX_TARGET_BYTES: usize = 1_000_000;
 
 fn run_offline(
     scanner: Scanner,
-    target: &Path,
+    target: &crate::policy::Scope,
     artifacts: &Path,
     report: &mut SensorsReport,
     identities: &mut OccurrenceCoordinator,
@@ -531,26 +561,29 @@ fn run_offline(
         .map(str::to_string)
         .to_vec(),
     };
-    let result = crate::sandbox::run_sensor(crate::sandbox::SensorRequest {
-        executable: &executable,
-        args,
+    let result = crate::sandbox::run_scoped_sensor(
         target,
-        artifacts,
-        readonly,
-        env,
-        limits: sensor_limits(),
-        semgrep: tool == "semgrep",
-        config: if tool == "gitleaks" {
-            GITLEAKS_CONFIG
-        } else {
-            ""
+        crate::sandbox::SensorRequest {
+            executable: &executable,
+            args,
+            target: target.target(),
+            artifacts,
+            readonly,
+            env,
+            limits: sensor_limits(),
+            semgrep: tool == "semgrep",
+            config: if tool == "gitleaks" {
+                GITLEAKS_CONFIG
+            } else {
+                ""
+            },
+            ignore_files: match tool {
+                "semgrep" => &[".semgrepignore"],
+                "gitleaks" => &[".gitleaksignore"],
+                _ => &[],
+            },
         },
-        ignore_files: match tool {
-            "semgrep" => &[".semgrepignore"],
-            "gitleaks" => &[".gitleaksignore"],
-            _ => &[],
-        },
-    });
+    );
     let (output, code, gaps) = match result {
         Ok(result) => result,
         Err(reason) => {
@@ -613,7 +646,7 @@ fn run_offline(
 fn simple_hits_with_identity(
     tool: &str,
     output: &str,
-    target: &Path,
+    target: &(impl HitTarget + ?Sized),
     identities: &mut OccurrenceCoordinator,
 ) -> Result<Vec<SensorHit>, ()> {
     let v = crate::shape::strict_json(output).map_err(|_| ())?;

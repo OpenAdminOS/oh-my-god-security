@@ -162,16 +162,24 @@ fn parse_scopes(value: &Value) -> Result<Vec<Scope>, String> {
         .collect()
 }
 
-fn normalized_scope(mut scope: Scope, root: Option<&Path>) -> Result<Scope, String> {
+fn normalized_scope(
+    mut scope: Scope,
+    root: Option<&Path>,
+    access: Option<&crate::policy::Scope>,
+) -> Result<Scope, String> {
     let root = root.ok_or("closing partitions requires scope_root target context; run omgs ledger migrate --run <dir> before closure")?;
-    scope.path = canonical_scope_path(root, Path::new(&scope.path))?;
+    scope.path = canonical_scope_path(root, Path::new(&scope.path), access)?;
     Ok(scope)
 }
 
 // Resolve each component using the target filesystem, rather than realpath's
 // caller-supplied casing on APFS. Exact names on case-sensitive volumes remain
 // distinct. Directory scopes retain their hierarchy; operations remain separate identifiers.
-fn canonical_scope_path(root: &Path, path: &Path) -> Result<String, String> {
+fn canonical_scope_path(
+    root: &Path,
+    path: &Path,
+    access: Option<&crate::policy::Scope>,
+) -> Result<String, String> {
     if !root.is_absolute() || !crate::paths::safe_relative(path) {
         return Err("scope target and relative path are invalid".into());
     }
@@ -185,16 +193,16 @@ fn canonical_scope_path(root: &Path, path: &Path) -> Result<String, String> {
         let std::path::Component::Normal(name) = component else {
             continue;
         };
-        let requested = current.join(name);
-        let entries: Vec<_> = std::fs::read_dir(&current)
-            .map_err(|_| "scope target directory is unavailable")?
-            .map(|e| e.map(|e| e.file_name()))
-            .collect::<Result<_, _>>()
-            .map_err(|_| "scope target entry is unavailable")?;
-        let name = scope_component(name, &entries, |entry| {
-            same_object(&requested, &current.join(entry))
-        })
-        .ok_or("scope path is absent from target")?;
+        let name = disk_component(&current, name, true)?;
+        relative.push(&name);
+        if let Some(access) = access {
+            if !access.visits(&relative)
+                || (relative.components().count() == path.components().count()
+                    && !access.permits(&relative))
+            {
+                return Err("mapping path outside target scope".into());
+            }
+        }
         current.push(&name);
         reject_scope_link(&current)?;
         let resolved =
@@ -202,9 +210,40 @@ fn canonical_scope_path(root: &Path, path: &Path) -> Result<String, String> {
         if !resolved.starts_with(&canonical_root) {
             return Err("scope path escapes target".into());
         }
-        relative.push(name);
     }
     Ok(crate::paths::display(&relative))
+}
+
+/// Require the exact name even on folding filesystems. Only a genuinely
+/// missing component may disappear after pinning, never an alias or link.
+pub(crate) fn exact_entry(
+    root: &Path,
+    path: &Path,
+    link_leaf: bool,
+    reopen: bool,
+) -> Result<Option<std::fs::Metadata>, String> {
+    let mut current = root.to_owned();
+    let mut parts = path.iter().peekable();
+    while let Some(part) = parts.next() {
+        let next = current.join(part);
+        let meta = match std::fs::symlink_metadata(&next) {
+            Ok(m) => m,
+            Err(e) if reopen && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("scope path {}: {e}", path.display())),
+        };
+        disk_component(&current, part, false)?;
+        if crate::platform::is_link(&meta) && !(link_leaf && parts.peek().is_none()) {
+            return Err(format!(
+                "scope path must not contain links: {}",
+                path.display()
+            ));
+        }
+        if parts.peek().is_none() {
+            return Ok(Some(meta));
+        }
+        current = next;
+    }
+    Err("empty scope path".into())
 }
 
 fn reject_scope_link(path: &Path) -> Result<(), String> {
@@ -214,6 +253,39 @@ fn reject_scope_link(path: &Path) -> Result<(), String> {
         return Err("scope paths must not contain symlinks or reparse points".into());
     }
     Ok(())
+}
+
+// Prefer the exact directory entry. Only legacy mapping normalization
+// accepts aliases. Scope rules and physical read paths never do.
+fn disk_component(
+    dir: &Path,
+    name: &std::ffi::OsStr,
+    aliases: bool,
+) -> Result<std::ffi::OsString, String> {
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|_| "scope target directory is unavailable")? {
+        crate::proof_inputs::check_staging()?;
+        let listed = entry
+            .map_err(|_| "scope target entry is unavailable")?
+            .file_name();
+        if listed == name {
+            return Ok(listed);
+        }
+        if aliases {
+            candidates.push(listed)
+        }
+    }
+    if !aliases {
+        return Err(format!(
+            "scope path requires exact spelling: {}",
+            name.to_string_lossy()
+        ));
+    }
+    let requested = dir.join(name);
+    scope_component(name, &candidates, |entry| {
+        same_object(&requested, &dir.join(entry))
+    })
+    .ok_or_else(|| "scope path is absent from target".into())
 }
 
 fn scope_component(
@@ -252,6 +324,16 @@ fn same_object(a: &Path, b: &Path) -> bool {
 
 /// Bind editable mapping context to the target recorded by this run before
 /// any scope paths are resolved. Legacy ledgers may remain open until migration.
+pub fn bind_run(ledger: &mut Ledger, run: &Path) -> Result<(), String> {
+    validate_run_root(ledger, run)?;
+    if let Some(m) = crate::runmeta::read_optional(run)? {
+        if m.contains_key("target_scope") || m.contains_key("execution_contract") {
+            ledger.scope = Some(crate::policy::Scope::for_run(&m)?);
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_run_root(ledger: &Ledger, run: &Path) -> Result<(), String> {
     let Some(value) = ledger.extra.get("scope_root") else {
         return Ok(());
@@ -276,6 +358,9 @@ fn run_target(run: &Path) -> Result<PathBuf, String> {
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .ok_or("run-metadata.json requires target")?;
+    if meta.contains_key("target_scope") {
+        return Ok(crate::policy::Scope::for_run(&meta)?.root().into());
+    }
     if !target.is_absolute() || !target.is_dir() {
         return Err("run target must be an available absolute directory".into());
     }
@@ -399,7 +484,7 @@ pub fn partition_errors(ledger: &Ledger) -> Vec<String> {
                     }
                     if let Ok(scopes) = scopes {
                         for scope in scopes {
-                            let scope = match normalized_scope(scope, root) {
+                            let scope = match normalized_scope(scope, root, ledger.scope.as_ref()) {
                                 Ok(scope) => scope,
                                 Err(e) => {
                                     errors.push(format!("{id}: {e}"));
@@ -442,15 +527,20 @@ pub fn partition_errors(ledger: &Ledger) -> Vec<String> {
 /// Conservative hints only. Every matching file remains a checklist until a
 /// source review enumerates its operations. No inferred absence proves safety.
 pub fn native_units(target: &Path, paths: &[PathBuf]) -> Vec<Unit> {
+    crate::policy::Scope::whole(target)
+        .map(|scope| native_scoped(&scope, paths))
+        .unwrap_or_default()
+}
+pub fn native_scoped(scope: &crate::policy::Scope, paths: &[PathBuf]) -> Vec<Unit> {
     let mut units = Vec::new();
     for path in paths
         .iter()
         .filter(|p| p.extension().is_some_and(|e| e == "swift"))
     {
-        if crate::paths::classify_file(target, path) != crate::paths::Class::Code {
+        if scope.classify(path) != crate::paths::Class::Code {
             continue;
         }
-        let Ok(bytes) = crate::platform::read_bounded_in(target, path, 1 << 20) else {
+        let Ok(bytes) = scope.inventory(path, 1 << 20) else {
             continue;
         };
         let Ok(text) = std::str::from_utf8(&bytes) else {

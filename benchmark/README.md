@@ -1,6 +1,6 @@
 # OMGS benchmark
 
-Measure whether agents find real boundary violations, whether fresh verifiers keep true candidates, and what the process costs. The CLI is deterministic and never calls a model. This benchmark evaluates the agent workflow plus its deterministic proof and reporting artifacts, not a model-generated security score.
+Measure whether agents find real boundary violations, whether fresh verifiers keep true candidates, and what the process costs. Benchmark scoring is deterministic and runs offline. This benchmark evaluates the agent workflow plus its deterministic proof and reporting artifacts, not a model-generated security score.
 
 ## Corpus
 
@@ -38,7 +38,7 @@ Use human-confirmed, eligible positive defects as the recall denominator. Show n
 | Union of `k` runs recall | Distinct eligible defects confirmed in at least one of the predeclared `k` independent runs divided by that same denominator. Publish total `k`-run cost. |
 | False positives | Count of independently refuted confirmed findings, with false discovery fraction `FP / (TP + FP)` and negative-unit rate `negative units with at least one FP / adjudicated negative units`. Include repeated detections on fixed snapshots. Pending records are reported separately. |
 | Verifier false rejection rate | Ground-truth-positive candidate groups explicitly rejected by the verifier divided by all ground-truth-positive candidate groups submitted to it. Deduplicate within each run. Report true candidates left pending separately so deferral cannot hide lost recall. |
-| Cost per run | Agent input/output tokens, calls and actual currency cost across hunters, critics, verifiers and retries; proof/tool resource cost and wall time separately. Mark unavailable billing data unknown. CLI model-call count is always zero. |
+| Cost per run | Agent input/output tokens, calls and actual currency cost across hunters, critics, verifiers and retries; proof/tool resource cost and wall time separately. Mark unavailable billing data unknown. Benchmark scoring uses zero model calls. |
 | Run to run variance | Distribution, range and standard deviation of recall, false positives, cost and time over independent runs; include per-defect detection frequency. Do not claim determinism of agent output because the CLI is deterministic. |
 
 Use `null`/not applicable for zero denominators. Unexpected confirmed findings receive independent adjudication before being scored; they are neither automatically false positives nor silently added to the frozen recall denominator. Publish an amended corpus version if ground truth changes. Include needs-validation volume, verifier deferrals, sandbox blockers, and paired vulnerable/fixed outcomes with the primary metrics. No coverage percentage or security score.
@@ -204,7 +204,7 @@ missing billing is never zero. No token pricing is inferred. Raw role accounting
 is retained. Cost, proof/tool cost and wall time are campaign-wide, each labeled
 with cohort and sample count, and are not allocated to individual families.
 The `k`-run currency total is null if any repetition has unknown billing.
-CLI model-call count is always zero.
+Benchmark scoring uses zero model calls.
 
 The [golden fixture](fixtures/score/README.md) demonstrates the export format and
 hand arithmetic. The [corpus guidance](corpus/README.md) describes admission requirements.
