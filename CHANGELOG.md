@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Recognize offline databases downloaded by current and older OSV-Scanner releases.
+- Keep scans running when temporary files disappear during scratch usage checks.
+- Added a reminder to check for Gitleaks 8.23.0 or newer when scans fail
+  or return malformed output. Removed duplicate storage migration hints.
+- Fixed `scope read` to preserve line breaks and tabs while still escaping
+  unsafe terminal controls.
+- Fixed remediation exports without a patch to report the remediation status
+  and point to the saved fix proposal.
 - Enforced target scope for `orchestrate --fix`. Repeat `--check-cmd` to verify
   a patch in isolation. Export for review or confirm a verified local apply
   or draft pull request at the terminal.

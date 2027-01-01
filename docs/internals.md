@@ -344,8 +344,9 @@ DACL augmentation are explicit gaps. There is no unsandboxed fallback. MXC
 denies external network egress, inbound connections and host loopback on every
 supported OS. Offline flags do not substitute for this enforcement.
 
-- Gitleaks detects credentials without git history. OMGS supplies its own
-  default-rule config and disables inline allow comments.
+- Gitleaks detects credentials without git history. OMGS requires Gitleaks
+  8.23.0 or newer, supplies its own default-rule config and disables inline
+  allow comments.
 - Semgrep requires an existing local `OMGS_SEMGREP_CONFIG` rules file or
   directory. Registry shorthand and `OMGS_SEMGREP_ALLOW_REGISTRY` no longer
   enable fetching. Download rules separately before scanning. The disposable
@@ -362,7 +363,7 @@ supported OS. Offline flags do not substitute for this enforcement.
   --no-resolve --no-ignore` and an OMGS-owned empty `--config`. Repository
   `osv-scanner.toml` overrides and `.gitignore` cannot suppress results. Set
   `OMGS_OSV_DB` to an existing cache root with
-  `osv-scanner/<ecosystem>/all.zip`; the default is `<OMGS data dir>/osv-db`.
+  `osv-scalibr/<ecosystem>/all.zip` or `osv-scanner/<ecosystem>/all.zip`; the default is `<OMGS data dir>/osv-db`.
   Missing or corrupt databases remain gaps. No dependency resolution, target
   builds, tests or package scripts are requested.
 

@@ -517,7 +517,11 @@ mod usage {
                 )
             } != 0
             {
-                return Err(io::Error::last_os_error());
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ENOENT) {
+                    continue;
+                }
+                return Err(error);
             }
             // SAFETY: successful fstatat initialized meta.
             let meta = unsafe { meta.assume_init() };
@@ -538,7 +542,11 @@ mod usage {
                     )
                 };
                 if child < 0 {
-                    return Err(io::Error::last_os_error());
+                    let error = io::Error::last_os_error();
+                    if error.raw_os_error() == Some(libc::ENOENT) {
+                        continue;
+                    }
+                    return Err(error);
                 }
                 // SAFETY: child is a new owned descriptor.
                 let child = unsafe { std::fs::File::from_raw_fd(child) };
@@ -567,22 +575,29 @@ mod usage {
             return Err(io::Error::other("scratch depth exceeded"));
         }
         // No delete sharing: retain every ancestor until its traversal ends.
-        let dir = std::fs::OpenOptions::new()
+        let dir = match std::fs::OpenOptions::new()
             .read(true)
             .share_mode(3)
             .custom_flags(0x0200_0000 | 0x0020_0000)
-            .open(path)?;
+            .open(path)
+        {
+            Err(e) if depth > 0 && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        };
         if !dir.metadata()?.is_dir() || platform::is_link(&dir.metadata()?) {
             return Err(io::Error::other("scratch directory replaced"));
         }
-        named_streams(path, used, cap)?;
+        named_streams(path, used, cap, false)?;
         for entry in std::fs::read_dir(path)? {
             let entry = entry?;
-            let meta = std::fs::symlink_metadata(entry.path())?;
+            let meta = match std::fs::symlink_metadata(entry.path()) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                result => result?,
+            };
             used.1 += 1;
             used.0 = used.0.saturating_add(meta.len());
             if meta.is_file() && !platform::is_link(&meta) {
-                named_streams(&entry.path(), used, cap)?;
+                named_streams(&entry.path(), used, cap, true)?;
             }
             enforce(*used, cap)?;
             if meta.is_dir() && !platform::is_link(&meta) {
@@ -604,12 +619,21 @@ mod usage {
 
     // NTFS alternate streams consume scratch too. Pin the non-reparse file
     // without delete sharing before enumerating streams by its stable path.
-    fn named_streams(path: &Path, used: &mut (u64, usize), cap: (u64, usize)) -> io::Result<()> {
-        let file = std::fs::OpenOptions::new()
+    fn named_streams(
+        path: &Path,
+        used: &mut (u64, usize),
+        cap: (u64, usize),
+        unpinned_child: bool,
+    ) -> io::Result<()> {
+        let file = match std::fs::OpenOptions::new()
             .read(true)
             .share_mode(3)
             .custom_flags(0x0220_0000)
-            .open(path)?;
+            .open(path)
+        {
+            Err(e) if unpinned_child && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        };
         if platform::is_link(&file.metadata()?) {
             return Err(io::Error::other("scratch file replaced"));
         }
@@ -1011,6 +1035,32 @@ mod tests {
     #[test]
     fn final_validation_swap_to_active_scratch_preserves_payload() {
         swap_after_final_validation(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writable_usage_tolerates_vanishing_children() {
+        let root = parent();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let dir = root.join("temp");
+                let file = dir.join("file");
+                for _ in 0..1000 {
+                    std::fs::create_dir(&dir).unwrap();
+                    File::create(&file).unwrap();
+                    std::fs::remove_file(&file).unwrap();
+                    std::fs::remove_dir(&dir).unwrap();
+                }
+            });
+            while !writer.is_finished() {
+                check_usage(&root, 1 << 20, 100).unwrap();
+            }
+        });
+        File::create(root.join("persistent")).unwrap();
+        assert!(check_usage(&root, 1 << 20, 0)
+            .unwrap_err()
+            .contains("entry limit exceeded"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

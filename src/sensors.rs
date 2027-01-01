@@ -429,17 +429,24 @@ fn osv_database() -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
         .or_else(|| crate::platform::data_dir().map(|d| d.join("osv-db")))?;
     let root = std::fs::canonicalize(root).ok()?;
+    has_osv_archive(&root).then_some(root)
+}
+
+fn has_osv_archive(root: &Path) -> bool {
     // Require an existing nonempty ecosystem archive. The scanner validates its
     // contents and fails closed for missing ecosystems or a corrupt archive.
-    let present = std::fs::read_dir(root.join("osv-scanner")).ok()?.any(|e| {
-        e.ok().is_some_and(|e| {
-            e.path()
-                .join("all.zip")
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.len() > 0)
+    ["osv-scalibr", "osv-scanner"]
+        .into_iter()
+        .filter_map(|name| std::fs::read_dir(root.join(name)).ok())
+        .flatten()
+        .any(|e| {
+            e.ok().is_some_and(|e| {
+                e.path()
+                    .join("all.zip")
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() > 0)
+            })
         })
-    });
-    present.then_some(root)
 }
 
 fn sensor_limits() -> crate::supervise::Limits {
@@ -594,9 +601,14 @@ fn run_offline(
     report
         .gaps
         .extend(gaps.into_iter().map(|g| format!("{tool}: {g}")));
+    let version_hint = if tool == "gitleaks" {
+        "; check the installed version (OMGS requires gitleaks 8.23.0 or newer)"
+    } else {
+        ""
+    };
     if code != 0 && !(matches!(tool, "osv-scanner" | "semgrep" | "gitleaks") && code == 1) {
         report.gaps.push(format!(
-            "{tool}: scan failed, timed out, or output incomplete (exit={code})"
+            "{tool}: scan failed, timed out, or output incomplete (exit={code}){version_hint}"
         ));
         return;
     }
@@ -638,7 +650,7 @@ fn run_offline(
             report.hits.extend(hits);
         }
         Err(()) => report.gaps.push(format!(
-            "{tool}: malformed JSON output or missing required metadata"
+            "{tool}: malformed JSON output or missing required metadata{version_hint}"
         )),
     }
 }
@@ -833,6 +845,23 @@ keywords = ["azurewebsites.net"]
 mod offline_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn osv_requires_a_nonempty_archive_in_either_layout() {
+        let root = crate::platform::temp_root()
+            .unwrap()
+            .join(crate::platform::random_nonce().unwrap());
+        for layout in ["osv-scanner", "osv-scalibr"] {
+            let archive = root.join(layout).join("PyPI/all.zip");
+            std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+            std::fs::write(&archive, []).unwrap();
+            assert!(!has_osv_archive(&root));
+            std::fs::write(&archive, b"archive").unwrap();
+            assert!(has_osv_archive(&root));
+            std::fs::remove_file(archive).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     const OCCURRENCE_FIXTURE_ENV: &str = "OMGS_TEST_OCCURRENCE_FIXTURE";
 

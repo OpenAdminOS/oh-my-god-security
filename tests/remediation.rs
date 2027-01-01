@@ -775,7 +775,8 @@ fn scope_precedes_source_and_dispatch() {
             ])
             .arg(&target);
         if case == "restricted" {
-            cmd.args(["--check-cmd", "test"]);
+            cmd.args(["--check-cmd", "test", "--export"])
+                .arg(f.0.join("export"));
         }
         let o = cmd.output().unwrap();
         assert_eq!(o.status.success(), case == "allowed", "{case}: {o:?}");
@@ -793,7 +794,11 @@ fn scope_precedes_source_and_dispatch() {
                 meta["agent_calls_used"]
             );
             let expected = match case {
-                "restricted" => "NeedsManualReview",
+                "restricted" => {
+                    assert_eq!(o.status.code(), Some(2));
+                    assert!(!f.0.join("export").exists());
+                    "NeedsManualReview: no patch to export; see fix proposal"
+                }
                 "link" | "hardlink" => "link",
                 _ => "outside target scope",
             };

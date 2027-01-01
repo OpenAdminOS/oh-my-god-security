@@ -1,4 +1,4 @@
-//! Terminal output boundary. Callers supply one logical line, never raw controls.
+//! Terminal output boundary. Escape controls except for explicitly permitted file layout.
 use std::io::{self, Write};
 
 pub fn line(text: &str) {
@@ -20,6 +20,21 @@ pub(crate) fn err_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> io::Res
 
 pub fn text(text: &str) {
     print!("{}", crate::platform::escape_controls(text));
+}
+
+/// Preserve file layout without allowing a lone carriage return to overwrite output.
+pub fn scope_text(text: &str) {
+    let mut output = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let layout = matches!(c, '\n' | '\t') || (c == '\r' && chars.peek() == Some(&'\n'));
+        if !layout && crate::platform::display_control(c) {
+            output.extend(c.escape_default());
+        } else {
+            output.push(c);
+        }
+    }
+    print!("{output}");
 }
 
 /// Write logical lines while preserving the status command's broken-pipe contract.
