@@ -357,7 +357,16 @@ supported OS. Offline flags do not substitute for this enforcement.
   copy removes every `.semgrepignore` in any letter case (and every
   `.gitleaksignore` for Gitleaks), and `--no-git-ignore --disable-nosem`
   disables repository ignores and inline `nosemgrep` comments. Scanner defaults
-  may still skip unsupported inputs; reported skips remain gaps. Inside MXC,
+  may still skip unsupported inputs; reported skips remain gaps.
+  Strict exit 2 or 3 retains validated hits only when every diagnostic is a per-file
+  warning with code 3 and type `Syntax error`, `Lexical error` or structured
+  `PartialParsing`, or code 2 and type `Other syntax error` or `AST builder error`.
+  At least one code must match the exit. The gap counts distinct paths and shows up to 128 escaped
+  names within a 4096-byte path budget. A changed set requires fresh ledger
+  review, including when names are omitted. Only Semgrep fixes are blocked by
+  this gap. Replacement characters in source are tolerated. Ambiguous result
+  paths, rule IDs or warning paths are omitted with a counted blocking gap. Malformed JSON and
+  captures exceeding 4 MiB still fail closed. Messages and source are discarded. Inside MXC,
   Semgrep can read its whole site-packages directory, including unrelated
   packages and anything stored there; install it in a dedicated virtual
   environment.

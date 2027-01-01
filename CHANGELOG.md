@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Keep Semgrep hits when strict mode reports only target parse warnings.
+  This includes YAML templates and mixed-language failures. Ambiguous identifiers
+  produce a counted gap without dropping other hits. Reports name affected files even when quoted source contains invalid bytes.
+  Changed file sets require fresh review. Partial Semgrep scans block verification
+  of Semgrep fixes only.
+
 - Support sandboxed Semgrep discovery on macOS with dedicated versioned CPython
   installations and report missing runtime dependencies as coverage gaps.
 - Report OSV-Scanner exit 128 as a coverage gap when no packages were extracted.
