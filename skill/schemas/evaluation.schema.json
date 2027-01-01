@@ -149,6 +149,7 @@
       }
     },
     "leads": {
+      "description": "Track unfinished coverage here, including inadequate sampling. Give each new lead an ID absent from the ledger and cite any challenged unit in reason. A closed unit already satisfies the lead.",
       "type": "array",
       "items": {
         "type": "object",

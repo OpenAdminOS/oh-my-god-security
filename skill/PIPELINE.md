@@ -228,9 +228,10 @@ recorded, using the existing keys `candidates`, `confirmed`, `needs_validation`,
    omgs status --run OUTPUT_DIR --stage adjudicate --state active --detail "Reviewing the evidence"
    ```
 
-   The evaluator's gaps describe the run as it saw it. When the host later closes a ledger
-   placeholder or fixes a record the evaluator flagged, run the evaluator again so evaluation.json
-   reflects the current run; never edit or delete its gaps by hand.
+   Record unfinished coverage in `leads` with a new unit ID absent from the ledger. Reference
+   any challenged unit in the reason. Reserve `gaps` for evidence limits. After the host resolves
+   a lead or corrects a record, rerun the evaluator to refresh evaluation.json. Never edit or
+   delete its gaps by hand.
 
 ### Report
 

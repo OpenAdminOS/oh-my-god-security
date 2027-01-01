@@ -219,16 +219,18 @@ The critic requires every finalized record to have an uphold decision with no ou
 every upheld proof needs an attested reproduced replay named as an exact `proofs/N.json` evidence
 entry. Evaluator `gaps` describe evidence limits and are reported even when decisions are upheld.
 Architecture `unexamined` and evaluator `gaps` appear in full as disclosed limits. State them
-plainly. Exit 0 includes completion with disclosed limits. Exit 2 indicates invalid input or
-unreadable artifacts. Empty reviews require completed verifier and evaluator attempts but can
-omit `evaluation.json`. A blocked unit requires a reason and remains unfinished. Supplied
-references are checked. Reconcile scanner hits, skipped inputs and seeded partial results
+plainly. Critic exit 0 includes completion with disclosed limits. Critic exit 2 indicates
+invalid input or unreadable artifacts. Empty reviews require completed verifier and evaluator
+attempts but can omit `evaluation.json`. A blocked unit requires a reason and remains unfinished.
+Supplied references are checked. Reconcile scanner hits, skipped inputs and seeded partial results
 through their ledger units. Unavailable scanners and other scanner gaps are disclosed in both
 modes. Only evaluator gaps and architecture omissions also fail under `--require-no-limits`.
-Structured `leads` contain `unit_id` and `reason`; each must have a ledger disposition. An in-scope
-lead returns through a fresh hunter and verifier. If budget or a provider block prevents that,
-record a deferred or blocked unit with the exact reason and report the gap. It cannot be silently
-dropped to pass the critic. Out-of-scope leads require an explicit scope reason and evidence.
+Give each new evaluator lead a `unit_id` absent from the ledger. Name any challenged unit in
+`reason` because a closed unit would already satisfy the lead. The host must add and resolve the
+new unit before the critic can pass. An in-scope lead returns through a fresh hunter and
+verifier. If budget or a provider block prevents that, record a deferred or blocked unit with
+the exact reason and report the gap. It cannot be silently dropped to pass the critic.
+Out-of-scope leads require an explicit scope reason and evidence.
 
 Proof tier describes demonstrated behavior, while verdict describes the vulnerability decision.
 A `needs_validation` record can have `test_proven` behavior when intent, deployment or production

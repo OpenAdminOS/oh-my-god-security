@@ -2,9 +2,10 @@
 
 ## Unreleased
 
-- Separate disclosed evidence limits from unfinished reviews. The critic, reports and handoff
-  retain evaluator, architecture and optional scanner limits. Only evaluator gaps and
-  architecture omissions fail the additional check under `critic --require-no-limits`.
+- `omgs critic` now exits 0 when only evaluator gaps or architecture omissions remain.
+  Scripts that use its exit code to decide whether to merge must add `--require-no-limits`
+  to keep the previous exit status of 1 in these cases. Reports and handoff retain these
+  limits and optional scanner limits.
   Scanner hits and omissions with ledger units still require dispositions.
   Blocked units still fail with a reason alone, without requiring a reference.
 

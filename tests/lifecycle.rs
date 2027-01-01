@@ -765,6 +765,44 @@ fn additional_f_persona_defaults_and_custom_combined_allowances_are_explicit() {
 }
 
 #[test]
+fn unfinished_sampling_blocks_completion_despite_a_valid_exclusion_citation() {
+    let run = finished_review();
+    let paths: Vec<_> = (0..20).map(|i| format!("tests/{i:02}.rs")).collect();
+    let mut ledger = json!({"units":[{
+        "id":"tests:excluded", "surface":"tests/", "attack_classes":[],
+        "status":"out_of_scope", "excluded_count":40, "excluded_paths":paths,
+        "evidence":["tests/00.rs"], "note":"reviewed, not security relevant: local fixtures"
+    }]});
+    run.put("coverage-ledger.json", ledger.clone());
+    assert_eq!(cli(&run, &["critic"]).status.code(), Some(0));
+
+    run.put(
+        "evaluation.json",
+        json!({
+            "evaluator":"independent", "attempt":"independent", "source_ref":"synthetic",
+            "decisions":[], "gaps":[], "leads":[{
+                "unit_id":"tests:resample",
+                "reason":"tests:excluded sampling unfinished, only one of 40 files checked"
+            }]
+        }),
+    );
+    assert_eq!(cli(&run, &["critic"]).status.code(), Some(1));
+    let view = omgs::review::View::load(&run.0).unwrap();
+    assert!(!view.complete());
+    assert!(view
+        .adjudication_gaps
+        .iter()
+        .any(|g| g.contains("tests:resample has no ledger disposition")));
+
+    ledger["units"].as_array_mut().unwrap().push(json!({
+        "id":"tests:resample", "surface":"tests/", "attack_classes":[],
+        "status":"covered", "evidence":["tests/01.rs", "tests/23.rs", "tests/39.rs"]
+    }));
+    run.put("coverage-ledger.json", ledger);
+    assert_eq!(cli(&run, &["critic"]).status.code(), Some(0));
+}
+
+#[test]
 fn disclosed_limits_are_preserved_escaped_and_distinct_from_unfinished_work() {
     let run = finished_review();
     let hostile = "<script>bad()</script>\n# heading\u{1b}[31m";

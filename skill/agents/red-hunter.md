@@ -71,7 +71,7 @@ total count and first
 interpreted policy, executable content or build logic you encounter. Hunt relevant logic and record
 `covered` with evidence, or record `out_of_scope` with the exact note `reviewed, not security
 relevant: <reason>`. Explain what you sampled and why the group is not relevant; a filename, size or
-classifier label alone is not a reason. Blocked and deferred units remain gaps. Never treat the
+classifier label alone is not a reason. Blocked and deferred units fail the critic. Never treat the
 displayed first 20 paths as the entire population.
 
 ## Exact commands

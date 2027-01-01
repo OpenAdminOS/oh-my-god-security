@@ -513,10 +513,12 @@ Unidentified standalone legacy runs remain chargeable, but cannot start a linked
 
 ### Critic limits
 
-`omgs critic --run DIR` can pass with disclosed limits. Read them in REPORT.md, REPORT.html
-or HANDOFF.md. Use `omgs critic --run DIR --require-no-limits` before `omgs gate` to fail on
-evaluator gaps and architecture omissions. Both modes disclose unavailable scanners and scanner
-gaps without ledger units. Scanner hits and seeded omissions still require review.
+`omgs critic` now exits 0 when only evaluator gaps or architecture omissions remain.
+If a script uses this exit code to decide whether to merge, add `--require-no-limits` to
+keep the previous exit status of 1 in these cases. Run `omgs critic --run DIR --require-no-limits`
+before `omgs gate`. Read the limits in REPORT.md, REPORT.html or HANDOFF.md. Both modes disclose
+unavailable scanners and scanner gaps without ledger units. Scanner hits and seeded omissions
+still require review.
 
 ### Storage migration
 
