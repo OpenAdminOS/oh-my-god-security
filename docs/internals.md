@@ -481,6 +481,19 @@ Non-code hits remain visible and require the existing exclusion group review.
 Old sensor artifacts without class/fingerprint metadata or OSV package identity
 must be regenerated.
 
+OSV hits may also carry an optional `advisory` object in both sensor files.
+Its bounded summary, aliases, stated severity, explicit development-only flag,
+applicable fixed versions and optional next introduction are display metadata.
+Older package hits render missing details as “not stated”. REPORT.md, REPORT.html,
+HANDOFF.md and desktop group matches by file, ecosystem, package and installed
+version. Each advisory keeps its fingerprint. Treat the table as untrusted
+leads, never proof or upgrade instructions. A common fix is the highest applicable
+fixed boundary only if every advisory has a supported range and none reopens
+at or below that boundary. Supported comparisons include SemVer and simple
+numeric PyPI releases. Unsupported or incomplete data yields “not stated”.
+A seeded OSV unit note identifies the match. Replace it with a review reason
+when deferring, blocking or excluding that unit.
+
 ## Persona defaults and accounting
 
 `omgs audit init --target <repo> --persona builder|inheritor|team` records the persona and selects presentation and spending defaults. Builder uses concise coverage detail and a budget of 24 calls/proofs, inheritor uses full detail and 64, and team uses full detail and 96. Without a committed base policy, every persona defaults to advisory and explicit `--mode` and `--budget` override the defaults. Without `--persona`, the existing budget behavior is unchanged. A committed base policy takes precedence and conflicting overrides fail before run creation. Proof rules, verdict semantics and the evidence required to confirm a finding are identical.

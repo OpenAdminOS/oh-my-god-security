@@ -14,6 +14,8 @@ pub struct SensorHit {
     pub fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<PackageIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisory: Option<crate::dependencies::Advisory>,
     /// Position identity, or an opaque identity authenticated with an ephemeral key.
     /// Neither raw match data nor the key is retained. Absent on legacy artifacts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,7 +57,7 @@ impl OsvInventory {
         )
     }
 
-    fn canonical_name<'a>(ecosystem: &str, name: &'a str) -> std::borrow::Cow<'a, str> {
+    pub(crate) fn canonical_name<'a>(ecosystem: &str, name: &'a str) -> std::borrow::Cow<'a, str> {
         if ecosystem == "PyPI" {
             // PEP 503 canonical project names.
             let mut canonical = String::new();
@@ -129,6 +131,10 @@ pub fn deduplicate_hits(hits: &mut Vec<SensorHit>) {
         }
         if let Some(&(position, first_index)) = seen.get(&hit.fingerprint) {
             let first: &mut SensorHit = &mut unique[position];
+            // The same version can appear in both runtime and dev groups.
+            if let Some(a) = &mut first.advisory {
+                a.development_only &= hit.advisory.as_ref().is_some_and(|b| b.development_only);
+            }
             let sources = first
                 .duplicate_sources
                 .get_or_insert_with(|| DuplicateSources {
@@ -429,6 +435,7 @@ fn metadata_hit(
         class,
         fingerprint: String::new(),
         package: None,
+        advisory: None,
         occurrence: None,
         duplicate_sources: None,
     };
@@ -540,6 +547,11 @@ fn parse_osv(
                     continue;
                 }
                 let mut hit = metadata_hit("osv-scanner", rule, file, None, target)?;
+                hit.advisory = Some(crate::dependencies::extract(
+                    package,
+                    &identity,
+                    vulnerability,
+                ));
                 hit.package = Some(identity.clone());
                 hit.fingerprint = hit_fingerprint(&hit);
                 hits.push(hit);
@@ -1064,12 +1076,20 @@ pub fn seed_units(report: &SensorsReport, ledger: &mut crate::ledger::Ledger) {
     {
         let id = format!("sensor:{}:{}", hit.tool, hit.fingerprint);
         if !ledger.units.iter().any(|u| u.id == id) {
-            ledger.units.push(crate::ledger::Unit::new(
-                &id,
-                &hit.file,
-                &["sensor_hit"],
-                "candidate",
-            ));
+            let mut unit = crate::ledger::Unit::new(&id, &hit.file, &["sensor_hit"], "candidate");
+            if let Some(p) = &hit.package {
+                use crate::platform::bounded_label as bounded;
+                unit.note = Some(format!(
+                    "{}{} {} ({}) · {} · {}",
+                    crate::ledger::OSV_DESCRIPTION,
+                    bounded(&p.name, 192),
+                    bounded(&p.version, 96),
+                    bounded(&p.ecosystem, 64),
+                    bounded(&hit.rule, 128),
+                    bounded(&hit.file, 512)
+                ));
+            }
+            ledger.units.push(unit);
         }
     }
     // A scanner may see a file omitted by inventory limits or link handling.
@@ -1781,6 +1801,103 @@ mod offline_tests {
     }
 
     #[test]
+    fn enumerated_releases_do_not_mask_or_contradict_range_fixes() {
+        let p = PackageIdentity {
+            name: "demo_pkg".into(),
+            ecosystem: "PyPI".into(),
+            version: "2.0.0".into(),
+        };
+        let mut v = json!({"affected":[{"package":{"name":"Demo-Pkg","ecosystem":"PyPI"},
+            "versions":["1.0a1","2.0.0","2.1.0"],
+            "ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"1.0.0"},{"introduced":"2.0.0"},{"fixed":"2.2.0"}]}]}]});
+        assert_eq!(
+            crate::dependencies::extract(&json!({}), &p, &v).fixed_versions,
+            ["2.2.0"]
+        );
+        v["affected"][0]["versions"] = json!(["2.2.0"]);
+        assert!(crate::dependencies::extract(&json!({}), &p, &v)
+            .fixed_versions
+            .is_empty());
+    }
+
+    #[test]
+    fn dependency_table_and_identity_contract() {
+        let package = json!({"name":"demo","version":"1.0.0","ecosystem":"npm"});
+        let advisory = |id: &str, severity: &str, fixed: &str| {
+            json!({
+                "id":id,"aliases":["CVE-1234"],"summary":"Example","database_specific":{"severity":severity},
+                "affected":[{"package":package,"ranges":[{"type":"SEMVER","events":[
+                    {"introduced":"0"},{"fixed":fixed},{"introduced":"2.0.0"},{"fixed":"2.1.0"}
+                ]}]}]
+            })
+        };
+        let mut input = json!({"results":[{"source":{"path":"package-lock.json"},"packages":[{
+            "package":package,"dependency_groups":["dev"],"vulnerabilities":[advisory("A","LOW","1.2.0"),advisory("B","HIGH","1.10.0")]
+        }]}]});
+        let parse = |input: &serde_json::Value| SensorsReport {
+            hits: osv_hits(&input.to_string(), Path::new("/target")).unwrap(),
+            tools_run: vec!["osv-scanner".into()],
+            tools_unavailable: vec![],
+            gaps: vec![],
+            osv_extracted: Default::default(),
+        };
+        let report = parse(&input);
+        let md = crate::dependencies::table(&report, false);
+        assert_eq!(md, include_str!("../tests/golden/dependencies.md"));
+        let mut ledger = crate::ledger::Ledger::default();
+        seed_units(&report, &mut ledger);
+        let u = &ledger.units[0];
+        let id = u.id.clone();
+        let note = u.note.as_ref().unwrap();
+        assert!(note.contains("demo 1.0.0 (npm) · A · package-lock.json"));
+        assert!(crate::ledger::set_status(&mut ledger, &id, "deferred", &[], None).is_err());
+        crate::ledger::set_status(&mut ledger, &id, "deferred", &[], Some("needs review")).unwrap();
+        assert_eq!(ledger.units[1].status, "candidate");
+
+        let mut old = serde_json::to_value(&report).unwrap();
+        for hit in old["hits"].as_array_mut().unwrap() {
+            hit.as_object_mut().unwrap().remove("advisory");
+        }
+        let old = crate::shape::sensors(&old.to_string()).unwrap();
+        assert!(crate::dependencies::table(&old, false).contains("not stated"));
+        for (h, o) in report.hits.iter().zip(old.hits) {
+            assert_eq!(hit_fingerprint(h), hit_fingerprint(&o));
+            assert_eq!(h.occurrence, o.occurrence);
+        }
+
+        let p = &mut input["results"][0]["packages"][0];
+        p["dependency_groups"] = json!(["dev", "runtime"]);
+        p["vulnerabilities"][1]["affected"][0]["ranges"][0]["events"] =
+            json!([{"introduced":"0"},{"fixed":"2.0.1"}]);
+        p["vulnerabilities"][0]["summary"] = json!(format!(
+            "�\n## forged | [link](https://bad) <script>\u{1b}\u{202e}{}",
+            "x".repeat(900)
+        ));
+        let mut other = p.clone();
+        other["package"]["version"] = json!("2.0.0");
+        input["results"][0]["packages"]
+            .as_array_mut()
+            .unwrap()
+            .push(other);
+        let hostile = parse(&input);
+        assert_eq!(hostile.hits.len(), 4);
+        let rows = crate::dependencies::rows(&hostile);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][3], ["not stated"]);
+        assert_eq!(rows[1][3], ["2.1.0"]);
+        assert!(rows[0][1][0].ends_with("not stated"));
+        let md = crate::dependencies::table(&hostile, false);
+        assert!(!md.contains("https://") && !md.contains("[link]") && !md.contains("\n## forged"));
+        assert!(md
+            .lines()
+            .filter(|l| l.starts_with('|'))
+            .all(|l| l.matches('|').count() == 6));
+        let html = crate::dependencies::table(&hostile, true);
+        assert!(html.contains("&lt;script&gt;") && !html.contains("<script>"));
+        assert!(!html.contains(['\u{1b}', '\u{202e}']) && html.contains('…'));
+    }
+
+    #[test]
     fn legacy_osv_artifacts_require_regeneration() {
         let hit = metadata_hit(
             "osv-scanner",
@@ -1864,9 +1981,9 @@ mod offline_tests {
                 .lines()
                 .filter(|l| l.starts_with("- `` ") && l.ends_with(" ``"))
                 .count(),
-            5
+            4
         );
-        assert!(markdown.contains("<b>p</b>\\nsecond"));
+        assert!(markdown.contains("&#60;b&#62;p&#60;/b&#62;&#92;nsecond"));
         // Also protect report rendering of older, unescaped metadata.
         report.hits[0].file = file.into();
         let markdown = crate::report::sensor_section(Some(&report), false);

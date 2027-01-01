@@ -31,6 +31,9 @@
   or return malformed output. Removed duplicate storage migration hints.
 - Fixed `scope read` to preserve line breaks and tabs while still escaping
   unsafe terminal controls.
+- Group OSV matches by file, package and installed version in reports, handoffs
+  and desktop. Show advisory details and common fixes where supported. Identify
+  each candidate in its ledger note and require a separate disposition reason.
 - Fixed remediation exports without a patch to report the remediation status
   and point to the saved fix proposal.
 - Enforced target scope for `orchestrate --fix`. Repeat `--check-cmd` to verify

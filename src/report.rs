@@ -1478,6 +1478,13 @@ table.index{width:100%;border-collapse:collapse;background:var(--surface);border
 .index th{text-align:left;padding:9px 12px;border-bottom:1px solid var(--line)}
 .index td{padding:9px 12px;border-top:1px solid var(--line);vertical-align:top}
 .index td:first-child{font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums;border-left:4px solid var(--line)}
+.dependency-report{max-width:1150px;overflow-x:auto}
+.dependencies{overflow-wrap:anywhere;min-width:760px}
+.dependencies th{overflow-wrap:normal}
+.dependencies td:nth-child(3),.dependencies td:nth-child(4){min-width:90px;font-variant-numeric:tabular-nums}
+.dependencies td:first-child{white-space:normal}
+.dependencies td:last-child{width:45%}
+.dependencies div+div{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
 .index tr.v-confirmed td:first-child{border-left-color:var(--red)}
 .index tr.v-pending td:first-child{border-left-color:var(--amber)}
 .index tr.v-rejected td:first-child{border-left-color:var(--green)}
@@ -1676,6 +1683,9 @@ pub fn sensor_section(report: Option<&crate::sensors::SensorsReport>, html: bool
         lines.push(format!("{tool} coverage: {coverage}"));
     }
     for hit in &report.hits {
+        if hit.tool == "osv-scanner" && hit.package.is_some() {
+            continue;
+        }
         lines.push(format!(
             "{}: {} at {}{}{} (class {:?}, fingerprint {})",
             hit.tool,
@@ -1708,7 +1718,7 @@ pub fn sensor_section(report: Option<&crate::sensors::SensorsReport>, html: bool
     if lines.is_empty() {
         lines.push("No sensor hits or gaps recorded.".into());
     }
-    if html {
+    let mut section = if html {
         format!("<section class=\"wrap\" id=\"sensor-hits\"><h2>Sensor hits and gaps</h2><p>Scanner leads require review.</p><ul>{}</ul></section>",
             lines.iter().map(|l| format!("<li>{}</li>", html_escape(l))).collect::<String>())
     } else {
@@ -1726,7 +1736,9 @@ pub fn sensor_section(report: Option<&crate::sensors::SensorsReport>, html: bool
                 })
                 .collect::<String>()
         )
-    }
+    };
+    section.push_str(&crate::dependencies::table(report, html));
+    section
 }
 
 fn tier_label(f: &Finding) -> String {

@@ -13,6 +13,8 @@ pub const STATUSES: [&str; 6] = [
     "out_of_scope",
 ];
 
+pub(crate) const OSV_DESCRIPTION: &str = "OSV match · ";
+
 /// Statuses that close a unit without examining it, so each needs a reason.
 const NEEDS_NOTE: [&str; 3] = ["deferred", "blocked", "out_of_scope"];
 
@@ -132,7 +134,13 @@ fn unit_errors(u: &Unit) -> Vec<String> {
             );
         }
     }
-    if NEEDS_NOTE.contains(&u.status.as_str()) && !u.has_note() {
+    // A seeded description cannot serve as a disposition reason, even
+    // when the ledger was edited directly.
+    let description = u.id.starts_with("sensor:osv-scanner:")
+        && u.note
+            .as_deref()
+            .is_some_and(|s| s.starts_with(OSV_DESCRIPTION));
+    if NEEDS_NOTE.contains(&u.status.as_str()) && (!u.has_note() || description) {
         errors.push(format!("{} requires a note giving the reason", u.status));
     }
     errors.extend(crate::mapping::unit_errors(u));

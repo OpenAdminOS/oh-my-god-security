@@ -329,3 +329,17 @@ for (const [name, fields, headline] of [
       await shot(page, 'incomplete-scan')
     }
   })
+
+test('dependency groups count every advisory and keep markup inert', async ({ page }) => {
+  await page.evaluate(() => Object.assign(report, {
+    reviewed: false,
+    dependencies: [[['lock'], ['pkg'], ['1.0.0'], ['1.2.0'], ['HIGH <img>', 'LOW <script>']]],
+    dependencyHeaders: ['File', 'Package', 'Installed', 'Fix', 'Advisories'],
+    dependencyWarning: 'A dependency match is not a confirmed vulnerability.',
+  }))
+  await load(page)
+  await expect(page.getByText('Scanner signals (not verified) · 3')).toBeVisible()
+  await expect(page.locator('.dependencies tbody tr')).toHaveCount(1)
+  await expect(page.locator('.dependencies')).toContainText('HIGH <img>')
+  await expect(page.locator('.dependencies img, .dependencies script')).toHaveCount(0)
+})

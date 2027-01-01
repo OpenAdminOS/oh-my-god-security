@@ -1901,7 +1901,10 @@ fn write_handoff(
     let mut writes = omgs::runmeta::Transaction::default();
     writes.text(
         dir.join("HANDOFF.md"),
-        omgs::handoff::markdown_at(handoff, artifact_base),
+        omgs::handoff::markdown_at(handoff, artifact_base)
+            + &omgs::sensors::read_report(dir)?
+                .map(|s| omgs::dependencies::table(&s, false))
+                .unwrap_or_default(),
     );
     writes.text(
         dir.join("handoff.json"),
@@ -2271,7 +2274,11 @@ fn cmd_report(args: &[String]) -> Result<(), String> {
             writes.text(dir.join("findings.sarif.json"), render_sarif(&file, &meta));
             writes.text(
                 dir.join("HANDOFF.md"),
-                omgs::handoff::markdown_at(&handoff, &meta.artifact_base),
+                omgs::handoff::markdown_at(&handoff, &meta.artifact_base)
+                    + &sensors
+                        .as_ref()
+                        .map(|s| omgs::dependencies::table(s, false))
+                        .unwrap_or_default(),
             );
             writes.text(
                 dir.join("handoff.json"),
