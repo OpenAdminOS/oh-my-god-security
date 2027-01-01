@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Retry one hosted runner acquisition failure
+      - name: Retry hosted runner acquisition failures
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
@@ -55,27 +55,35 @@ jobs:
           if not os.environ["PR_NUMBER"] or attempt >= 3:
               raise SystemExit(0)
 
-          # A job rerun starts a new attempt. Check latest results across attempts
-          # so a second stranded job can be handled after the first one finishes.
+          # Include unresolved jobs carried over from previous attempts.
           result = get(f"{run}/jobs?filter=latest&per_page=100")
-          if result["total_count"] != len(result["jobs"]):
+          jobs = result["jobs"]
+          if result["total_count"] != len(jobs):
               raise SystemExit("Incomplete job list")
-          for job in result["jobs"]:
-              # GitHub also reruns dependents. Only retry leaf checks, never
-              # the classifier whose dependents run even on classification errors.
-              if job["name"] == "changes":
-                  continue
-              if job["head_sha"] != sha or not unassigned(job):
-                  continue
-              current = get(run)
-              if not (current["status"] == "completed" and current["run_attempt"] == attempt
-                      and current["path"] == ".github/workflows/ci.yml" and current["event"] == "pull_request"
-                      and current["head_sha"] == sha and current["head_repository"]["full_name"] == repo):
-                  break
-              pr = get(f"pulls/{int(os.environ['PR_NUMBER'])}")
-              if not (pr["state"] == "open" and pr["head"]["sha"] == sha
-                      and pr["head"]["repo"]["full_name"] == repo and pr["head"]["ref"] == current["head_branch"]):
-                  break
-              subprocess.run(["gh", "api", "--method", "POST", f"{root}/actions/jobs/{job['id']}/rerun"], check=True)
-              break
+          if any(j["status"] != "completed" or j["head_sha"] != sha for j in jobs):
+              raise SystemExit(0)
+
+          # Both endpoints rerun dependents. In ci.yml only changes has
+          # dependents, and they may already have executed even if it failed.
+          unresolved = [j for j in jobs if j["conclusion"] not in ("success", "skipped")]
+          stranded = [j for j in unresolved if j["name"] != "changes" and unassigned(j)]
+          if not stranded:
+              raise SystemExit(0)
+          if len(stranded) == len(unresolved):
+              target = f"{run}/rerun-failed-jobs"
+          else:
+              # A run-wide retry would also repeat unrelated failures.
+              target = f"actions/jobs/{stranded[0]['id']}/rerun"
+
+          pr = get(f"pulls/{int(os.environ['PR_NUMBER'])}")
+          current = get(run)
+          if not (current["status"] == "completed" and current["run_attempt"] == attempt < 3
+                  and current["conclusion"] in ("failure", "cancelled")
+                  and current["repository"]["full_name"] == repo
+                  and current["path"] == ".github/workflows/ci.yml" and current["event"] == "pull_request"
+                  and current["head_sha"] == sha and current["head_repository"]["full_name"] == repo
+                  and pr["state"] == "open" and pr["head"]["sha"] == sha
+                  and pr["head"]["repo"]["full_name"] == repo and pr["head"]["ref"] == current["head_branch"]):
+              raise SystemExit(0)
+          subprocess.run(["gh", "api", "--method", "POST", f"{root}/{target}"], check=True)
           PYTHON
