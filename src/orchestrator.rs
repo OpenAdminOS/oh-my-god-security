@@ -136,7 +136,7 @@ fn load(
         };
         let data = inputs(run)?;
         let digests = digests(&data);
-        let mut file = crate::shape::findings(&data.0)?;
+        let file = crate::shape::findings(&data.0)?;
         let locked_revision = crate::contract::load(&saved)?.map(|c| c.source_ref);
         // Proof validation can reopen the checkout to verify input manifests.
         // Screen every location before allowing even that read.
@@ -165,22 +165,15 @@ fn load(
                 }
             }
         }
-        // Omit incomplete descriptions from remediation summaries. Check the
-        // full file for conflicts before filtering, and keep fixes strict.
-        let review_limits = crate::model::description_errors(&file);
-        if fix.is_none() && !review_limits.is_empty() {
-            if let Some(e) = crate::model::validate_drafts(&file).first() {
-                return Err(format!("invalid findings: {e}"));
-            }
-            file.findings.retain(|f| {
-                f.description_fields()
-                    .iter()
-                    .all(|(_, v)| !v.trim().is_empty())
-            });
-        }
+        // Validate every record before omitting any from the summary. Only
+        // description diagnostics can be disclosed instead of blocking it.
         let view = crate::review::View::for_publication_locked(run, &file, &saved)?;
-        if let Some(e) = view.validation_errors().first() {
-            return Err(format!("invalid findings: {e}"));
+        let review_limits = crate::model::description_errors(&file);
+        let descriptions: BTreeSet<_> = review_limits.iter().collect();
+        for error in view.validation_errors() {
+            if fix.is_some() || !descriptions.contains(&error) {
+                return Err(format!("invalid findings: {error}"));
+            }
         }
         let mut records = view.findings.findings;
         let mut secret_paths: BTreeSet<_> = records
@@ -189,7 +182,12 @@ fn load(
             .flat_map(locations)
             .map(|loc| SecretPath::Finding(loc.path.clone()))
             .collect();
-        records.retain(|f| f.verdict == Verdict::Confirmed);
+        records.retain(|f| {
+            f.verdict == Verdict::Confirmed
+                && f.description_fields()
+                    .iter()
+                    .all(|(_, v)| !v.trim().is_empty())
+        });
         records.sort_by_key(|f| (f.severity.map(|s| s as u8), f.fingerprint.clone()));
         let mut totals = Value::Null;
         if let Some(s) = data.1 {

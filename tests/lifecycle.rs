@@ -1472,11 +1472,31 @@ fn blank_titles_limit_archived_reports_and_never_stage_tests() {
         );
         assert!(stage.status.success(), "{stage:?}");
         assert!(read("proposed-tests.patch").is_empty());
+        // Restore the archived proof's original scope after staging.
+        omgs::runmeta::update(&run.0, |meta| {
+            meta.remove("target");
+            Ok(())
+        })
+        .unwrap();
         let summary = cli(&run, &["orchestrate"]);
+        if state == "draft" {
+            assert_eq!(summary.status.code(), Some(2), "{summary:?}");
+            assert!(String::from_utf8_lossy(&summary.stderr).contains("requires final state"));
+            assert!(!run.0.join("orchestration.json").exists());
+            continue;
+        }
         assert!(summary.status.success(), "{summary:?}");
         let data: Value = serde_json::from_str(&read("orchestration.json")).unwrap();
         assert_eq!(data["confirmed"], json!([]));
         assert!(data["review_limits"].to_string().contains(limit));
+
+        std::fs::remove_file(run.0.join("proofs/1.json")).unwrap();
+        let missing = cli(&run, &["orchestrate"]);
+        assert_eq!(missing.status.code(), Some(2), "{missing:?}");
+        assert!(
+            String::from_utf8_lossy(&missing.stderr).contains("proof"),
+            "{missing:?}"
+        );
     }
 }
 
@@ -3011,6 +3031,7 @@ fn required_finding_fields_follow_the_schema_before_attempt_checks() {
     let item = &schema["properties"]["findings"]["items"];
     let props = &item["properties"];
     let trace = &props["trace"]["items"];
+    assert_eq!(props["intent_id"]["pattern"], r"\S");
     let run = Run::new();
     run.event(start("blue", "verifier")).unwrap();
     let mut file = serde_json::to_value(finding()).unwrap();
@@ -3029,6 +3050,12 @@ fn required_finding_fields_follow_the_schema_before_attempt_checks() {
                 .code(),
             Some(if completed { 0 } else { 3 })
         );
+        let mut invalid_intent = file.clone();
+        invalid_intent["findings"][0]["intent_id"] = json!(" \t");
+        run.put("findings.json", invalid_intent);
+        let out = validate_artifact(&run, "--findings", "findings.json");
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("intent_id"));
         for (path, shape) in [
             ("", &schema),
             ("/findings/0", item),
@@ -3616,6 +3643,16 @@ fn required_handoff_fields_follow_the_schemas() {
                 bad["units"][0][key] = json!(" ");
                 check(&bad, 2);
             }
+            let rules = schema["properties"]["units"]["items"]["allOf"]
+                .as_array()
+                .unwrap();
+            let evidence_rule = rules
+                .iter()
+                .find(|r| r["then"]["properties"]["evidence"]["minItems"] == 1)
+                .unwrap();
+            let required = evidence_rule["if"]["properties"]["disposition"]["enum"]
+                .as_array()
+                .unwrap();
             for disposition in [
                 "candidate",
                 "covered",
@@ -3626,10 +3663,15 @@ fn required_handoff_fields_follow_the_schemas() {
                 let mut changed = file.clone();
                 changed["units"][0]["disposition"] = json!(disposition);
                 changed["units"][0]["note"] = json!(" ");
-                let needs_evidence = matches!(disposition, "candidate" | "covered");
+                let needs_evidence = required.contains(&json!(disposition));
+                assert_eq!(
+                    needs_evidence,
+                    matches!(disposition, "candidate" | "covered")
+                );
                 check(&changed, if needs_evidence { 0 } else { 2 });
+                changed["units"][0]["note"] = json!("Reason");
                 changed["units"][0]["evidence"] = json!([]);
-                check(&changed, 2);
+                check(&changed, if needs_evidence { 2 } else { 0 });
             }
         }
     }

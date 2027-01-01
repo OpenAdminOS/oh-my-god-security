@@ -121,6 +121,7 @@
           },
           "intent_id": {
             "type": "string",
+            "pattern": "\\S",
             "description": "Intent library question this record asks (omgs intent list)."
           },
           "family": {

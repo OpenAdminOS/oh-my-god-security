@@ -53,6 +53,9 @@
         "allOf": [{
           "if": { "properties": { "disposition": { "enum": ["blocked", "deferred", "out_of_scope"] } } },
           "then": { "properties": { "note": { "pattern": "\\S" } } }
+        }, {
+          "if": { "properties": { "disposition": { "enum": ["candidate", "covered"] } } },
+          "then": { "properties": { "evidence": { "minItems": 1 } } }
         }],
         "required": [
           "unit_id",
