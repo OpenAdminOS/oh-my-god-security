@@ -24,6 +24,8 @@
           "trace",
           "concrete_result",
           "counterevidence",
+          "missing_fact",
+          "intent_question",
           "proof_plan",
           "fingerprint"
         ],

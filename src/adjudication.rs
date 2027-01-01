@@ -228,7 +228,7 @@ pub fn dispositions(text: &str) -> Result<Dispositions, String> {
     Ok(d)
 }
 pub fn candidates(text: &str) -> Result<crate::critic::CandidatesFile, String> {
-    let c = crate::shape::candidates(text)?;
+    let c = crate::shape::candidate_file(text, true)?;
     let errors: Vec<_> = c
         .candidates
         .iter()

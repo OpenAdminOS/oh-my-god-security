@@ -2868,3 +2868,82 @@ fn truncated_handoff_retains_all_work_without_a_report_for_every_persona() {
         }
     }
 }
+
+fn validate_artifact(run: &Run, kind: &str, name: &str) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_omgs"))
+        .args(["validate", kind])
+        .arg(run.0.join(name))
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn validation_distinguishes_unfinished_decisions_from_invalid_evidence() {
+    let run = Run::new();
+    run.event(start("blue", "verifier")).unwrap();
+    let mut file = serde_json::to_value(finding()).unwrap();
+    let check = |value: &Value, code| {
+        run.put("findings.json", value.clone());
+        let result = validate_artifact(&run, "--findings", "findings.json");
+        assert_eq!(result.status.code(), Some(code), "{result:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&result.stderr).contains("awaiting completion"),
+            code == 3
+        );
+    };
+    file["findings"][0]["verification"] = json!({"state":"draft","attempt":"blue"});
+    check(&file, 3);
+    file["findings"][0]["verification"]["state"] = json!("final");
+    check(&file, 3);
+    let mut bad = file.clone();
+    bad["findings"][0]["verified_by"] = json!("other");
+    check(&bad, 1);
+    bad = file.clone();
+    bad["findings"][0]["fingerprint"] = json!("bad");
+    check(&bad, 1);
+    run.event(complete("blue")).unwrap();
+    check(&file, 0);
+}
+
+#[test]
+fn legacy_evaluation_loads_but_new_validation_requires_attempt() {
+    let run = Run::new();
+    let mut value =
+        json!({"evaluator":"independent","source_ref":"synthetic","decisions":[],"gaps":[]});
+    run.put("evaluation.json", value.clone());
+    assert!(omgs::adjudication::load(&run.0)
+        .unwrap()
+        .unwrap()
+        .attempt
+        .is_none());
+    let out = validate_artifact(&run, "--evaluation", "evaluation.json");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("evaluation.attempt"));
+    value["attempt"] = json!("evaluation-1");
+    run.put("evaluation.json", value);
+    assert!(validate_artifact(&run, "--evaluation", "evaluation.json")
+        .status
+        .success());
+}
+
+#[test]
+fn cumulative_call_override_keeps_dispatch_receipts_visible() {
+    let run = finished_review();
+    run.event(start("red", "hunter")).unwrap();
+    run.event(json!({"event":"dispatch","id":"red","turn":"review","actor":"host","reason":"Review sources"})).unwrap();
+    run.event(complete("red")).unwrap();
+    let result = publish_report(&run, &["--agent-calls", "3"], &run.0);
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("differs from 1 recorded dispatch"));
+    for name in ["REPORT.md", "REPORT.html", "HANDOFF.md"] {
+        let text = std::fs::read_to_string(run.0.join(name)).unwrap();
+        assert!(
+            text.contains("Recorded dispatch receipts for this run: 1"),
+            "{name}"
+        );
+    }
+    assert_eq!(run.meta()["agent_calls_used"], 3);
+    assert!(!publish_report(&run, &["--agent-calls", "1"], &run.0)
+        .status
+        .success());
+}

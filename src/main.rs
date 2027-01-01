@@ -628,7 +628,9 @@ fn cmd_validate_locked(args: &[String]) -> Result<(), String> {
                     omgs::adjudication::dispositions(&text)?;
                 }
                 _ => {
-                    omgs::adjudication::parse(&text)?;
+                    if omgs::adjudication::parse(&text)?.attempt.is_none() {
+                        return Err("evaluation.attempt is required for new reviews; name the independent evaluator attempt".into());
+                    }
                 }
             }
             omgs::out::line(&format!("valid: {kind}"));
@@ -646,6 +648,10 @@ fn cmd_validate_locked(args: &[String]) -> Result<(), String> {
         &file,
         &omgs::runmeta::read_optional(dir)?.unwrap_or_default(),
     )?;
+    if view.awaiting_completion {
+        omgs::out::err("awaiting completion: finalize drafts and have the host complete the verifier attempt before validating again");
+        return Err("__EXIT3__".into());
+    }
     let errors = view.validation_errors();
     if errors.is_empty() {
         omgs::out::line(&format!(

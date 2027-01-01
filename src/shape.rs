@@ -188,10 +188,26 @@ pub fn ledger(text: &str) -> Result<crate::ledger::Ledger, String> {
 
 /// Parse a hunter candidates file (`{"candidates": [...]}`).
 pub fn candidates(text: &str) -> Result<crate::critic::CandidatesFile, String> {
+    candidate_file(text, false)
+}
+
+pub(crate) fn candidate_file(
+    text: &str,
+    current: bool,
+) -> Result<crate::critic::CandidatesFile, String> {
     parse(text, "candidates", |v| {
         let top = object(v, "document")?;
         let list = top.get("candidates").ok_or("candidates is required")?;
         for (i, c) in objects(list, "candidates")?.into_iter().enumerate() {
+            if current {
+                for key in ["missing_fact", "intent_question"] {
+                    if c.get(key).is_none() {
+                        return Err(format!(
+                            "candidates[{i}].{key} is required for new reviews; use null when none"
+                        ));
+                    }
+                }
+            }
             if let Some(l) = c.get("location") {
                 location(l, &format!("candidates[{i}].location"))?;
             }

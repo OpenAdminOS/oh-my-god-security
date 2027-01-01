@@ -1075,6 +1075,21 @@ fn ledger_units_require_every_schema_field() {
 fn candidates_require_every_schema_field() {
     let (_, cands, _) = complete_run();
     let full = candidate_json(&cands[0].candidate);
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../skill/schemas/candidates.schema.json")).unwrap();
+    for key in ["missing_fact", "intent_question"] {
+        assert!(schema["properties"]["candidates"]["items"]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(key)));
+        let mut legacy = full.clone();
+        legacy.as_object_mut().unwrap().remove(key);
+        let text = serde_json::json!({"candidates":[legacy]}).to_string();
+        assert!(omgs::shape::candidates(&text).is_ok());
+        assert!(omgs::adjudication::candidates(&text)
+            .unwrap_err()
+            .contains(key));
+    }
     assert!(serde_json::from_value::<Candidate>(full.clone()).is_ok());
     for key in [
         "hunter",

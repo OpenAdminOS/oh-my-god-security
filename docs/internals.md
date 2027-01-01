@@ -713,14 +713,19 @@ Batch initialization accepts the same persona and clone root; its `--out` is the
 Neither flag relocates intent answers, routing configuration, scratch or offline databases.
 Inspect `omgs <command> --help` for command-specific defaults and exit semantics.
 
-Charge host calls before dispatch with `omgs budget --run RUN --charge-calls N`. Proofs charge
+Record one dispatch receipt per call, or use legacy `omgs budget --run RUN --charge-calls N`
+for calls without receipts. Never charge twice. Report `--agent-calls` sets a cumulative local
+total. A mismatch warns and reports retain the separate dispatch count. Proofs charge
 themselves; reports, handoffs and batch indexes include cumulative spend and remaining allowance.
 Record a refusal or provider block with `omgs route --run RUN --role verifier --refused NAME
 --reason "provider block: reason"`, even with no models.json. Exit 1 records a blocker without
 selecting a fallback. Known identities can be supplied using repeatable report `--model role=name`.
 
 Validate candidates, dispositions and evaluator handoffs through the corresponding `omgs validate`
-flags. `omgs ledger ingest --ledger RUN/coverage-ledger.json --dispositions FILE` applies a complete
+flags. New candidates include `missing_fact` and `intent_question` (null when absent). New
+evaluations name their `attempt`. Older artifacts remain readable. Findings validation exits 3
+for otherwise valid drafts and decisions awaiting verifier completion. Only exit 0 passes.
+`omgs ledger ingest --ledger RUN/coverage-ledger.json --dispositions FILE` applies a complete
 validated hunter handoff atomically. The critic checks independent evaluator verdicts for finalized
 records and attested reproduced replays for upheld proofs. Reports disclose evaluator decisions,
 gaps, blockers, architecture omissions and sensor limits. See the

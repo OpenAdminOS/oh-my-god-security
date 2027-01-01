@@ -72,6 +72,13 @@ pub fn history(meta: &Map<String, Value>) -> Result<Vec<Record>, String> {
     states(&records)?;
     Ok(records)
 }
+pub fn dispatch_count(meta: &Map<String, Value>) -> Result<usize, String> {
+    Ok(history(meta)?
+        .iter()
+        .filter(|r| matches!(r.record, Event::Dispatch { .. }))
+        .count())
+}
+
 pub fn states(records: &[Record]) -> Result<BTreeMap<String, Attempt>, String> {
     let mut out: BTreeMap<String, Attempt> = BTreeMap::new();
     let mut turns = BTreeSet::new();

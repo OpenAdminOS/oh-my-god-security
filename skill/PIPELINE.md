@@ -171,7 +171,8 @@ recorded, using the existing keys `candidates`, `confirmed`, `needs_validation`,
    independent verifier that did not do the hunting dedupes the candidates by fingerprint and
    adversarially tries to disprove each one, following shared and delegated controls, rejecting the
    leads a control defeats, and recording exact missing facts. Run `omgs validate` on the records
-   before proof; keep valid unresolved candidates pending. Parallel verifiers each write
+   before proof. Exit 3 means awaiting completion. Keep drafts pending, then validate again
+   after the verifier finalizes records and the host completes the attempt. Only exit 0 passes. Parallel verifiers each write
    `OUTPUT_DIR/findings-<verifier>.json`; combine them with `omgs findings merge --run OUTPUT_DIR
    --from <file>...`, which refuses conflicting records for the same fingerprint.
 

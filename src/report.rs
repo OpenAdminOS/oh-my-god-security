@@ -1772,6 +1772,10 @@ pub fn publish_prepared(
     let transaction = |m: &mut serde_json::Map<String, serde_json::Value>| {
         let mut writes = crate::runmeta::Transaction::default();
         if let Some(n) = calls {
+            let receipts = crate::attempts::dispatch_count(m)?;
+            if receipts > 0 && receipts != n as usize {
+                crate::out::err(&format!("warning: --agent-calls {n} differs from {receipts} recorded dispatch receipt(s) for this run"));
+            }
             let old = m
                 .get("agent_calls_used")
                 .and_then(|v| v.as_u64())

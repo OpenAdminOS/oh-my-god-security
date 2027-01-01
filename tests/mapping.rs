@@ -540,7 +540,7 @@ fn additional_a_unknown_classes_fail_validation_and_fingerprint_creation() {
         "attack_class":unknown, "entry_point":"GET /x", "sink":"db.x", "boundary":"owner",
         "location":{"path":"src/x.ts","line":1}, "attacker_capability":"caller",
         "trace":"source trace", "concrete_result":"predicted read", "counterevidence":"guard inspected",
-        "proof_plan":"synthetic decision only", "fingerprint":fp
+        "missing_fact":null,"intent_question":null,"proof_plan":"synthetic decision only", "fingerprint":fp
     }]});
     let path = t.0.join("candidates.json");
     omgs::runmeta::write_atomic(&path, &candidate.to_string()).unwrap();

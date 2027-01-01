@@ -176,6 +176,7 @@
   },
   "required": [
     "evaluator",
+    "attempt",
     "source_ref",
     "decisions",
     "gaps"

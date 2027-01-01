@@ -17,6 +17,7 @@ pub struct View {
     pub confirmed: usize,
     pub needs_validation: usize,
     pub rejected: usize,
+    pub awaiting_completion: bool,
     pub strict_errors: Vec<String>,
     pub proof_errors: Vec<String>,
     pub attempt_gaps: Vec<String>,
@@ -189,6 +190,10 @@ impl View {
             unreadable.push("artifact unreadable: pipeline-status.json: expected object".into());
         }
         let strict_errors = crate::model::validate(&raw);
+        let draft_errors = crate::model::validate_drafts(&raw);
+        let attempts = crate::attempts::states(&crate::attempts::history(&saved)?)?;
+        let mut awaiting_completion = false;
+        let mut invalid = !draft_errors.is_empty();
         let mut proof_errors = Vec::new();
         let mut decision_errors = std::collections::BTreeMap::new();
         for finding in &raw.findings {
@@ -196,9 +201,25 @@ impl View {
                 findings: vec![finding.clone()],
             };
             let mut errors = crate::attempts::finding_gaps_for(&saved, &one)?;
+            // Only a matching live verifier may still finish this decision.
+            match &finding.verification {
+                Some(v) if errors.is_empty() => awaiting_completion |= v.state == "draft",
+                Some(v)
+                    if attempts.get(&v.attempt).is_some_and(|a| {
+                        a.state == "active"
+                            && a.role == "verifier"
+                            && crate::model::identity(&Some(a.identity.clone()))
+                                == crate::model::identity(&finding.verified_by)
+                    }) =>
+                {
+                    awaiting_completion = true
+                }
+                _ => invalid = true,
+            }
             if crate::contract::load(&saved)?.is_some_and(|c| c.verification == "source_only")
                 && finding.proof_tier != crate::model::ProofTier::Traced
             {
+                invalid = true;
                 errors.push("source-only contract cannot credit runtime proof".into());
             }
             let proofs = crate::proof::validate_proofs(&one, run);
@@ -207,7 +228,7 @@ impl View {
             decision_errors.insert(finding.fingerprint.clone(), errors);
         }
         let findings = crate::attempts::project(&saved, &raw);
-        let attempts = crate::attempts::states(&crate::attempts::history(&saved)?)?;
+
         let mut coverage_reasons = Vec::new();
         let attempt_gaps = crate::attempts::gaps(&saved)?;
         let mut meta = ReportMeta {
@@ -236,8 +257,7 @@ impl View {
             }
         }
         meta.review_limits.extend(crate::contract::gaps(&saved)?);
-        meta.review_limits
-            .extend(crate::model::validate_drafts(&raw));
+        meta.review_limits.extend(draft_errors);
         meta.review_limits
             .extend(decision_errors.values().flatten().cloned());
         if stored.is_none() && supplied.is_none() {
@@ -364,7 +384,14 @@ impl View {
         {
             None
         } else {
-            Some(crate::budget::summary_proposed_locked(run, &saved)?)
+            let mut summary = crate::budget::summary_proposed_locked(run, &saved)?;
+            let receipts = crate::attempts::dispatch_count(&saved)?;
+            if receipts > 0 {
+                summary.push_str(&format!(
+                    ". Recorded dispatch receipts for this run: {receipts}"
+                ));
+            }
+            Some(summary)
         };
         Ok(Self {
             saved,
@@ -379,6 +406,7 @@ impl View {
             confirmed,
             needs_validation,
             rejected,
+            awaiting_completion: awaiting_completion && !invalid && proof_errors.is_empty(),
             strict_errors,
             proof_errors,
             attempt_gaps,
