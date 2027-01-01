@@ -1465,38 +1465,10 @@ fn cmd_prove(args: &[String]) -> Result<(), String> {
     }
 }
 
-// Diagnostic only. MXC supplies system tools in addition to the explicit
-// toolchain grants. A live name lookup may find a different installation.
-fn doctor_readable_roots(os: &str) -> Vec<PathBuf> {
-    let mut roots = omgs::sandbox::toolchain_roots(os, omgs::platform::home().as_deref());
-    if os == "windows" {
-        roots.push(
-            std::env::var_os("SYSTEMROOT")
-                .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from),
-        );
-    } else {
-        roots.extend(
-            [
-                "/bin",
-                "/sbin",
-                "/usr/bin",
-                "/usr/sbin",
-                "/usr/lib",
-                "/usr/lib64",
-            ]
-            .map(PathBuf::from),
-        );
-        if os == "macos" {
-            roots.push("/System".into());
-        }
-    }
-    roots
-        .into_iter()
-        .filter_map(|root| root.canonicalize().ok())
-        .collect()
-}
-
 fn doctor_tool_warning(name: &str, path: &Path, roots: &[PathBuf], os: &str) -> Option<String> {
+    if roots.is_empty() {
+        return None;
+    }
     let folder = path.parent()?.canonicalize().ok()?;
     let real = path.canonicalize().ok()?;
     let target = real.parent()?;
@@ -1504,11 +1476,11 @@ fn doctor_tool_warning(name: &str, path: &Path, roots: &[PathBuf], os: &str) -> 
     let blocked = match (outside(&folder), outside(target)) {
         (true, true) if folder != target => format!(
             "{} and symlink target folder {}",
-            folder.display(),
-            target.display()
+            omgs::platform::mxc_path(&folder),
+            omgs::platform::mxc_path(target)
         ),
-        (true, _) => folder.display().to_string(),
-        (false, true) => format!("symlink target folder {}", target.display()),
+        (true, _) => omgs::platform::mxc_path(&folder),
+        (false, true) => format!("symlink target folder {}", omgs::platform::mxc_path(target)),
         _ => return None,
     };
     let hint = match os {
@@ -1519,7 +1491,7 @@ fn doctor_tool_warning(name: &str, path: &Path, roots: &[PathBuf], os: &str) -> 
         _ => "a system installation in /usr/bin or /usr/local/bin",
     };
     Some(format!(
-        "{name} on host PATH but not readable in the sandbox: {blocked}. Use {hint}."
+        "{name} on host PATH but may be missing from the sandbox PATH or outside the granted folders: {blocked}. Use {hint}."
     ))
 }
 
@@ -1717,7 +1689,10 @@ fn cmd_doctor_inner(args: &[String], remaining: &mut Vec<String>) -> Result<(), 
     if let Some(why) = omgs::sandbox::tier2_unavailable(os) {
         omgs::out::line(&why);
     }
-    let roots = doctor_readable_roots(os);
+    let roots: Vec<_> = omgs::sandbox::doctor_roots(os, omgs::platform::home().as_deref())
+        .into_iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .collect();
     let mut tools = Vec::new();
     for &name in DOCTOR_TOOLS {
         if let Some(path) = which(name) {
