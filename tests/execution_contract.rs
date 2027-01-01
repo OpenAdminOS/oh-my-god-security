@@ -1625,3 +1625,118 @@ fn uncontracted_evidence_survives_checkout_removal_but_not_target_mismatch() {
     record.target = Some(r.1.join("another").display().to_string());
     assert!(!omgs::proof::runner_evidence(&r.0, &record).is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn result_commands_require_writable_stdout() {
+    let r = Run::new();
+    std::fs::write(r.1.join("target/file"), "contents").unwrap();
+    contract::lock(&r.0, r.contract()).unwrap();
+    for args in [
+        &["--version"][..],
+        &["identity"],
+        &[
+            "fingerprint",
+            "--attack-class",
+            "command_injection",
+            "--entry-point",
+            "entry",
+            "--sink",
+            "sink",
+            "--boundary",
+            "boundary",
+        ],
+        &["check", "--target", "target"],
+        &["scope", "hash", "--run", "run", "--path", "file"],
+        &[
+            "route", "--run", "run", "--role", "hunter", "--model", "local",
+        ],
+        &["providers", "--json"],
+        &["contract", "show", "--run", "run"],
+        &["cleanup", "show", "--run", "run"],
+    ] {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"));
+        command
+            .current_dir(&r.1)
+            .env("OMGS_HOME", r.1.join("home"))
+            .args(args);
+        if args[0] == "check" {
+            command.env("PATH", r.1.join("empty-path"));
+        }
+        let normal = command.output().unwrap();
+        assert!(
+            normal.status.success() && !normal.stdout.is_empty(),
+            "{args:?}: {normal:?}"
+        );
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let closed = command.stdout(writer).output().unwrap();
+        assert!(!closed.status.success(), "{args:?}: {closed:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn approve_requires_visible_consent_even_with_a_controlling_terminal() {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::CommandExt;
+
+    // Include a successful control so a missing terminal cannot mask a regression.
+    for closed in 0..=2 {
+        let r = Run::new();
+        let home = r.1.join("home");
+        omgs::platform::create_private_dir(&home).unwrap();
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: openpty initializes both descriptors and accepts null optional arguments.
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: each descriptor returned by openpty is owned exactly once.
+        let (mut master, slave) = unsafe {
+            (
+                std::fs::File::from_raw_fd(master),
+                std::fs::File::from_raw_fd(slave),
+            )
+        };
+        master.write_all(b"target\n").unwrap();
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"));
+        command
+            .current_dir(&r.1)
+            .env("OMGS_HOME", &home)
+            .args(["approve", "--target", "target"])
+            .stdin(slave);
+        // SAFETY: only session and terminal syscalls run between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        if closed == 2 {
+            command.stderr(writer.try_clone().unwrap());
+        }
+        if closed >= 1 {
+            command.stdout(writer);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.success(), closed == 0, "{output:?}");
+        assert_eq!(home.join("tier2-approvals.json").exists(), closed == 0);
+        if closed == 1 {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("cannot write approval prompt")
+            );
+        }
+    }
+}

@@ -2,35 +2,37 @@
 use std::io::{self, Write};
 
 pub fn line(text: &str) {
-    display_lines([crate::platform::escape_controls(text)]);
+    println!("{}", crate::platform::escape_controls(text));
 }
 
-// Diagnostic output is best effort. A downstream reader may leave early,
-// but proof status and the record location must still reach stderr.
-fn display_lines(lines: impl IntoIterator<Item = String>) {
-    if let Err(e) = write_stdout(lines) {
-        err(&e);
-    }
+thread_local! {
+    static PROOF_DIAGNOSTICS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn write_stdout(lines: impl IntoIterator<Item = String>) -> Result<(), String> {
-    let mut stdout = io::stdout().lock();
-    for line in lines {
-        match writeln!(stdout, "{line}") {
-            Ok(()) => (),
-            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => break,
-            Err(e) => return Err(format!("cannot write stdout: {e}")),
+/// Only proof execution may lose diagnostics without changing its verdict.
+/// This includes staging progress emitted by shared sandbox code.
+pub fn with_proof_diagnostics<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PROOF_DIAGNOSTICS.set(self.0);
         }
     }
-    Ok(())
+    let _restore = Restore(PROOF_DIAGNOSTICS.replace(true));
+    run()
 }
 
 pub fn err(text: &str) {
-    let _ = writeln!(
-        io::stderr().lock(),
-        "{}",
-        crate::platform::escape_controls(text)
-    );
+    let escaped = crate::platform::escape_controls(text);
+    if PROOF_DIAGNOSTICS.get() {
+        let _ = writeln!(io::stderr().lock(), "{escaped}");
+    } else {
+        eprintln!("{escaped}");
+    }
+}
+
+fn write_stdout(text: &str) -> Result<(), String> {
+    writeln!(io::stdout().lock(), "{text}").map_err(|e| format!("cannot write stdout: {e}"))
 }
 
 /// Approval previews must be written before asking for a decision.
@@ -48,7 +50,22 @@ pub fn text(text: &str) {
 
 /// Mark every captured line, including an unterminated final line.
 pub fn captured(text: &str) {
-    display_lines(captured_lines(text));
+    for line in captured_lines(text) {
+        println!("{line}");
+    }
+}
+
+/// A closed reader must not replace the proof or replay verdict.
+pub fn proof_output(text: &str) {
+    let mut stdout = io::stdout().lock();
+    for line in captured_lines(text) {
+        if let Err(e) = writeln!(stdout, "{line}") {
+            if e.kind() != io::ErrorKind::BrokenPipe {
+                err(&format!("cannot write stdout: {e}"));
+            }
+            break;
+        }
+    }
 }
 
 fn captured_lines(text: &str) -> impl Iterator<Item = String> + '_ {
@@ -82,11 +99,11 @@ pub fn lines(text: &[String]) -> io::Result<()> {
 
 /// Keep serialized data valid without activating controls in display.
 pub fn json(value: &impl serde::Serialize) -> Result<(), String> {
-    write_stdout([encode_json(value, false)?])
+    write_stdout(&encode_json(value, false)?)
 }
 
 pub fn pretty_json(value: &impl serde::Serialize) -> Result<(), String> {
-    write_stdout([encode_json(value, true)?])
+    write_stdout(&encode_json(value, true)?)
 }
 
 fn encode_json(value: &impl serde::Serialize, pretty: bool) -> Result<String, String> {

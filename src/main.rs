@@ -280,6 +280,9 @@ fn main() -> ExitCode {
         cli_error(&e);
         return ExitCode::from(2);
     }
+    if cmd == "prove" {
+        return omgs::out::with_proof_diagnostics(|| finish(cmd_prove(rest)));
+    }
     let result: Result<(), String> = match cmd {
         "--help" | "-h" | "help" => {
             usage();
@@ -303,7 +306,6 @@ fn main() -> ExitCode {
         "findings" => cmd_findings(rest),
         "fingerprint" => cmd_fingerprint(rest),
         "bench" => cmd_bench(rest),
-        "prove" => cmd_prove(rest),
         "approve" => cmd_approve(rest),
         "report" => cmd_report(rest),
         "handoff" => cmd_handoff(rest),
@@ -326,6 +328,10 @@ fn main() -> ExitCode {
         "doctor" => cmd_doctor(rest),
         other => Err(format!("unknown command '{other}'")),
     };
+    finish(result)
+}
+
+fn finish(result: Result<(), String>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -1330,7 +1336,7 @@ fn cmd_prove(args: &[String]) -> Result<(), String> {
             admission.finish()?;
         }
     }
-    omgs::out::captured(&record.output);
+    omgs::out::proof_output(&record.output);
     omgs::out::err(&format!(
         "sandbox: MXC {} ({}), executor {} sha256 {}",
         omgs::sandbox::MXC_VERSION,
@@ -1896,6 +1902,49 @@ fn cmd_doctor_inner(args: &[String], remaining: &mut Vec<String>) -> Result<(), 
     Ok(())
 }
 
+fn approval_prompt(
+    mut output: impl std::io::Write,
+    target: &Path,
+    name: &str,
+    read: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    let preview = format!("Tier 2 builds and runs {} as a local app inside MXC, on dummy data, with external network denied.", target.display());
+    let prompt = format!("Type the folder name '{name}' to approve tier 2 for this repository:");
+    for line in [preview, prompt] {
+        writeln!(output, "{}", omgs::platform::escape_controls(&line))
+            .map_err(|e| format!("cannot write approval prompt: {e}"))?;
+    }
+    output
+        .flush()
+        .map_err(|e| format!("cannot flush approval prompt: {e}"))?;
+    read()
+}
+
+#[test]
+fn approval_never_reads_after_output_failure() {
+    struct FailAfter(usize);
+    impl std::io::Write for FailAfter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            self.0 -= bytes.iter().filter(|&&b| b == b'\n').count();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::Other.into())
+        }
+    }
+    for lines in 0..=2 {
+        assert!(
+            approval_prompt(FailAfter(lines), Path::new("repo"), "repo", || {
+                panic!("read before displaying consent")
+            })
+            .is_err()
+        );
+    }
+}
+
 fn cmd_approve(args: &[String]) -> Result<(), String> {
     let raw = flag(args, "--target").ok_or("approve requires --target <repo>")?;
     let target = std::fs::canonicalize(&raw).map_err(|e| format!("target {raw}: {e}"))?;
@@ -1912,11 +1961,12 @@ fn cmd_approve(args: &[String]) -> Result<(), String> {
         ));
         return Err("__EXIT3__".into());
     }
-    omgs::out::line(&format!("Tier 2 builds and runs {} as a local app inside MXC, on dummy data, with external network denied.", target.display()));
-    omgs::out::line(&format!(
-        "Type the folder name '{name}' to approve tier 2 for this repository:"
-    ));
-    let typed = omgs::approval::read_from_terminal()?;
+    let typed = approval_prompt(
+        std::io::stdout().lock(),
+        &target,
+        &name,
+        omgs::approval::read_from_terminal,
+    )?;
     if typed.trim() != name {
         return Err("not approved: the typed name did not match".into());
     }

@@ -335,7 +335,7 @@ unavailable or failed attestation is reported as unverified, not as tampering.
 Linux has no native publisher check, so checksum verification alone is not proof
 of publisher identity. See [SECURITY.md](SECURITY.md#verifying-a-release).
 
-`omgs cleanup show` and `omgs contract show` print pretty JSON. In proof, replay and live doctor diagnostics, each logical line of captured output starts with two spaces, `|`, and a space. A terminal may wrap a long line onto additional rows without repeating the marker. The marker is for display only and does not change saved proof records.
+`omgs cleanup show` and `omgs contract show` print pretty JSON. In proof, replay and live doctor diagnostics, each logical line of captured output starts with two spaces, `|`, and a space. A terminal may wrap a long line onto additional rows without repeating the marker. The marker is for display only and does not change saved proof records. Closing an output pipe early preserves the exit status of `prove` and `prove --replay`. The `approve` command requires a successful write of the consent text and prompt before it reads the terminal.
 
 `omgs doctor` flags host PATH folders and resolved tool locations that may be missing from the sandbox PATH or outside the granted folders. On macOS, use a Homebrew installation with the command in `/opt/homebrew/bin` and its target under a readable root such as `/opt/homebrew/Cellar`. `omgs doctor --live` also probes the sandbox PATH, which can select a different installation.
 
