@@ -9,9 +9,9 @@
   and valid lockfiles without dependencies count as partial coverage.
   Verification requires the original package in the same file, a version
   for every extracted copy, and no remaining advisory or original version.
-  Removal, renaming and consolidation to fewer distinct versions require
-  manual review. As before, OSV-Scanner merges identical name and version
-  pairs in one file, so damage to one such copy can go undetected.
+  Fewer distinct versions of a package in a file require manual review.
+  As before, damage to or removal of one entry can go undetected if another
+  entry keeps the distinct version count unchanged.
 
 - Keep Semgrep hits when strict mode reports only target parse warnings.
   This includes YAML templates and mixed-language failures. Ambiguous identifiers

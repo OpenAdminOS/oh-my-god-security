@@ -402,14 +402,18 @@ supported OS. Offline flags do not substitute for this enforcement.
   Verification requests `--all-packages` and checks the original file, ecosystem
   and package name. PyPI names use case and separator normalization. Other names
   must match exactly. The advisory and original version must be gone and the
-  scanner must report a version for every extracted copy. Removal, renaming
-  or consolidation to fewer distinct versions requires manual review.
-  OSV-Scanner merges identical name and version pairs within a file. As before,
-  verification cannot detect damage to one such copy if another is upgraded
-  and the damaged copy disappears from the inventory. The inventory stays
-  in memory and cannot establish whether a declared version was installed. Only fixed
-  gaps are retained, never diagnostic text. No dependency resolution, target
-  builds, tests or package scripts are requested.
+  scanner must report a version for every extracted copy. Verification compares
+  distinct version counts per package and file. A decrease requires manual
+  review. As before, damage to or removal of one entry can go undetected if
+  a new entry or an upgraded duplicate keeps the count unchanged.
+  One unreadable or empty dependency file anywhere in the repository sends
+  every OSV fix in that repository to manual review. In very large repositories,
+  the larger `--all-packages` output can exceed the 4 MiB capture limit,
+  also sending every OSV fix to manual review.
+  The inventory stays in memory and cannot establish whether a declared
+  version was installed. Only fixed gaps are retained, never diagnostic text.
+  No dependency resolution, target builds, tests or package scripts are
+  requested.
 
 OSV database downloads remain a separate explicit network opt-in. The download
 runs outside MXC only because it is a network fetch the user has opted into.

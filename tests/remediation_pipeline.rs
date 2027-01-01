@@ -1896,3 +1896,19 @@ fn osv_cannot_detect_damage_to_one_of_two_same_version_copies() {
         Outcome::Pass
     );
 }
+
+#[test]
+fn osv_cannot_detect_damage_when_a_new_entry_preserves_the_version_count() {
+    // Only the newly added entry is extracted after the edit.
+    assert_eq!(
+        verify_osv_inventory(
+            "requirements.txt",
+            "PyPI",
+            &["1.11.0"],
+            &["5.2.9"],
+            b"example==1.11.0\n",
+            b"example=1.11.0\nexample==5.2.9\n",
+        ),
+        Outcome::Pass
+    );
+}
