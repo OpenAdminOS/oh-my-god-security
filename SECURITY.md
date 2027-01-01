@@ -23,8 +23,9 @@ check output. Redaction is best effort. Protect patches and exports as source.
 Treat proposals as untrusted. In `omgs orchestrate`, applying a patch or opening
 a draft pull request requires passing the selected checks and terminal approval.
 In the desktop app, you approve the exact patch to apply locally or submit as
-a draft pull request. The app runs no checks and shows “Fix re-tested” as
-“not available”. Test the change yourself. Review the destination before sharing.
+a draft pull request. The app does not test the patch and shows
+“Fix re-tested” as “not available”. Test the change yourself. Review the
+destination before sharing.
 
 ## Verifying a release
 
