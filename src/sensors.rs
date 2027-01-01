@@ -55,7 +55,7 @@ impl OsvInventory {
         )
     }
 
-    fn canonical_name<'a>(ecosystem: &str, name: &'a str) -> std::borrow::Cow<'a, str> {
+    pub(crate) fn canonical_name<'a>(ecosystem: &str, name: &'a str) -> std::borrow::Cow<'a, str> {
         if ecosystem == "PyPI" {
             // PEP 503 canonical project names.
             let mut canonical = String::new();
@@ -92,6 +92,12 @@ impl OsvInventory {
     ) -> Option<&BTreeSet<String>> {
         self.versions
             .get(&Self::key(file, &package.ecosystem, &package.name))
+    }
+
+    pub(crate) fn introduces_package(&self, file: &str, before: &Self) -> bool {
+        self.versions
+            .keys()
+            .any(|key| key.0 == file && !before.versions.contains_key(key))
     }
 
     pub(crate) fn same_package(a: &PackageIdentity, b: &PackageIdentity) -> bool {

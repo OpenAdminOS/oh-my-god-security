@@ -5186,6 +5186,7 @@ mod cli_tests {
                         "no-verification",
                         "no-update",
                         "json",
+                        "all-packages",
                         "offline-vulnerabilities",
                         "offline",
                         "no-call-analysis",

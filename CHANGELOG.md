@@ -5,9 +5,13 @@
 - Keep OSV matches when another lockfile fails extraction. Report partial
   dependency coverage in the ledger and reports. Ignore advisory prose and
   drop only entries with ambiguous identities. Audits flag filtered local or
-  unscannable packages for information. Verification requires a new version of
-  the original package in the same file. Removals, renames, unversioned copies
-  and version consolidation require manual review.
+  unscannable packages for information. Unparseable licence or SBOM files
+  and valid lockfiles without dependencies count as partial coverage.
+  Verification requires the original package in the same file, every copy
+  versioned, and the advisory and original version gone. Fewer distinct
+  versions require a version new to that package and no new package names
+  in that file, even transitive ones. PyPI consolidation and changed pin
+  counts for the affected name in requirements.txt require manual review.
 
 - Keep Semgrep hits when strict mode reports only target parse warnings.
   This includes YAML templates and mixed-language failures. Ambiguous identifiers

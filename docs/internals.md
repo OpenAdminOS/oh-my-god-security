@@ -391,7 +391,8 @@ supported OS. Offline flags do not substitute for this enforcement.
   or unreadable. Extraction errors on this exit are failures instead. On
   exits 0 and 1, extraction diagnostics preserve validated hits but mark
   dependency coverage partial and block OSV fix verification. This includes
-  Yarn version warnings and zero-package inputs. Only diagnostics outside the
+  Yarn version warnings, licence or SBOM files OSV cannot parse, and
+  zero-package inputs, including valid lockfiles without dependencies. Only diagnostics outside the
   JSON are searched. A filename can trigger a stricter result. Ambiguous source
   paths, package identities and advisory IDs are omitted with a counted gap.
   Advisory prose is ignored. Partial coverage creates a blocked ledger unit.
@@ -401,8 +402,14 @@ supported OS. Offline flags do not substitute for this enforcement.
   Verification requests `--all-packages` and checks the original file, ecosystem
   and package name. PyPI names use case and separator normalization. Other names
   must match exactly. The advisory and original version must be gone and the
-  package must still have a version. Any unversioned copy, fewer distinct versions,
-  package or file removal, or rename requires manual review. The inventory stays
+  original package must still be present with every copy versioned. If fewer
+  distinct versions remain, at least one must be new for that package and
+  the file must introduce no new package names in any ecosystem. A rename
+  or a new transitive dependency during consolidation therefore requires
+  manual review. Outside consolidation, new transitive names are allowed.
+  PyPI consolidation always requires manual review. In requirements.txt,
+  the number of explicit pins for the affected name must also stay the same,
+  including duplicate lines with environment markers. The inventory stays
   in memory and cannot establish whether a declared version was installed. Only fixed
   gaps are retained, never diagnostic text. No dependency resolution, target
   builds, tests or package scripts are requested.
