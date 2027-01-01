@@ -270,7 +270,7 @@ impl View {
         };
         let sensors = sensors.or(stored_sensors.as_ref());
         let scanner_limits = sensors
-            .map(|s| crate::sensors::scanner_limits(s, ledger.as_ref()))
+            .map(crate::sensors::scanner_limits)
             .unwrap_or_default();
         if let Some(ledger) = ledger {
             coverage_reasons.extend(

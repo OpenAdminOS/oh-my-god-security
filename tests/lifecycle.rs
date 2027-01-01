@@ -2283,6 +2283,7 @@ fn failed_handoff_and_sensor_export_leave_every_previous_byte() {
     assert!(!cli(&run, &["handoff"]).status.success());
     assert_eq!(publication_bytes(&run), before);
     let report = omgs::sensors::SensorsReport {
+        osv_extracted: Default::default(),
         tools_run: vec![],
         tools_unavailable: vec![],
         hits: vec![],
@@ -2310,6 +2311,7 @@ fn sensor_export_waits_for_publication_and_invalidates_completion() {
         let worker = std::thread::spawn(move || {
             started.send(()).unwrap();
             let report = omgs::sensors::SensorsReport {
+                osv_extracted: Default::default(),
                 tools_run: vec![],
                 tools_unavailable: vec!["gitleaks".into()],
                 hits: vec![],
@@ -3102,11 +3104,10 @@ fn scanner_units_close_with_evidence_without_leaving_duplicate_limits() {
         "inventory:sensor-partial:osv-scanner:{}",
         omgs::sha256::digest(osv.as_bytes())
     );
-    if !ledger.units.iter().any(|u| u.id == id) {
-        let mut unit = omgs::ledger::Unit::new(&id, "bounded sensor input", &[], "blocked");
-        unit.note = Some(osv.into());
-        ledger.units.push(unit);
-    }
+    assert!(ledger
+        .units
+        .iter()
+        .any(|u| u.id == id && u.status == "blocked"));
     assert_eq!(ledger.units.len(), 4);
     run.put("coverage-ledger.json", json!(ledger));
     for unit in &ledger.units {
@@ -3141,4 +3142,40 @@ fn scanner_units_close_with_evidence_without_leaving_duplicate_limits() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("critic: pass ("));
+}
+
+#[test]
+fn partial_osv_requires_a_unit_but_filtered_packages_are_informational() {
+    let run = finished_review();
+    let mut sensors = json!({"tools_run":["osv-scanner"],"tools_unavailable":[],"hits":[],
+        "gaps":["osv-scanner: partial dependency coverage; possible package extraction failure"]});
+    run.put("sensors.json", sensors.clone());
+    let mut ledger = omgs::ledger::Ledger::default();
+    let report = omgs::shape::sensors(&sensors.to_string()).unwrap();
+    for seeded in [false, true] {
+        if seeded {
+            omgs::sensors::seed_units(&report, &mut ledger);
+            assert_eq!(ledger.units.len(), 1);
+            assert_eq!(ledger.units[0].status, "blocked");
+        }
+        run.put("coverage-ledger.json", json!(ledger));
+        for args in [&["critic"][..], &["critic", "--require-no-limits"]] {
+            assert_eq!(cli(&run, args).status.code(), Some(1));
+        }
+    }
+    let notice = "osv-scanner: local or unscannable packages were filtered out, including possible unpinned dependencies";
+    sensors["gaps"] = json!([notice]);
+    run.put("sensors.json", sensors.clone());
+    let mut ledger = omgs::ledger::Ledger::default();
+    omgs::sensors::seed_units(
+        &omgs::shape::sensors(&sensors.to_string()).unwrap(),
+        &mut ledger,
+    );
+    assert!(ledger.units.is_empty());
+    run.put("coverage-ledger.json", json!(ledger));
+    for args in [&["critic"][..], &["critic", "--require-no-limits"]] {
+        let output = cli(&run, args);
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains(notice));
+    }
 }

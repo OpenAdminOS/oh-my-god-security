@@ -9,6 +9,17 @@
   Scanner hits and omissions with ledger units still require dispositions.
   Blocked units still fail with a reason alone, without requiring a reference.
 
+- Keep OSV matches when another lockfile fails extraction. Report partial
+  dependency coverage in the ledger and reports. Ignore advisory prose and
+  drop only entries with ambiguous identities. Audits flag filtered local or
+  unscannable packages for information. Unparseable licence or SBOM files
+  and valid lockfiles without dependencies count as partial coverage.
+  Verification requires the original package in the same file, a version
+  for every extracted copy, and no remaining advisory or original version.
+  Fewer distinct versions of a package in a file require manual review.
+  As before, damage to or removal of one entry can go undetected if another
+  entry keeps the distinct version count unchanged.
+
 - Keep Semgrep hits when strict mode reports only target parse warnings.
   This includes YAML templates and mixed-language failures. Ambiguous identifiers
   produce a counted gap without dropping other hits. Reports name affected files even when quoted source contains invalid bytes.
