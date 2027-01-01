@@ -86,10 +86,11 @@ pub fn detect_scoped(scope: &crate::policy::Scope, paths: &[PathBuf]) -> Vec<Pro
         .into_iter()
         .filter_map(|(root, paths)| {
             // Keep full paths for classification, including fixture ancestry.
-            let stacks = crate::detect_project_stacks(
-                &paths.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
-                extensions.contains(&root),
-            );
+            let mut stacks =
+                crate::detect_stacks(&paths.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>());
+            if extensions.contains(&root) {
+                stacks.push("browser-extension");
+            }
             (!stacks.is_empty()
                 || roots.contains(&root)
                 || paths.iter().any(|(_, class)| *class == Class::Code))

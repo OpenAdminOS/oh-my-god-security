@@ -250,7 +250,7 @@ fn t52_t68_registry_covers_seeds_packs_and_native_intent() {
             assert!(omgs::classes::known(class), "{class}");
         }
     }
-    for class in ["identity_binding", "fail_closed_semantics"] {
+    for class in omgs::stack_attack_classes("iac") {
         assert!(!omgs::intent::list(Some("iac"), Some(class)).is_empty());
     }
     for q in &omgs::intent::library().questions {

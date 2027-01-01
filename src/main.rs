@@ -3112,7 +3112,12 @@ fn audit_init_limited(rest: &[String], inventory_limit: usize) -> Result<PathBuf
             units.push(unit);
         }
     }
-    for project in projects.iter().filter(|p| p.stacks.is_empty()) {
+    // Infrastructure adds coverage without replacing an existing generic unit,
+    // even when the template itself was the only first-party file.
+    for project in projects
+        .iter()
+        .filter(|p| p.stacks.is_empty() || p.stacks == ["iac"])
+    {
         units.push(Unit::new(
             &format!("project:{}:generic", project.root),
             &project.root,
