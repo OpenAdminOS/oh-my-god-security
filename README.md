@@ -520,6 +520,10 @@ before `omgs gate`. Read the limits in REPORT.md, REPORT.html or HANDOFF.md. Bot
 unavailable scanners and scanner gaps without ledger units. Scanner hits and seeded omissions
 still require review.
 
+For evaluations saved before this version, rerun the evaluator or use `--require-no-limits`.
+Older evaluations may record incomplete sampling only in `gaps`, which the default critic
+now discloses without failing.
+
 ### Storage migration
 
 Upgrade existing runs with care: older runs with automatic vendor exclusions now fail the critic. Re-review those exclusions and explicitly resolve them with review evidence and a reason, or start a fresh run. Never prepend `reviewed, not security relevant:` automatically to a legacy note.
