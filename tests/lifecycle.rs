@@ -686,7 +686,7 @@ fn additional_c_host_safety_stop_requires_an_authorized_fresh_attempt() {
 fn additional_d_critic_reconciliation_discloses_incomplete_coverage_counts() {
     let file = FindingsFile::default();
     let meta = omgs::report::ReportMeta {
-        coverage: vec!["blocked: unavailable".into(), "deferred: later".into()],
+        coverage: vec![omgs::ledger::Unit::new("unavailable", "", &[], "blocked"), omgs::ledger::Unit::new("later", "", &[], "deferred")],
         review_limits: vec!["Unfinished work: provider refusal for summary by codex (default) at 2026-01-01T00:00:00Z. Review manually.".into()],
         critic: Some(omgs::critic::CriticReport::default()),
         ..Default::default()
@@ -3482,6 +3482,100 @@ fn scanner_units_close_with_evidence_without_leaving_duplicate_limits() {
         ] {
             assert_eq!(text.matches(detail).count(), 1, "{name}: {detail}");
         }
+    }
+}
+
+#[test]
+fn dependency_dispositions_and_disclosed_limits_are_independent() {
+    let run = finished_review();
+    let gap = "osv-scanner: partial dependency coverage; omitted fixture manifest";
+    run.put(
+        "architecture.json",
+        json!({"unexamined":["External service omitted"]}),
+    );
+    let sensors = json!({"tools_run":["osv-scanner"],"tools_unavailable":[],"gaps":[gap],
+        "hits":[{"tool":"osv-scanner","rule":"TEST-1","file":"Cargo.lock","class":"code",
+        "vendored":false,"fingerprint":"","package":{"name":"demo","version":"1.0.0","ecosystem":"crates.io"},
+        "advisory":{"severity":"HIGH","withdrawn":true,"summary":"Fixture advisory"}}]});
+    run.put("sensors.json", sensors.clone());
+    let mut ledger = omgs::ledger::Ledger::default();
+    omgs::sensors::seed_units(
+        &omgs::shape::sensors(&sensors.to_string()).unwrap(),
+        &mut ledger,
+    );
+    assert_eq!(ledger.units.len(), 2);
+    for unit in &mut ledger.units {
+        unit.status = "covered".into();
+        unit.note = Some("Reviewed manually".into());
+        unit.evidence.push("review.md".into());
+    }
+    run.put("coverage-ledger.json", json!(ledger));
+    assert!(cli(&run, &["critic"]).status.success());
+    assert_eq!(
+        cli(&run, &["critic", "--require-no-limits"]).status.code(),
+        Some(1)
+    );
+    let render = || {
+        let out = publish_report(&run, &["--persona", "builder"], &run.0);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        ["REPORT.md", "REPORT.html", "HANDOFF.md"]
+            .map(|name| std::fs::read_to_string(run.0.join(name)).unwrap())
+    };
+    for (i, text) in render().iter().enumerate() {
+        assert!(
+            text.contains("complete with disclosed limits")
+                && text.contains("External service omitted")
+        );
+        assert!(text.contains("Dependency matches") && text.contains("HIGH · withdrawn · TEST-1"));
+        assert!(!text.contains("Unfinished work"));
+        if i < 2 {
+            assert_eq!(text.matches(gap).count(), 1);
+        }
+    }
+    let inventory = ledger.units.remove(0);
+    assert!(inventory
+        .id
+        .starts_with("inventory:sensor-partial:osv-scanner:"));
+    run.put("coverage-ledger.json", json!(ledger));
+    let missing = cli(&run, &["critic"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains(&inventory.id));
+    ledger.units.push(inventory);
+    let reason = "Awaiting compatibility evidence";
+    for legacy in [false, true] {
+        let unit = &mut ledger.units[0];
+        unit.status = "blocked".into();
+        unit.note = Some(reason.into());
+        if legacy {
+            unit.description = None;
+        }
+        run.put("coverage-ledger.json", json!(ledger));
+        let blocked = cli(&run, &["critic"]);
+        let error = String::from_utf8_lossy(&blocked.stderr);
+        assert_eq!(blocked.status.code(), Some(1));
+        assert!(
+            error.contains("demo 1.0.0") && error.contains(reason),
+            "{error}"
+        );
+        let [md, html, handoff] = render();
+        assert!(md.contains("### Unfinished work"));
+        for text in [&md, &html, &handoff] {
+            assert!(text.contains("External service omitted"));
+            assert!(text
+                .lines()
+                .any(|line| line.contains("demo 1.0.0") && line.contains(reason)));
+        }
+        assert_eq!(handoff.matches(reason).count(), 1);
+        assert_eq!(handoff.matches(&ledger.units[0].id).count(), 1);
+        let h: Value =
+            serde_json::from_slice(&std::fs::read(run.0.join("handoff.json")).unwrap()).unwrap();
+        assert_eq!(h["review_state"], "incomplete");
+        assert_eq!(h["disclosed_limits"].as_array().unwrap().len(), 1);
+        assert!(h["open_work"][0].as_str().unwrap().contains(reason));
     }
 }
 

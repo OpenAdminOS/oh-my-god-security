@@ -627,3 +627,21 @@ dialog code {
 .diff {
   line-height: 1.45;
 }
+
+.dependencies {
+  width: 100%;
+  border-collapse: collapse;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.dependencies :is(th, td) {
+  padding: 8px;
+  vertical-align: top;
+  border-bottom: 1px solid currentColor;
+}
+.dependencies td:last-child {
+  width: 45%;
+}
+.dependencies div + div {
+  margin-top: 1em;
+}

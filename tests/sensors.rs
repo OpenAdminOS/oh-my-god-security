@@ -208,7 +208,7 @@ fn truffle(file: &str) -> Value {
     json!({"DetectorName":"FixtureDetector", "Raw":"raw-secret-must-never-be-stored", "RawV2":"raw-v2-distinct-sentinel", "ExtraData":{"secret":"extra-data-distinct-sentinel"}, "Redacted":"raw-secret-must-never-be-stored", "SourceMetadata":{"Data":{"Filesystem":{"file":file,"line":7}}}})
 }
 fn osv() -> Value {
-    json!({"results":[{"source":{"path":"Cargo.lock","type":"lockfile"},"packages":[{"package":{"name":"fixture","version":"1.0","ecosystem":"crates.io"},"vulnerabilities":[{"id":"OSV-fixture","details":"raw-secret-must-never-be-stored"}]}]}]})
+    json!({"results":[{"source":{"path":"Cargo.lock","type":"lockfile"},"packages":[{"package":{"name":"fixture","version":"1.0","ecosystem":"crates.io"},"vulnerabilities":[{"id":"OSV-fixture","details":"Fixture advisory headline\nraw-secret-must-never-be-stored"}]}]}]})
 }
 
 fn ready() -> bool {
@@ -367,6 +367,7 @@ fn offline_tools_feed_redacted_artifacts_reports_and_critic() {
         let content = std::fs::read_to_string(run.join(name)).unwrap();
         assert!(content.contains("FixtureDetector"));
         assert!(content.contains("OSV-fixture"));
+        assert!(content.contains("Fixture advisory headline"));
         assert!(content.contains("docs/README.md"));
     }
     fn check_no_secret(path: &Path) {

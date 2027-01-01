@@ -301,7 +301,8 @@ impl View {
                     .filter(|u| u.status == "blocked")
                     .map(|u| format!("blocked unit {}", u.id)),
             );
-            meta.coverage = crate::ledger::coverage_lines(&ledger);
+            meta.coverage = ledger.units;
+            crate::dependencies::recover_labels(&mut meta.coverage, sensors);
             meta.critic = read(
                 crate::critic::critique_projection(run, &findings, sensors),
                 "coverage critic",
@@ -448,6 +449,29 @@ impl View {
         self.state.is_none()
     }
 
+    /// Present each blocked unit once, ahead of the remaining review reasons.
+    /// The batch summary still consumes the original blocker IDs in `reasons`.
+    pub fn open_items(&self) -> Vec<String> {
+        let mut represented = std::collections::BTreeSet::new();
+        let mut items = Vec::new();
+        for unit in &self.meta.coverage {
+            if unit.status == "blocked" {
+                represented.insert(format!("blocked unit {}", unit.id));
+                represented.extend(unit.blocked_reason());
+            }
+            if matches!(unit.status.as_str(), "blocked" | "deferred") {
+                items.push(unit.coverage_line());
+            }
+        }
+        items.extend(
+            self.reasons
+                .iter()
+                .filter(|line| represented.insert((*line).clone()))
+                .cloned(),
+        );
+        items
+    }
+
     pub fn state_label(&self) -> &str {
         self.state.as_deref().unwrap_or(self.meta.complete_label())
     }
@@ -479,13 +503,14 @@ pub(crate) fn completion_state(file: &FindingsFile, meta: &ReportMeta) -> Option
         .review_limits
         .iter()
         .any(|s| s.contains("stopped") || s.starts_with("blocker "))
-        || meta.coverage.iter().any(|s| s.starts_with("blocked:"));
+        || meta.coverage.iter().any(|s| s.status == "blocked");
     let unfinished = meta.critic.as_ref().is_none_or(|c| !c.passed())
         || !meta.review_limits.is_empty()
         || meta.coverage.iter().any(|s| {
-            ["blocked:", "deferred:", "planned:", "candidate:"]
-                .iter()
-                .any(|prefix| s.starts_with(prefix))
+            matches!(
+                s.status.as_str(),
+                "blocked" | "deferred" | "planned" | "candidate"
+            )
         })
         || !crate::model::validate(file).is_empty()
         || file
@@ -499,12 +524,12 @@ pub(crate) fn completion_state(file: &FindingsFile, meta: &ReportMeta) -> Option
     let blocked_units = meta
         .coverage
         .iter()
-        .filter(|s| s.starts_with("blocked:"))
+        .filter(|s| s.status == "blocked")
         .count();
     let deferred_units = meta
         .coverage
         .iter()
-        .filter(|s| s.starts_with("deferred:"))
+        .filter(|s| s.status == "deferred")
         .count();
     if blocked_units > 0 || deferred_units > 0 {
         let mut state = format!("Incomplete coverage: {blocked_units} blocked unit(s), {deferred_units} deferred unit(s). Verification and pending work still require review.");

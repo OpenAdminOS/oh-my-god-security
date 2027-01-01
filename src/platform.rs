@@ -989,6 +989,28 @@ pub fn validate_output_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Bound an untrusted display label without splitting UTF-8 or control escapes.
+pub(crate) fn bounded_label(s: &str, limit: usize) -> String {
+    if s.trim().is_empty() {
+        return "not stated".into();
+    }
+    let mut out = String::new();
+    for c in s.chars() {
+        let n = out.len();
+        if crate::platform::display_control(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+        if out.len() > limit {
+            out.truncate(n);
+            out.push('…');
+            break;
+        }
+    }
+    out
+}
+
 /// Keep gap diagnostics on one line without terminal control sequences.
 pub fn escape_controls(text: &str) -> String {
     text.chars()

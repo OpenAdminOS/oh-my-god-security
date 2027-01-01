@@ -19,8 +19,8 @@ pub struct ReportMeta {
     pub source_ref: String,
     pub mode: String,
     pub sandbox: String,
-    /// Human readable coverage lines, for example "covered: client:import".
-    pub coverage: Vec<String>,
+    /// Structured ledger units keep identifiers separate from notes.
+    pub coverage: Vec<crate::ledger::Unit>,
     /// One line sensor summary, for example "gitleaks: 0 hits (2 vendored)".
     pub sensors: Option<String>,
     /// Isolated hunters dispatched this run, when recorded.
@@ -238,11 +238,11 @@ fn coverage_counts(meta: &ReportMeta) -> (usize, usize) {
     (
         meta.coverage
             .iter()
-            .filter(|s| s.starts_with("blocked:"))
+            .filter(|s| s.status == "blocked")
             .count(),
         meta.coverage
             .iter()
-            .filter(|s| s.starts_with("deferred:"))
+            .filter(|s| s.status == "deferred")
             .count(),
     )
 }
@@ -591,10 +591,34 @@ pub fn render_markdown(file: &FindingsFile, meta: &ReportMeta) -> String {
     }
     out.push_str("## Coverage\n\n");
     if short(meta) {
+        const LIMIT: usize = 100;
+        let unfinished = meta
+            .coverage
+            .iter()
+            .filter(|u| matches!(u.status.as_str(), "blocked" | "deferred"));
+        let total = unfinished.clone().count();
+        if total > 0 {
+            out.push_str("### Unfinished work\n\n");
+            for unit in unfinished.take(LIMIT) {
+                let reason = unit.note.as_deref().unwrap_or("not stated");
+                out.push_str(&format!(
+                    "- {}, note: {}\n",
+                    markdown_inline(&crate::platform::bounded_label(
+                        &unit.coverage_label(),
+                        1024
+                    )),
+                    markdown_inline(&crate::platform::bounded_label(reason, 1024))
+                ));
+            }
+            if total > LIMIT {
+                out.push_str(&format!("\nShowing {LIMIT} of {total} unfinished units. {} more in coverage-ledger.json.\n",total-LIMIT));
+            }
+            out.push('\n');
+        }
         out.push_str("See findings.json and the full coverage ledger for details.\n\n");
     } else {
-        for line in &meta.coverage {
-            out.push_str(&format!("- {}\n", markdown_inline(line)));
+        for unit in &meta.coverage {
+            out.push_str(&format!("- {}\n", markdown_inline(&unit.coverage_line())));
         }
         out.push('\n');
     }
@@ -1363,8 +1387,8 @@ pub fn render_html(file: &FindingsFile, meta: &ReportMeta) -> String {
         "<p class=\"empty\">No coverage ledger was supplied for this report.</p>".to_string()
     } else {
         let mut items = String::from("<ul class=\"coverage\">");
-        for line in &meta.coverage {
-            items.push_str(&format!("<li>{}</li>", html_escape(line)));
+        for unit in &meta.coverage {
+            items.push_str(&format!("<li>{}</li>", html_escape(&unit.coverage_line())));
         }
         items.push_str("</ul>");
         items
@@ -1498,6 +1522,13 @@ table.index{width:100%;border-collapse:collapse;background:var(--surface);border
 .index th{text-align:left;padding:9px 12px;border-bottom:1px solid var(--line)}
 .index td{padding:9px 12px;border-top:1px solid var(--line);vertical-align:top}
 .index td:first-child{font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums;border-left:4px solid var(--line)}
+.dependency-report{max-width:1150px;overflow-x:auto}
+.dependencies{overflow-wrap:anywhere;min-width:760px}
+.dependencies th{overflow-wrap:normal}
+.dependencies td:nth-child(3),.dependencies td:nth-child(4){min-width:90px;font-variant-numeric:tabular-nums}
+.dependencies td:first-child{white-space:normal}
+.dependencies td:last-child{width:45%}
+.dependencies div+div{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
 .index tr.v-confirmed td:first-child{border-left-color:var(--red)}
 .index tr.v-pending td:first-child{border-left-color:var(--amber)}
 .index tr.v-rejected td:first-child{border-left-color:var(--green)}
@@ -1697,6 +1728,9 @@ pub fn sensor_section(report: Option<&crate::sensors::SensorsReport>, html: bool
         lines.push(format!("{tool} coverage: {coverage}"));
     }
     for hit in &report.hits {
+        if hit.tool == "osv-scanner" && hit.package.is_some() {
+            continue;
+        }
         lines.push(format!(
             "{}: {} at {}{}{} (class {:?}, fingerprint {})",
             hit.tool,
@@ -1723,7 +1757,7 @@ pub fn sensor_section(report: Option<&crate::sensors::SensorsReport>, html: bool
             lines.push(format!("Original scanner gap (see coverage ledger): {gap}"));
         }
     }
-    if html {
+    let mut section = if html {
         format!("<section class=\"wrap\" id=\"sensor-hits\"><h2>Sensor hits and input manifest</h2><p>Scanner leads require review.</p><ul>{}</ul></section>",
             lines.iter().map(|l| format!("<li>{}</li>", html_escape(l))).collect::<String>())
     } else {
@@ -1741,7 +1775,9 @@ pub fn sensor_section(report: Option<&crate::sensors::SensorsReport>, html: bool
                 })
                 .collect::<String>()
         )
-    }
+    };
+    section.push_str(&crate::dependencies::table(report, html));
+    section
 }
 
 fn tier_label(f: &Finding) -> String {

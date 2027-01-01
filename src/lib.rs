@@ -13,6 +13,7 @@ pub mod clone;
 pub mod coalition;
 pub mod contract;
 pub mod critic;
+pub mod dependencies;
 mod guides;
 pub mod handoff;
 mod hardware;

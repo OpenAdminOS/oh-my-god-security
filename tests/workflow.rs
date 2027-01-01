@@ -808,6 +808,67 @@ fn omgs(args: &[&str]) -> std::process::Output {
 }
 
 #[test]
+fn cli_and_edited_ledgers_distinguish_descriptions_from_reasons() {
+    let dir = scratch("description");
+    let path = dir.join("coverage-ledger.json");
+    let file = path.to_str().unwrap();
+    let id = "sensor:osv-scanner:demo";
+    let description = "OSV match · demo 1.0 (npm) · A · package-lock.json";
+    let mut unit = Unit::new(id, "package-lock.json", &["sensor_hit"], "candidate");
+    unit.description = Some(description.into());
+    let write = |u: &Unit| {
+        write_private_fixture(&path, serde_json::json!({"units":[u]}).to_string()).unwrap();
+    };
+    for (note, valid) in [
+        (description.to_owned(), false),
+        (format!("   {description}"), false),
+        (description.to_lowercase(), false),
+        (description.to_uppercase(), false),
+        (description.replace(' ', "  "), false),
+        (description.replace(' ', "\t"), false),
+        (description.replace(' ', "\u{a0}"), false),
+        (description.replace(" · ", "·"), false),
+        (description.replace(' ', ""), false),
+        (
+            format!("{description}: not reachable, build tooling only"),
+            true,
+        ),
+        (format!("{description}\nReason: dev only"), true),
+        (
+            "OSV match · false positive, package is not shipped".into(),
+            true,
+        ),
+    ] {
+        write(&unit);
+        let set = omgs(&[
+            "ledger", "set", "--ledger", file, "--unit", id, "--status", "deferred", "--note",
+            &note,
+        ]);
+        assert_eq!(set.status.success(), valid, "{note:?} {:?}", set.stderr);
+        let saved = omgs::shape::ledger(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.units[0].description, unit.description);
+        assert_eq!(
+            saved.units[0].note.as_deref(),
+            valid.then_some(note.as_str())
+        );
+        let mut edited = unit.clone();
+        edited.status = "blocked".into();
+        edited.note = Some(note.clone());
+        write(&edited);
+        let list = omgs(&["ledger", "list", "--ledger", file]);
+        assert_eq!(list.status.success(), valid, "{note:?} {:?}", list.stderr);
+        assert!(String::from_utf8_lossy(&list.stdout).contains(description));
+        if !valid {
+            for out in [&set, &list] {
+                assert!(String::from_utf8_lossy(&out.stderr)
+                    .contains("requires a note giving the reason"));
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn cli_ledger_and_critic_end_to_end() {
     let dir = scratch("cli");
     let (ledger, cands, findings) = complete_run();
@@ -964,6 +1025,29 @@ fn critic_names_pending_records_and_rejects_blank_final_fields() {
     let md = std::fs::read_to_string(dir.join("REPORT.md")).unwrap();
     let gaps = md.split_once("### Coverage critic gaps").unwrap().1;
     assert!(gaps.contains(&fp) && gaps.contains("Title a"));
+    // A blocked dependency must retain its own reason alongside the pending record.
+    let mut mixed = ledger.clone();
+    let mut unit = Unit::new("dependency", "manifest.json", &[], "blocked");
+    unit.description = Some("example 1.0 advisory".into());
+    unit.note = Some("Missing lockfile".into());
+    mixed.units.push(unit);
+    write(
+        "coverage-ledger.json",
+        serde_json::to_string(&mixed).unwrap(),
+    );
+    let critic = omgs(&["critic", "--run", run]);
+    assert_eq!(critic.status.code(), Some(1));
+    let gaps = String::from_utf8_lossy(&critic.stderr);
+    for line in [
+        format!("{fp} needs_validation: Title a"),
+        "blocked unit dependency (example 1.0 advisory): Missing lockfile".into(),
+    ] {
+        assert_eq!(gaps.matches(&line).count(), 1, "{gaps}");
+    }
+    write(
+        "coverage-ledger.json",
+        serde_json::to_string(&ledger).unwrap(),
+    );
     findings.findings[0].verdict = Verdict::Rejected;
     write("findings.json", serde_json::to_string(&findings).unwrap());
     adjudicate_fixture(&dir, &findings);
@@ -1527,6 +1611,7 @@ fn ledger_notes_must_be_strings() {
         )
     };
     assert!(omgs::shape::ledger(&unit("null")).is_err());
+    assert!(omgs::shape::ledger(&unit("null").replace("note", "description")).is_err());
     assert!(omgs::shape::ledger(&unit("7")).is_err());
     assert!(omgs::shape::ledger(&unit(r#""why""#)).is_ok());
 }
@@ -2876,6 +2961,58 @@ fn golden(name: &str, actual: &str) {
 }
 
 #[test]
+fn concise_coverage_names_unfinished_units_and_counts_omissions() {
+    let file = FindingsFile { findings: vec![] };
+    let unit = |status: &str, id: &str, note: &str| {
+        let mut u = Unit::new(id, "demo", &[], status);
+        u.note = Some(note.into());
+        u
+    };
+    let mut meta = ReportMeta {
+        persona: "builder".into(),
+        coverage: vec![
+            unit("covered", "hidden", ""),
+            unit("blocked", "API", "waiting for access"),
+            unit("deferred", "UI", "missing fixture"),
+        ],
+        ..Default::default()
+    };
+    let md = render_markdown(&file, &meta);
+    let coverage = md
+        .split_once("## Coverage\n")
+        .unwrap()
+        .1
+        .split_once("## Glossary")
+        .unwrap()
+        .0;
+    golden("concise-coverage.md", &format!("{}\n", coverage.trim()));
+    let mut embedded = unit("blocked", "API, note: embedded", &"x".repeat(1024));
+    embedded.evidence.push("fixture".into());
+    meta.coverage.push(embedded);
+    assert!(render_markdown(&file, &meta).contains(&format!(
+        "API, note: embedded (1 evidence), note: {}",
+        "x".repeat(1024)
+    )));
+    meta.coverage.pop();
+    meta.coverage.push(unit(
+        "blocked",
+        "forged, note: embedded",
+        &format!(
+            "real reason\n## fake | [link](https://bad) <script>{}",
+            "a".repeat(2000)
+        ),
+    ));
+    meta.coverage
+        .extend((4..=103).map(|i| unit("deferred", &format!("item-{i}"), "pending")));
+    let md = render_markdown(&file, &meta);
+    assert!(md.contains("forged, note: embedded, note: real reason"));
+    assert!(md.contains("Showing 100 of 103 unfinished units. 3 more in coverage-ledger.json."));
+    assert!(md.contains("item-100,") && !md.contains("item-101,"));
+    assert!(!md.contains("\n## fake") && !md.contains("https://bad") && !md.contains("<script>"));
+    assert!(md.contains('…') && !md.contains(&"a".repeat(1025)));
+}
+
+#[test]
 fn report_handoff_and_sarif_golden_contract() {
     let (dir, file) = report_fixture("report-golden");
     assert!(validate(&file).is_empty());
@@ -3168,6 +3305,68 @@ fn markdown_structure(md: &str) -> (Vec<String>, String, Vec<String>) {
     }
     assert!(fence.is_empty(), "unterminated data block");
     (headings, outside, blocks)
+}
+
+#[test]
+fn dependency_candidates_do_not_displace_handoff_reasons() {
+    for count in [56, 150] {
+        let dir = scratch(&format!("handoff-dependencies-{count}"));
+        let mut units: Vec<_> = (0..count)
+            .map(|i| {
+                let mut u = Unit::new(
+                    &format!("sensor:osv-scanner:{i:064x}"),
+                    "Cargo.lock",
+                    &["sensor_hit"],
+                    "candidate",
+                );
+                u.description = Some(format!("OSV match · demo 1.0.0 · TEST-{i}"));
+                u
+            })
+            .collect();
+        for (status, reason) in [
+            ("blocked", "Waiting for fixture"),
+            ("deferred", "Needs manual review"),
+        ] {
+            let mut unit = Unit::new(status, "fixture", &[], status);
+            unit.note = Some(reason.into());
+            units.push(unit);
+        }
+        write_private_fixture(
+            dir.join("coverage-ledger.json"),
+            serde_json::json!({"units":units}).to_string(),
+        )
+        .unwrap();
+        let h = omgs::handoff::build(&dir, &FindingsFile::default(), None).unwrap();
+        let md = omgs::handoff::markdown(&h);
+        assert!(md.contains("Waiting for fixture") && md.contains("Needs manual review"));
+        assert_eq!(
+            h.open_work
+                .iter()
+                .filter(|line| line.contains("is still candidate"))
+                .count(),
+            count
+        );
+        assert!(!h
+            .open_work
+            .iter()
+            .any(|line| line.starts_with("candidate:")));
+        for reason in [
+            "verifier completion not recorded",
+            "evaluator completion not recorded",
+            "critic: ",
+            "Incomplete coverage:",
+        ] {
+            assert!(
+                h.open_work.iter().any(|line| line.starts_with(reason)),
+                "{reason}"
+            );
+            // With 150 critic gaps these reasons exceed the existing 100-item Markdown limit.
+            if count == 56 {
+                assert!(md.contains(reason), "{reason}");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[test]

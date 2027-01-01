@@ -2159,6 +2159,7 @@ name = "omgs"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "semver",
  "serde",
  "serde_json",
 ]

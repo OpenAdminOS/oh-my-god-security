@@ -184,13 +184,15 @@ After identity changes run `omgs fingerprint`, then validate final records with
 `omgs validate --findings <run-dir>/findings.json`. Exit 3 means verification is pending and
 validation has not passed. Exit 3 from `prove` means no proof ran.
 Run `omgs critic --run <run-dir>` to check the ledger, `candidates*.json` and `findings.json`.
-Exit 1 means unfinished work, such as planned or candidate units, missing evidence, unaccounted
+Exit 1 means unfinished work, such as planned, blocked, deferred or candidate units, missing evidence, unaccounted
 candidates, self-verification or findings without ledger citations.
 A valid `needs_validation` record fails both critic modes. Never change its verdict to pass.
+Keep dependency units and scanner `description` even for withdrawn advisories. Give a separate
+reason in `note` for `blocked`, `deferred` or `out_of_scope` units.
 Resolve coverage gaps with `omgs ledger set` or verify the missing candidate. For pending records,
 budget or provider blocks, the host runs `omgs report` with unfinished work visible in a partial
 handoff per [PIPELINE.md](PIPELINE.md). The report includes the critic result.
-Before reporting, resolve schema errors, duplicate identities, missing evidence and inconsistent
+For new records, resolve schema errors, duplicate identities, missing evidence and inconsistent
 severities, verdicts or tiers. Validation checks consistency, not the truth of a claim.
 
 The CLI renders `findings.json`, SARIF, `REPORT.md`, and `REPORT.html` from the same verified

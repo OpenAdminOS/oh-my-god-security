@@ -196,6 +196,10 @@ function dashboard() {
     state,
     reviewed,
     signals,
+    dependencies = [],
+    dependencyUnits = [],
+    dependencyHeaders,
+    dependencyWarning,
     findingsError,
     scan,
     tools_run = [],
@@ -313,8 +317,27 @@ function dashboard() {
     'Scanner signals (not verified)',
     signals.map((h) => h.tool + ' · ' + h.rule + ' · ' + locationOf({ path: h.file, line: h.line })),
   )
+  if (dependencies.length) {
+    const count = dependencies.reduce((n, row) => n + row[4].length, signals.length)
+    scanner.querySelector('summary').textContent = 'Scanner signals (not verified)  ·  ' + count
+    const table = el('table', null, 'dependencies')
+    const header = table.createTHead().insertRow()
+    for (const title of dependencyHeaders) header.append(el('th', title))
+    const body = table.createTBody()
+    for (const cells of dependencies) {
+      const row = body.insertRow()
+      for (const lines of cells) {
+        const cell = row.insertCell()
+        for (const line of lines) cell.append(el('div', line))
+      }
+    }
+    scanner.append(el('h3', 'Dependency matches'), el('p', dependencyWarning), table)
+  }
   scanner.open = !reviewed
   content.append(scanner)
+  const openItems = new Set(reasons)
+  const decisions = dependencyUnits.filter((unit) => !openItems.has(unit))
+  if (decisions.length) content.append(disclosure('Dependency coverage', decisions))
   if (reviewed)
     content.append(
       disclosure(
