@@ -1714,11 +1714,13 @@ pub fn sensor_section(report: Option<&crate::sensors::SensorsReport>, html: bool
             hit.fingerprint
         ));
     }
-    // The publication view already lists scanner limits and inventory units.
-    // Keep individual skipped paths available alongside the scanner hits.
+    // Ledger dispositions can replace the original note. Preserve the scanner's
+    // input details here without implying that review is complete.
     for (gap, manifest) in crate::sensors::gap_rows(report) {
         if manifest {
             lines.push(gap.to_owned());
+        } else if crate::sensors::ledger_gap(gap) {
+            lines.push(format!("Original scanner gap (see coverage ledger): {gap}"));
         }
     }
     if html {

@@ -1020,7 +1020,7 @@ fn trufflehog_hits(output: &str, target: &Path) -> Result<Vec<SensorHit>, ()> {
     )
 }
 
-fn ledger_gap(gap: &str) -> bool {
+pub(crate) fn ledger_gap(gap: &str) -> bool {
     gap.contains("input entries/subtrees skipped")
         || gap.starts_with(PARTIAL_SEMGREP)
         || gap.starts_with(PARTIAL_OSV)

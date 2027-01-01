@@ -2981,7 +2981,8 @@ fn empty_review_allows_absent_evaluation_but_validates_supplied_records() {
     }
     let blocked = cli(&run, &["critic"]);
     assert_eq!(blocked.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&blocked.stderr).contains("1 blocked unit"));
+    assert!(String::from_utf8_lossy(&blocked.stderr)
+        .contains("blocked unit surface: Missing source fact"));
     for status in ["planned", "candidate", "blocked", "deferred"] {
         run.put("coverage-ledger.json",json!({"units":[{"id":"surface","surface":"source.rs","status":status,"attack_classes":[],"note":"Missing source fact","evidence":["source.rs"]}]}));
         let result = cli(&run, &["critic"]);
@@ -2989,6 +2990,40 @@ fn empty_review_allows_absent_evaluation_but_validates_supplied_records() {
         assert!(String::from_utf8_lossy(&result.stdout).contains("surface remains untested"));
         assert!(!String::from_utf8_lossy(&result.stderr).contains("attempt_ref"));
     }
+}
+
+#[test]
+fn inventory_omissions_require_the_original_unit_even_after_architecture_review() {
+    let run = finished_review();
+    let gap = "symlinks or reparse points skipped; targets not traversed; 1 omitted entry/subtree event(s); first 1 sorted samples: alias";
+    omgs::runmeta::update(&run.0, |meta| {
+        meta.insert("inventory_gaps".into(), json!([gap]));
+        Ok(())
+    })
+    .unwrap();
+    run.put("architecture.json", json!({"unexamined":[gap]}));
+    let blocked = json!({"id":"inventory:symlink","surface":".","status":"blocked","attack_classes":[],"note":gap});
+    for args in [&["critic"][..], &["critic", "--require-no-limits"]] {
+        run.put("coverage-ledger.json", json!({"units":[blocked]}));
+        let result = cli(&run, args);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&result.stderr).contains(gap));
+        run.put("coverage-ledger.json", json!({"units":[{"id":"inventory:read","surface":".","status":"covered","attack_classes":[],"evidence":["source.rs"]}]}));
+        let result = cli(&run, args);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&result.stderr)
+            .contains("no matching ledger unit 'inventory:symlink'"));
+    }
+    run.put("coverage-ledger.json", json!({"units":[{"id":"inventory:symlink","surface":".","status":"covered","attack_classes":[],"evidence":["source.rs"],"note":"Reviewed target"}]}));
+    assert!(cli(&run, &["critic"]).status.success());
+    assert_eq!(
+        cli(&run, &["critic", "--require-no-limits"]).status.code(),
+        Some(1)
+    );
+    run.put("architecture.json", json!({"unexamined":[]}));
+    assert!(cli(&run, &["critic", "--require-no-limits"])
+        .status
+        .success());
 }
 
 #[test]
@@ -3142,6 +3177,18 @@ fn scanner_units_close_with_evidence_without_leaving_duplicate_limits() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("critic: pass ("));
+    assert!(publish_report(&run, &[], &run.0).status.success());
+    for name in ["REPORT.md", "REPORT.html"] {
+        let text = std::fs::read_to_string(run.0.join(name)).unwrap();
+        for detail in [
+            "semgrep: 1 input entries/subtrees skipped",
+            "semgrep: input skip: a.rs",
+            "semgrep: partial results; unparsed a.rs",
+            osv,
+        ] {
+            assert_eq!(text.matches(detail).count(), 1, "{name}: {detail}");
+        }
+    }
 }
 
 #[test]

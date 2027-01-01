@@ -423,6 +423,36 @@ fn critique_dir_inner(
         );
     }
     let mut report = critique(&ledger, names.len(), &candidates, findings);
+    // audit init retains descriptions, while ledger notes can change on review.
+    // Match only the fixed prefixes, never the sampled paths in the suffix.
+    if let Some(inventory) = meta.get("inventory_gaps") {
+        let entries = inventory
+            .as_array()
+            .ok_or("inventory_gaps must be an array")?;
+        let ids: BTreeSet<_> = ledger.units.iter().map(|u| u.id.as_str()).collect();
+        for entry in entries {
+            let description = entry.as_str().unwrap_or_default();
+            let Some((_, id)) = [
+                ("outside target scope;", "inventory:scope"),
+                ("depth limit of ", "inventory:depth"),
+                ("symlinks or reparse points skipped;", "inventory:symlink"),
+                ("directory or entry read failed;", "inventory:read"),
+                ("inventory size limit of ", "inventory:limit"),
+            ]
+            .into_iter()
+            .find(|(prefix, _)| description.starts_with(prefix)) else {
+                report
+                    .gaps
+                    .push("unrecognized inventory_gaps entry in run metadata".into());
+                continue;
+            };
+            if !ids.contains(id) {
+                report.gaps.push(format!(
+                    "inventory omission has no matching ledger unit '{id}'"
+                ));
+            }
+        }
+    }
     report
         .gaps
         .extend(crate::attempts::ledger_gaps(dir, &ledger)?);
