@@ -1605,3 +1605,82 @@ fn invalid_bundle_is_a_gap_even_when_path_has_an_executable() {
         check();
     }
 }
+
+#[test]
+fn osv_empty_and_failed_extraction_are_distinct() {
+    if !ready() {
+        return;
+    }
+    let f = Fixture::new();
+    f.database();
+    f.tool("osv-scanner", "", 128);
+    let report = read(&f.init("no-packages").join("sensors.json"));
+    assert_eq!(report["tools_run"], json!(["osv-scanner"]), "{report}");
+    assert!(report["gaps"].to_string().contains("no packages extracted"));
+    std::fs::write(
+        f.target.join(".sensor-fixture/osv-scanner.mode"),
+        "extract-error",
+    )
+    .unwrap();
+    let report = read(&f.init("extract-failure").join("sensors.json"));
+    assert_eq!(report["tools_run"], json!([]), "{report}");
+    assert!(
+        report["gaps"]
+            .to_string()
+            .contains("package extraction failed"),
+        "{report}"
+    );
+    assert!(!report.to_string().contains("raw-secret"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn dedicated_python_bootstrap_limits_reads_and_classifies_empty_import_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    if !ready() {
+        return;
+    }
+    let mut f = Fixture::new();
+    let base = f.root.join("cpython-3.13.16");
+    let lib = base.join("lib/python3.13");
+    for dir in [
+        "encodings",
+        "site-packages/semgrep",
+        "site-packages/certifi",
+    ] {
+        std::fs::create_dir_all(lib.join(dir)).unwrap();
+    }
+    for file in [
+        "os.py",
+        "encodings/__init__.py",
+        "site-packages/certifi/cacert.pem",
+    ] {
+        std::fs::write(lib.join(file), "").unwrap();
+    }
+    std::fs::create_dir(base.join("bin")).unwrap();
+    let python = base.join("bin/python3.13");
+    f.tool("python3.13", "", 0);
+    std::fs::copy(f.bin.join("python3.13"), &python).unwrap();
+    let scanner = f.bin.join("semgrep");
+    std::fs::write(&scanner, format!("#!{}\n", python.display())).unwrap();
+    std::fs::set_permissions(scanner, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let report = read(&f.init("dedicated").join("sensors.json"));
+    assert_eq!(report["tools_run"], json!(["semgrep"]), "{report}");
+    assert!(!report.to_string().contains("Python dependency unavailable"));
+    std::fs::write(base.join("empty"), "").unwrap();
+    let report = read(&f.init("empty-import").join("sensors.json"));
+    assert!(
+        report.to_string().contains("Python dependency unavailable"),
+        "{report}"
+    );
+    assert!(!report.to_string().contains("raw-secret"));
+    f.target = base.join("project");
+    std::fs::create_dir(&f.target).unwrap();
+    std::fs::write(f.target.join("main.py"), "pass").unwrap();
+    let report = read(&f.init("overlap").join("sensors.json"));
+    assert_eq!(report["tools_run"], json!([]), "{report}");
+    assert!(
+        report.to_string().contains("MXC introspection failed"),
+        "{report}"
+    );
+}

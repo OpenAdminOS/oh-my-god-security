@@ -4,7 +4,8 @@
 
 - Support sandboxed Semgrep discovery on macOS with dedicated versioned CPython
   installations and report missing runtime dependencies as coverage gaps.
-- Report OSV-Scanner exit 128 as a coverage gap when no package sources are found.
+- Report OSV-Scanner exit 128 as a coverage gap when no packages were extracted.
+  Treat extraction errors as failures even on exit 128.
 - Classify remediation provider errors, record refusals as unfinished work and
   retry rate limits and outages once after three seconds if time and budget allow.
 - Recognize offline databases downloaded by current and older OSV-Scanner releases.

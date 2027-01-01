@@ -473,7 +473,7 @@ fn scanner_has_results(
     if tool == "osv-scanner" && code == 128 {
         report.tools_run.push(tool.into());
         report.gaps.push(
-            "osv-scanner: no supported package sources found; no dependencies checked".into(),
+            "osv-scanner: no packages extracted; dependency files may be absent, empty, unsupported or unreadable; no dependencies checked".into(),
         );
         return false;
     }
@@ -881,7 +881,7 @@ mod offline_tests {
         assert_eq!(report.tools_run, ["osv-scanner"]);
         assert_eq!(
             report.gaps,
-            ["osv-scanner: no supported package sources found; no dependencies checked"]
+            ["osv-scanner: no packages extracted; dependency files may be absent, empty, unsupported or unreadable; no dependencies checked"]
         );
         for (tool, code) in [
             ("osv-scanner", 2),

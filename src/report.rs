@@ -1667,6 +1667,7 @@ pub fn sensor_section(report: Option<&crate::sensors::SensorsReport>, html: bool
             "gitleaks" => "secret pattern matches in working-tree files; coverage depends on retained configuration (new runs add the OMGS Azure Functions URL rule); no history scan or live credential validation; unknown key shapes and encodings can be missed",
             "semgrep" => "locally supplied static rules; misses semantics and languages not covered by those rules, runtime state and external controls",
             "trufflehog" => "offline secret detectors with verification disabled; no live credential validation and no guarantee for unknown secret shapes",
+            "osv-scanner" if report.gaps.iter().any(|g| g.starts_with("osv-scanner:") && g.ends_with("no dependencies checked")) => "no dependencies checked",
             "osv-scanner" => "lockfile packages against the local offline advisory database; stale or missing advisories, unlisted dependencies and application logic are outside coverage",
             _ => "coverage not recorded; no inference of safety is supported",
         };

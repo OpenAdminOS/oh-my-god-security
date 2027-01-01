@@ -377,8 +377,10 @@ supported OS. Offline flags do not substitute for this enforcement.
   `OMGS_OSV_DB` to an existing cache root with
   `osv-scalibr/<ecosystem>/all.zip` or `osv-scanner/<ecosystem>/all.zip`; the default is `<OMGS data dir>/osv-db`.
   Missing or corrupt databases remain gaps. Exit 128 records OSV-Scanner in
-  `tools_run` with a coverage gap because it found no supported package sources
-  and checked no dependencies. No dependency resolution, target
+  `tools_run` with a coverage gap because no packages were extracted and no
+  dependencies were checked. Dependency files may be absent, empty, unsupported
+  or unreadable. Extraction errors on this exit are failures instead. Only a
+  fixed gap is retained, never the diagnostic text. No dependency resolution, target
   builds, tests or package scripts are requested.
 
 OSV database downloads remain a separate explicit network opt-in. The download

@@ -180,6 +180,10 @@ fn run_in_scratch(
     std::fs::write(&config_file, req.config).map_err(|_| "cannot write empty sensor config")?;
     readonly.push(config_file.clone());
     let mut args = vec![quote(&mxc_path(&executable))?];
+    let osv = req
+        .args
+        .iter()
+        .any(|arg| arg == "--offline-vulnerabilities");
     for arg in req.args {
         // These placeholders are owned by OMGS, never target input.
         let arg = match arg.as_str() {
@@ -294,6 +298,18 @@ fn run_in_scratch(
             .any(|s| s.starts_with("cgroup_memory_max="))
     {
         gaps.push("memory and task limits not applied: Linux cgroups required".into());
+    }
+    // ErrNoPackagesFound can follow extraction failures. Search the entire
+    // bounded capture, regardless of line boundaries or a later success
+    // message. A deceptive filename can only make classification stricter.
+    if osv && run.exit_code == Some(128) {
+        let diagnostic = run.output.to_ascii_lowercase();
+        if diagnostic.contains("error running")
+            || diagnostic.contains("could not extract")
+            || diagnostic.contains(char::REPLACEMENT_CHARACTER)
+        {
+            return Err("package extraction failed; no dependencies checked".into());
+        }
     }
     if run.output.lines().any(|line| {
         let lower = line.to_ascii_lowercase();
@@ -821,28 +837,43 @@ fn python_grants_from_discovery(
         // from pyvenv.cfg to identify the venv's package directory.
         let config = read_venv_config(venv)?;
         let config = String::from_utf8_lossy(&config);
-        let mut versions = config.lines().filter_map(|l| {
-            let (key, value) = l.split_once('=')?;
-            (key.trim() == "version" || (bootstrap.is_some() && key.trim() == "version_info"))
-                .then_some(value.trim())
-        });
-        let version = versions
-            .next()
-            .ok_or("Python runtime not proven: missing venv version; sensor not run")?;
-        let parts: Vec<_> = version.split('.').collect();
-        if (bootstrap.is_some() && versions.next().is_some())
-            || parts.len() < 2
-            || !parts
-                .iter()
-                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return Err("Python runtime not proven: invalid venv version; sensor not run".into());
+        let mut version = None;
+        let mut info = None;
+        for (key, value) in config.lines().filter_map(|line| line.split_once('=')) {
+            let slot = match key.trim() {
+                "version" => &mut version,
+                "version_info" if bootstrap.is_some() => &mut info,
+                _ => continue,
+            };
+            let invalid = "Python runtime not proven: invalid venv version; sensor not run";
+            let parts: Vec<_> = value.trim().split('.').collect();
+            let numeric = match parts.as_slice() {
+                [major, minor, patch, "alpha" | "beta" | "candidate" | "final", serial]
+                    if key.trim() == "version_info" =>
+                {
+                    vec![*major, *minor, *patch, *serial]
+                }
+                _ => parts.clone(),
+            };
+            if parts.len() < 2
+                || !numeric
+                    .iter()
+                    .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                || slot.replace(format!("{}.{}", parts[0], parts[1])).is_some()
+            {
+                return Err(invalid.into());
+            }
         }
-        if bootstrap.is_some_and(|(_, version)| version != format!("{}.{}", parts[0], parts[1])) {
+        let version = version
+            .or_else(|| info.clone())
+            .ok_or("Python runtime not proven: missing venv version; sensor not run")?;
+        if bootstrap.is_some_and(|(_, expected)| expected != version)
+            || info.is_some_and(|other| other != version)
+        {
             return Err("Python runtime not proven: venv version mismatch; sensor not run".into());
         }
         roots.push(std::fs::canonicalize(venv).map_err(|_| "cannot resolve Python venv")?);
-        candidates.push(venv.join(format!("lib/python{}.{}/site-packages", parts[0], parts[1])));
+        candidates.push(venv.join(format!("lib/python{version}/site-packages")));
         candidates.push(venv.join("Lib/site-packages"));
     }
     // Do not grant a whole user installation or every package search path.
@@ -947,7 +978,7 @@ fn validate_sensor_grants(
         }
         // Refuse each shared root and its ancestors. Descendants are permitted
         // only when selected explicitly by the caller (rules/database) or
-        // established by Python discovery, never inferred from bin/Scripts.
+        // verified by Python discovery or a dedicated macOS bootstrap base.
         if shared.iter().any(|p| normalize(p).starts_with(&normalized)) {
             return Err(
                 "sensor runtime grant exposes a shared user-data prefix; sensor not run".into(),
@@ -1068,6 +1099,10 @@ mod tests {
         assert!(roots.contains(&std::fs::canonicalize(site).unwrap()));
         assert!(grants(&venv, "3.13").is_err());
         assert!(grants(&base, "3.12").is_err());
+        for suffix in ["", "\nversion = 3.13.16"] {
+            std::fs::write(&config, format!("version_info = 3.13.16.final.0{suffix}")).unwrap();
+            assert!(grants(&base, "3.13").is_ok());
+        }
         std::fs::write(config, "version = 3.13.1\nversion_info = 3.12.1").unwrap();
         assert!(grants(&base, "3.13").is_err());
     }

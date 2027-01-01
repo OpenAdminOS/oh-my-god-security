@@ -11,6 +11,23 @@ fn main() {
     let exe = env::current_exe().unwrap();
     let tool = exe.file_stem().unwrap().to_str().unwrap();
     let args: Vec<String> = env::args().skip(1).collect();
+    if exe.ends_with("python3.13") {
+        let base = exe.parent().unwrap().parent().unwrap();
+        let site = base.join("lib/python3.13/site-packages");
+        check(fs::read(base.join("lib/python3.13/os.py")).is_ok(), 81);
+        check(fs::read(base.with_file_name("outside")).is_err(), 82);
+        if args.first().map(String::as_str) == Some("-I") {
+            println!(r#"{{"base":{base:?},"prefix":{base:?},"sites":[{site:?}]}}"#);
+        } else {
+            check(env::var_os("SSL_CERT_FILE").map(PathBuf::from) == Some(site.join("certifi/cacert.pem")), 83);
+            eprintln!("ImportError: raw-secret-must-never-be-stored");
+            if !base.join("empty").exists() {
+                println!(r#"{{"results":[],"errors":[]}}"#);
+            }
+            std::process::exit(1);
+        }
+        return;
+    }
     if tool == "python3" {
         // Fake interpreter for the user-install grant regression. Discovery
         // reports only fixture paths, and execution checks the package/data
@@ -143,6 +160,10 @@ fn main() {
         _ => {}
     }
     let mode = fs::read_to_string(fixture("mode")).unwrap();
+    if mode == "extract-error" {
+        eprintln!("Error running javascript/packagelockjson extractor: raw-secret-must-never-be-stored\nNo package sources found, --help for usage information.\n: could not extract");
+        std::process::exit(128);
+    }
     if mode == "private-library" {
         let library = exe.with_file_name(if cfg!(windows) {
             "private.dll"
