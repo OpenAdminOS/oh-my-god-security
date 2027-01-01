@@ -494,6 +494,11 @@ numeric PyPI releases. Unsupported or incomplete data yields “not stated”.
 A seeded OSV unit note identifies the match. Replace it with a review reason
 when deferring, blocking or excluding that unit.
 
+The builder Markdown report lists the first 100 blocked or deferred ledger
+units and their reasons in ledger order, then counts omitted units. Long
+labels and reasons are shortened with an ellipsis. See coverage-ledger.json
+for the full text.
+
 ## Persona defaults and accounting
 
 `omgs audit init --target <repo> --persona builder|inheritor|team` records the persona and selects presentation and spending defaults. Builder uses concise coverage detail and a budget of 24 calls/proofs, inheritor uses full detail and 64, and team uses full detail and 96. Without a committed base policy, every persona defaults to advisory and explicit `--mode` and `--budget` override the defaults. Without `--persona`, the existing budget behavior is unchanged. A committed base policy takes precedence and conflicting overrides fail before run creation. Proof rules, verdict semantics and the evidence required to confirm a finding are identical.

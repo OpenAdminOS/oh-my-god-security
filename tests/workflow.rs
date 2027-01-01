@@ -2769,6 +2769,40 @@ fn golden(name: &str, actual: &str) {
 }
 
 #[test]
+fn concise_coverage_names_unfinished_units_and_counts_omissions() {
+    let file = FindingsFile { findings: vec![] };
+    let mut meta = ReportMeta {
+        persona: "builder".into(),
+        coverage: vec![
+            "covered: hidden".into(),
+            "blocked: API, note: waiting for access".into(),
+            "deferred: UI, note: missing fixture".into(),
+        ],
+        ..Default::default()
+    };
+    let md = render_markdown(&file, &meta);
+    let coverage = md
+        .split_once("## Coverage\n")
+        .unwrap()
+        .1
+        .split_once("## Glossary")
+        .unwrap()
+        .0;
+    golden("concise-coverage.md", &format!("{}\n", coverage.trim()));
+    meta.coverage.push(format!(
+        "blocked: forged, note: \n## fake | [link](https://bad) <script>{}",
+        "a".repeat(2000)
+    ));
+    meta.coverage
+        .extend((4..=103).map(|i| format!("deferred: item-{i}, note: pending")));
+    let md = render_markdown(&file, &meta);
+    assert!(md.contains("Showing 100 of 103 unfinished units. 3 more in coverage-ledger.json."));
+    assert!(md.contains("item-100,") && !md.contains("item-101,"));
+    assert!(!md.contains("\n## fake") && !md.contains("https://bad") && !md.contains("<script>"));
+    assert!(md.contains('…') && !md.contains(&"a".repeat(1025)));
+}
+
+#[test]
 fn report_handoff_and_sarif_golden_contract() {
     let (dir, file) = report_fixture("report-golden");
     assert!(validate(&file).is_empty());

@@ -34,6 +34,8 @@
 - Group OSV matches by file, package and installed version in reports, handoffs
   and desktop. Show advisory details and common fixes where supported. Identify
   each candidate in its ledger note and require a separate disposition reason.
+- List blocked and deferred units with their reasons in concise Markdown reports.
+  Show omitted counts and point to the ledger for the complete list.
 - Fixed remediation exports without a patch to report the remediation status
   and point to the saved fix proposal.
 - Enforced target scope for `orchestrate --fix`. Repeat `--check-cmd` to verify

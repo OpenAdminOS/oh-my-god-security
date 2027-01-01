@@ -581,6 +581,27 @@ pub fn render_markdown(file: &FindingsFile, meta: &ReportMeta) -> String {
     }
     out.push_str("## Coverage\n\n");
     if short(meta) {
+        const LIMIT: usize = 100;
+        let unfinished = meta
+            .coverage
+            .iter()
+            .filter(|line| line.starts_with("blocked:") || line.starts_with("deferred:"));
+        let total = unfinished.clone().count();
+        if total > 0 {
+            out.push_str("### Unfinished work\n\n");
+            for line in unfinished.take(LIMIT) {
+                let (unit, reason) = line.split_once(", note: ").unwrap_or((line, "not stated"));
+                out.push_str(&format!(
+                    "- {}, note: {}\n",
+                    markdown_inline(&crate::platform::bounded_label(unit, 512)),
+                    markdown_inline(&crate::platform::bounded_label(reason, 1024))
+                ));
+            }
+            if total > LIMIT {
+                out.push_str(&format!("\nShowing {LIMIT} of {total} unfinished units. {} more in coverage-ledger.json.\n",total-LIMIT));
+            }
+            out.push('\n');
+        }
         out.push_str("See findings.json and the full coverage ledger for details.\n\n");
     } else {
         for line in &meta.coverage {
