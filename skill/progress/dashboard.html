@@ -139,6 +139,7 @@ function happening(stages,active,reviewState,reviewComplete){
   if(reviewComplete===false)return reviewState||"The review is incomplete.";
   if(stages.some(st=>st.status==="failed"||(st.children||[]).some(c=>c.status==="failed")))return "The review has stopped. Check the steps below for details.";
   if(!stages.length)return "No updates yet. Waiting for the review to start.";
+  if(reviewComplete===true&&reviewState==="complete with disclosed limits")return "Review complete with disclosed limits. Your report is ready in the run folder.";
   if(reviewComplete===true)return "Reporting has finished. Your report is ready in the run folder.";
   return "Waiting for the next review step.";
 }

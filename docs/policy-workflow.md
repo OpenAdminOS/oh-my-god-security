@@ -54,7 +54,7 @@ jobs:
           set -euo pipefail
           /opt/omgs/bin/review-run --run "$OMGS_RUN"
           "$OMGS_BIN" validate --findings "$OMGS_RUN/findings.json"
-          "$OMGS_BIN" critic --run "$OMGS_RUN"
+          "$OMGS_BIN" critic --run "$OMGS_RUN" --require-no-limits
       - name: Evaluate committed policy
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}

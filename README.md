@@ -513,6 +513,10 @@ Unidentified standalone legacy runs remain chargeable, but cannot start a linked
 
 ### Storage migration
 
+`omgs critic --run DIR` can pass with disclosed limits. Read them in REPORT.md, REPORT.html
+or HANDOFF.md. They describe what could not be examined. For merge workflows that require
+no limits, use `omgs critic --run DIR --require-no-limits` before `omgs gate`.
+
 Upgrade existing runs with care: older runs with automatic vendor exclusions now fail the critic. Re-review those exclusions and explicitly resolve them with review evidence and a reason, or start a fresh run. Never prepend `reviewed, not security relevant:` automatically to a legacy note.
 
 Storage must pass owner-private admission. See [storage migration](docs/internals.md#storage-migration)

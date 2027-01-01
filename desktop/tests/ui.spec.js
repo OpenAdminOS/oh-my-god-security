@@ -260,6 +260,15 @@ test('unreviewed and empty reports', async ({ page }) => {
   await expect(page.locator('.review-state p')).toContainText('Data <img> incomplete')
   await expect(page.locator('img')).toHaveCount(0)
 })
+test('disclosures are visible as text separately from open work', async ({ page }) => {
+  await page.evaluate(() =>
+    Object.assign(report, { reasons: [], state: null, disclosedLimits: ['Boundary <img> omitted'] }),
+  )
+  await load(page)
+  await expect(page.getByText('Boundary <img> omitted')).toBeVisible()
+  await expect(page.locator('img')).toHaveCount(0)
+  await expect(page.getByText(/Review incomplete/)).toHaveCount(0)
+})
 test('shows why a draft is unavailable', async ({ page }) => {
   await page.evaluate(() => (report.prError = 'Install gh to continue.'))
   await load(page)

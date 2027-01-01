@@ -142,6 +142,7 @@
       }
     },
     "gaps": {
+      "description": "Disclose evidence limits plainly. These do not close records, required changes or leads and do not by themselves fail the critic.",
       "type": "array",
       "items": {
         "type": "string"

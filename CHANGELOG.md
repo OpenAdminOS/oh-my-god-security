@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Separate disclosed evidence limits from unfinished reviews. The critic, reports and handoff
+  retain evaluator and architecture disclosures. Use `critic --require-no-limits` in strict
+  merge checks. Unresolved scanner gaps block completion even without a hit.
+  Blocked units still fail with a reason alone, without requiring a reference.
+
 - Keep Semgrep hits when strict mode reports only target parse warnings.
   This includes YAML templates and mixed-language failures. Ambiguous identifiers
   produce a counted gap without dropping other hits. Reports name affected files even when quoted source contains invalid bytes.

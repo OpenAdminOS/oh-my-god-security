@@ -239,8 +239,12 @@ recorded, using the existing keys `candidates`, `confirmed`, `needs_validation`,
    disposition with `omgs ledger set --ledger OUTPUT_DIR/coverage-ledger.json --unit <id> --status
    <status> --evidence <fingerprint or path>` (a `covered` unit needs evidence; `deferred`,
    `blocked`, and `out_of_scope` need `--note`). Run `omgs validate`, then `omgs critic --run
-   OUTPUT_DIR` until it passes, then `omgs report` with `--hunters <n> --verifier <id> --agent-calls
-   <n>` so the run metadata (and any batch index) records who ran the review and at what cost.
+   OUTPUT_DIR`. Resolve unfinished work and rerun the critic. A pass with disclosed limits is
+   complete. State those limits plainly in the handoff. Preserve every evaluator `gaps` and
+   architecture `unexamined` entry. Never edit them to get a pass. Keep unresolved records,
+   leads and units in their structured artifacts. Then run `omgs report` with
+   `--hunters <n> --verifier <id> --agent-calls <n>` so the run metadata and batch index record
+   who ran the review and at what cost.
    Verify `findings.json`, SARIF, `REPORT.md`, and offline `REPORT.html` agree and all live under
    `OUTPUT_DIR`, alongside the `ARCHITECTURE.md` and `ARCHITECTURE.html` map from the Map phase.
    Report confirmed findings with tier and severity, pending questions, exact blockers, what was not

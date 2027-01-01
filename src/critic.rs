@@ -63,6 +63,7 @@ pub struct SourcedCandidate {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CriticReport {
     pub gaps: Vec<String>,
+    pub disclosed_limits: Vec<String>,
     pub units: usize,
     pub candidates: usize,
     pub findings: usize,
@@ -75,16 +76,20 @@ impl CriticReport {
 
     /// One line summary, for example "pass (4 units, 6 candidates, 3 findings)".
     pub fn summary(&self) -> String {
+        self.summary_for(self.gaps.len(), self.disclosed_limits.len())
+    }
+
+    pub(crate) fn summary_for(&self, gaps: usize, limits: usize) -> String {
+        let noun = if limits == 1 { "limit" } else { "limits" };
+        let outcome = match (gaps, limits) {
+            (0, 0) => "pass".to_owned(),
+            (0, _) => format!("passed with {limits} disclosed {noun}"),
+            (_, 0) => format!("{gaps} gap(s)"),
+            _ => format!("{gaps} gap(s), {limits} disclosed {noun}"),
+        };
         format!(
-            "{} (inspected: {} units, {} candidates, {} findings)",
-            if self.passed() {
-                "pass".to_string()
-            } else {
-                format!("{} gap(s)", self.gaps.len())
-            },
-            self.units,
-            self.candidates,
-            self.findings
+            "{outcome} (inspected: {} units, {} candidates, {} findings)",
+            self.units, self.candidates, self.findings
         )
     }
 }
@@ -279,6 +284,7 @@ pub fn critique(
     }
     CriticReport {
         gaps,
+        disclosed_limits: vec![],
         units: ledger.units.len(),
         candidates: candidates.len(),
         findings: findings.findings.len(),
@@ -310,6 +316,7 @@ fn published_report(view: crate::review::View) -> Result<CriticReport, String> {
             .cloned()
             .unwrap_or_else(|| "coverage-ledger.json missing".into())
     })?;
+    report.disclosed_limits = view.meta.disclosed_limits;
     for reason in view.meta.review_limits {
         if !report.gaps.contains(&reason) {
             report.gaps.push(reason);
@@ -318,7 +325,13 @@ fn published_report(view: crate::review::View) -> Result<CriticReport, String> {
     // Preserve distinct diagnostics without counting the same failure again
     // through the summary. A passing reconciliation still cannot certify an
     // unfinished review, including deferred coverage and reopened stages.
-    if report.passed() {
+    if report.passed()
+        || view
+            .meta
+            .coverage
+            .iter()
+            .any(|s| s.starts_with("blocked:") || s.starts_with("deferred:"))
+    {
         if let Some(state) = view.state {
             report.gaps.push(state);
         }
@@ -432,6 +445,9 @@ fn critique_dir_inner(
     if let Some(sensors) = sensors {
         report
             .gaps
+            .extend(crate::sensors::unresolved_gaps(&sensors));
+        report
+            .gaps
             .extend(crate::sensors::reconcile(&sensors, &ledger));
     }
     if let Some(evaluation) = crate::adjudication::load(dir)? {
@@ -480,5 +496,25 @@ mod replacement_tests {
         assert!(error.contains("candidates-1.json"), "{error}");
         assert!(error.contains("run artifact"), "{error}");
         std::fs::remove_dir_all(run).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disclosures_never_mask_structured_failures() {
+        let mut report = CriticReport {
+            disclosed_limits: vec!["blocker stopped".into(), "still planned".into()],
+            ..Default::default()
+        };
+        assert!(report.passed());
+        assert!(report
+            .summary()
+            .starts_with("passed with 2 disclosed limits"));
+        report.gaps.push("missing verdict".into());
+        assert!(!report.passed());
+        assert!(report.summary().starts_with("1 gap(s), 2 disclosed limits"));
     }
 }

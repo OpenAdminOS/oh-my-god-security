@@ -10,6 +10,7 @@ fn html_escape(s: &str) -> String {
 pub struct ReportMeta {
     pub accounting: crate::accounting::Accounting,
     pub artifact_base: String,
+    pub disclosed_limits: Vec<String>,
     pub review_limits: Vec<String>,
     pub timeline: Vec<TimelineRow>,
     pub persona: String,
@@ -302,26 +303,26 @@ fn critic_gaps(file: &FindingsFile, meta: &ReportMeta) -> Option<Vec<String>> {
             gaps.push(limit.clone());
         }
     }
-    if gaps.is_empty() {
+    if gaps.is_empty() || coverage_counts(meta) != (0, 0) {
         gaps.extend(review_state(file, meta));
     }
     Some(gaps)
 }
 
+impl ReportMeta {
+    pub fn complete_label(&self) -> &'static str {
+        if self.disclosed_limits.is_empty() {
+            "complete"
+        } else {
+            "complete with disclosed limits"
+        }
+    }
+}
+
 fn critic_text(file: &FindingsFile, meta: &ReportMeta) -> String {
     let (blocked, deferred) = coverage_counts(meta);
     let summary = match (meta.critic.as_ref(), critic_gaps(file, meta)) {
-        (Some(c), Some(gaps)) => format!(
-            "{} (inspected: {} units, {} candidates, {} findings)",
-            if gaps.is_empty() {
-                "pass".to_string()
-            } else {
-                format!("{} gap(s)", gaps.len())
-            },
-            c.units,
-            c.candidates,
-            c.findings
-        ),
+        (Some(c), Some(gaps)) => c.summary_for(gaps.len(), meta.disclosed_limits.len()),
         _ => "not run".into(),
     };
     format!("{summary}; blocked units: {blocked}; deferred units: {deferred}. Reconciliation does not establish complete coverage")
@@ -474,6 +475,8 @@ pub fn render_markdown(file: &FindingsFile, meta: &ReportMeta) -> String {
         .count();
     let fix = if let Some(state) = review_state(file, meta) {
         state
+    } else if !meta.disclosed_limits.is_empty() {
+        format!("Review complete with disclosed limits. {} confirmed finding(s). See HANDOFF.md before acting.", conf.len())
     } else if conf.is_empty() {
         "Completed review: no confirmed findings.".into()
     } else {
@@ -484,6 +487,7 @@ pub fn render_markdown(file: &FindingsFile, meta: &ReportMeta) -> String {
     };
     let fix = markdown_inline(&fix);
     let mut out = format!("# What this asks of you\n\n{fix}\n\nVerify {} before fixing. {} were rejected after verification and need no action. Answer the intent questions below where recorded.\n\nRepository: {} at {}\nMode: {}\nSandbox: {}\n\nConfirmed findings: {}\nNeeds validation: {pending}\nRejected after verification: {rejected}\n\n", plural(pending, "pending record", "pending records"), plural(rejected, "lead", "leads"), markdown_inline(&meta.repo), markdown_inline(&meta.source_ref), markdown_inline(&meta.mode), markdown_inline(&meta.sandbox), conf.len());
+    out.push_str(&crate::handoff::markdown_limits(&meta.disclosed_limits));
     if let Some(sensors) = &meta.sensors {
         out.push_str(&format!("Sensors: {}\n\n", markdown_inline(sensors)));
     }
@@ -1148,6 +1152,8 @@ pub fn render_html(file: &FindingsFile, meta: &ReportMeta) -> String {
 
     let fix_line = if let Some(state) = review_state(file, meta) {
         state
+    } else if !meta.disclosed_limits.is_empty() {
+        format!("Review complete with disclosed limits. {} confirmed finding(s). See HANDOFF.md before acting.", conf.len())
     } else if conf.is_empty() {
         "Completed review: no confirmed findings.".to_string()
     } else {
@@ -1157,6 +1163,14 @@ pub fn render_html(file: &FindingsFile, meta: &ReportMeta) -> String {
         )
     };
     let fix_line = html_escape(&fix_line);
+    let mut limits = String::new();
+    if !meta.disclosed_limits.is_empty() {
+        limits.push_str("<div class=\"callout c-missing\"><h3>Disclosed limits</h3><ul>");
+        for limit in &meta.disclosed_limits {
+            limits.push_str(&format!("<li>{}</li>", html_escape(limit)));
+        }
+        limits.push_str("</ul></div>");
+    }
     let decide_line = if groups.is_empty() {
         "No open questions about intended behavior.".to_string()
     } else {
@@ -1187,7 +1201,7 @@ pub fn render_html(file: &FindingsFile, meta: &ReportMeta) -> String {
         "What this asks of you",
         "",
         &format!(
-            "<p class=\"lede\">Outcome of {}: {} confirmed, {} needs validation, {} rejected after verification.</p><ul class=\"counts\">{}{}{}</ul><div class=\"asks\"><h3>What this asks of you</h3><ul><li><strong>Fix</strong> {fix_line}</li><li><strong>Decide</strong> {decide_line}</li><li><strong>Validate</strong> {validate_line}</li><li><strong>No action</strong> {cleared_line}</li></ul></div><p class=\"note\">{} across {}. Severity appears only on confirmed findings.</p>",
+            "<p class=\"lede\">Outcome of {}: {} confirmed, {} needs validation, {} rejected after verification.</p>{limits}<ul class=\"counts\">{}{}{}</ul><div class=\"asks\"><h3>What this asks of you</h3><ul><li><strong>Fix</strong> {fix_line}</li><li><strong>Decide</strong> {decide_line}</li><li><strong>Validate</strong> {validate_line}</li><li><strong>No action</strong> {cleared_line}</li></ul></div><p class=\"note\">{} across {}. Severity appears only on confirmed findings.</p>",
             plural(file.findings.len(), "record", "records"),
             conf.len(),
             pending.len(),
@@ -1569,6 +1583,7 @@ pub fn render_sarif(file: &FindingsFile, meta: &ReportMeta) -> String {
     let state = review_state(file, meta);
     let notifications: Vec<_> = state
         .iter()
+        .chain(&meta.disclosed_limits)
         .map(|reason| serde_json::json!({"level":"warning", "message":{"text":reason}}))
         .collect();
     let actionable: Vec<_> = file
@@ -1607,7 +1622,7 @@ pub fn render_sarif(file: &FindingsFile, meta: &ReportMeta) -> String {
         "version": "2.1.0",
         "runs": [{
             "tool": { "driver": { "name": "omgs", "informationUri": "https://github.com/OpenAdminOS/oh-my-god-security", "version": env!("CARGO_PKG_VERSION"), "rules": rules } },
-            "invocations": [{"executionSuccessful": state.is_none(), "toolExecutionNotifications": notifications}],
+            "invocations": [{"executionSuccessful": notifications.is_empty(), "toolExecutionNotifications": notifications}],
             "results": results
         }]
     })).unwrap())

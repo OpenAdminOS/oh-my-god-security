@@ -42,6 +42,10 @@ verifier for a schema-valid findings.json under SKILL_DIR/schemas/findings.schem
 a new evaluation. New leads return to a fresh hunter as candidates under
 SKILL_DIR/schemas/candidates.schema.json. Never directly invent a finding.
 
+State every evidence limit plainly in `gaps`, including untested behavior. These disclosures
+remain visible on a pass. Keep unfinished work in decisions, `required_changes` and `leads`
+even if you also describe it in prose. Submit a completed evaluation even for zero findings.
+
 ## Excluded file accountability
 
 Check every `tests:excluded`, `docs:excluded`, `data:excluded`, `assets:excluded` and

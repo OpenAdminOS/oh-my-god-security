@@ -228,6 +228,11 @@ function dashboard() {
   content.append(el('h1', title))
   if (findingsError) content.append(note(findingsError))
   if (tools_run.length) content.append(note('Scanners run: ' + tools_run.join(', ')))
+  if (report.disclosedLimits?.length) {
+    const limits = disclosure('Disclosed limits', report.disclosedLimits)
+    limits.open = true
+    content.append(limits)
+  }
   if (reasons.length) {
     const first = reasons[0].replace(/^One /, 'one ').replace(/\.$/, '')
     const details = disclosure('Open items', reasons)

@@ -869,12 +869,43 @@ fn trufflehog_hits(output: &str, target: &Path) -> Result<Vec<SensorHit>, ()> {
     )
 }
 
+fn ledger_gap(gap: &str) -> bool {
+    gap.contains("input entries/subtrees skipped") || gap.starts_with(PARTIAL_SEMGREP)
+}
+
+/// Inventory omissions are reconciled via their seeded units. Other scan
+/// failures have no disposition in the ledger and require fresh evidence.
+pub(crate) fn unresolved_gaps(report: &SensorsReport) -> Vec<String> {
+    let mut gaps = Vec::new();
+    let mut manifest_tool = None;
+    for gap in &report.gaps {
+        let (tool, detail) = gap.split_once(": ").unwrap_or(("", gap));
+        // A bounded input manifest follows its summary in scanner output.
+        if manifest_tool == Some(tool) && detail.starts_with("input skip: ") {
+            continue;
+        }
+        manifest_tool = gap
+            .contains("input entries/subtrees skipped")
+            .then_some(tool);
+        if !ledger_gap(gap) {
+            gaps.push(format!("Unresolved sensor gap: {gap}"));
+        }
+    }
+    for tool in &report.tools_unavailable {
+        gaps.push(format!("Sensor unavailable: {tool}"));
+    }
+    gaps
+}
+
 /// Every code hit has its own candidate unit so one resolution cannot hide
 /// another hit from the same tool. Excluded classes retain their group review.
 pub fn seed_units(report: &SensorsReport, ledger: &mut crate::ledger::Ledger) {
-    for (i, gap) in report.gaps.iter().enumerate().filter(|(_, gap)| {
-        gap.contains("input entries/subtrees skipped") || gap.starts_with(PARTIAL_SEMGREP)
-    }) {
+    for (i, gap) in report
+        .gaps
+        .iter()
+        .enumerate()
+        .filter(|(_, gap)| ledger_gap(gap))
+    {
         let id = if gap.starts_with(PARTIAL_SEMGREP) {
             format!(
                 "inventory:sensor-partial:semgrep:{}",
@@ -1132,6 +1163,34 @@ mod offline_tests {
                 .is_empty());
             doc["results"][0][key] = old;
         }
+    }
+
+    #[test]
+    fn only_manifest_rows_bound_to_a_seeded_gap_are_reconciled_together() {
+        let report = SensorsReport {
+            tools_run: vec!["semgrep".into()],
+            tools_unavailable: vec!["other".into()],
+            hits: vec![],
+            gaps: vec![
+                "semgrep: 2 input entries/subtrees skipped".into(),
+                "semgrep: input skip: first".into(),
+                "semgrep: input skip: second".into(),
+                "other: input skip: unmatched".into(),
+                "semgrep: scan failed".into(),
+            ],
+        };
+        let mut ledger = crate::ledger::Ledger::default();
+        seed_units(&report, &mut ledger);
+        assert_eq!(ledger.units.len(), 1);
+        assert_eq!(ledger.units[0].status, "blocked");
+        assert_eq!(
+            unresolved_gaps(&report),
+            [
+                "Unresolved sensor gap: other: input skip: unmatched",
+                "Unresolved sensor gap: semgrep: scan failed",
+                "Sensor unavailable: other",
+            ]
+        );
     }
 
     #[test]

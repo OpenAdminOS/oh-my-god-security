@@ -264,6 +264,7 @@ pub fn load(job: &Job, r: &Request) -> Result<Value> {
         }
         job.check()?;
         let mut data = json!({
+            "disclosedLimits":v.meta.disclosed_limits,
             "state":v.state,"reasons":reasons,"counts":counts,"confirmed":v.confirmed,
             "needs":v.needs_validation,"rejected":v.rejected,"reviewed":reviewed,
             "findingsError":findings_error,"scan":scan,

@@ -17,6 +17,7 @@ fn boolean_option(name: &str) -> bool {
         "--install-skills",
         "--replace",
         "--verify-mxc",
+        "--require-no-limits",
         "--no-sensors",
         "--require-contract",
         "--screenshots",
@@ -165,7 +166,7 @@ fn validate_options(cmd: &str, args: &[String]) -> Result<bool, String> {
             ("--ledger --unit --status --evidence --note --mapping --attempt-ref --blocker-ref", true)
         }
         "gate" => ("--target --base --head --run", false),
-        "critic" => ("--run", false),
+        "critic" => ("--run --require-no-limits", false),
         "budget" => ("--run --charge-calls", false),
         "status" => (
             "--run --stage --state --label --parent --detail --counter --log --accounting",
@@ -644,7 +645,7 @@ fn cmd_validate_locked(args: &[String]) -> Result<(), String> {
         omgs::out::line(&format!(
             "valid: {} finding(s); review {}",
             view.findings.findings.len(),
-            omgs::platform::escape_controls(view.state.as_deref().unwrap_or("complete"))
+            omgs::platform::escape_controls(view.state_label())
         ));
         for gap in &view.attempt_gaps {
             omgs::out::line(&format!(
@@ -2213,6 +2214,7 @@ fn cmd_report(args: &[String]) -> Result<(), String> {
                 execution_contract: omgs::contract::describe(&saved)?,
                 artifact_base: String::new(),
                 review_limits: Vec::new(),
+                disclosed_limits: Vec::new(),
                 timeline: Vec::new(),
                 coverage: Vec::new(),
                 sensors: None,
@@ -3663,8 +3665,22 @@ fn cmd_critic(args: &[String]) -> Result<(), String> {
     let run = flag(args, "--run").ok_or("critic requires --run <run-dir>")?;
     omgs::runmeta::with_lock(Path::new(&run), || {
         let report = omgs::critic::critique_run_locked(Path::new(&run))?;
+        for limit in &report.disclosed_limits {
+            omgs::out::line(&format!(
+                "disclosed limit: {}",
+                omgs::platform::escape_controls(limit)
+            ));
+        }
         for gap in &report.gaps {
             omgs::out::err(&format!("gap: {}", omgs::platform::escape_controls(gap)));
+        }
+        if has(args, "--require-no-limits") && !report.disclosed_limits.is_empty() {
+            omgs::out::err(&format!(
+                "critic: --require-no-limits failed ({} gap(s), {} disclosed limit(s))",
+                report.gaps.len(),
+                report.disclosed_limits.len()
+            ));
+            return Err("__EXIT1__".into());
         }
         omgs::out::line(&format!("critic: {}", report.summary()));
         if report.passed() {
@@ -4172,10 +4188,7 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
             &logs,
         )?;
         writes.commit()?;
-        Ok((
-            view.state.unwrap_or_else(|| "complete".into()),
-            view.accounting,
-        ))
+        Ok((view.state_label().to_owned(), view.accounting))
     })?;
     let mut output = vec![format!(
         "{}: {state}; review {}",

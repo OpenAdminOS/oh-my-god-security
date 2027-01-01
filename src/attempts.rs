@@ -429,12 +429,8 @@ pub fn ledger_gaps(run: &Path, ledger: &crate::ledger::Ledger) -> Result<Vec<Str
     for unit in &ledger.units {
         let attempt = unit.extra.get("attempt_ref");
         let blocker = unit.extra.get("blocker_ref");
-        if unit.status == "blocked" && attempt.is_none() && blocker.is_none() {
-            gaps.push(format!(
-                "unit {}: blocked disposition needs attempt_ref or blocker_ref",
-                unit.id
-            ));
-        }
+        // Ledger validation requires a reason. Only supplied references
+        // need reconciliation, including on units blocked by missing facts.
         if let Some(value) = attempt {
             let current = value.as_str().and_then(|id| attempts.get(id));
             if current.is_none_or(|a| a.state == "complete" || a.replacement.is_some()) {

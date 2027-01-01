@@ -721,26 +721,25 @@ fn critic_reports_each_gap_class() {
     ));
 }
 
-// The report's critic line is the same gap list `omgs critic` prints:
-// reconciliation gaps plus review limits, so a clean reconciliation with
-// open evaluator or architecture limits never reads as a pass.
+// A genuine blocker stays separate even when its text looks like a disclosure.
 #[test]
 fn report_critic_line_includes_review_limits() {
     let (ledger, cands, findings) = complete_run();
     let meta = ReportMeta {
         critic: Some(critique(&ledger, 1, &cands, &findings)),
-        review_limits: vec![
-            "Evaluator gap: transport not tested".into(),
-            "architecture unexamined: external IdP".into(),
-        ],
+        review_limits: vec!["Evaluator gap: transport not tested".into()],
+        disclosed_limits: vec!["architecture unexamined: external IdP".into()],
         ..ReportMeta::default()
     };
     let md = render_markdown(&findings, &meta);
     assert!(!md.contains("Coverage critic: pass"), "{md}");
-    assert!(md.contains("Coverage critic: 2 gap(s)"), "{md}");
+    assert!(
+        md.contains("Coverage critic: 1 gap(s), 1 disclosed limit"),
+        "{md}"
+    );
     assert!(md.contains("- Evaluator gap: transport not tested"), "{md}");
     let html = render_html(&findings, &meta);
-    assert!(html.contains("Coverage critic: 2 gap(s)"));
+    assert!(html.contains("Coverage critic: 1 gap(s), 1 disclosed limit"));
     assert!(html.contains("architecture unexamined: external IdP"));
 }
 
@@ -896,6 +895,28 @@ fn cli_ledger_and_critic_end_to_end() {
         md.contains("verifier blue-1"),
         "verifier comes from the records"
     );
+    let mut evaluation: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("evaluation.json")).unwrap()).unwrap();
+    evaluation["gaps"] = serde_json::json!([format!("{fp} and route:x were sampled")]);
+    for scenario in ["missing", "overturn", "changes", "stale", "non-independent"] {
+        let mut e = evaluation.clone();
+        let decision = &mut e["decisions"][0];
+        match scenario {
+            "missing" => e["decisions"] = serde_json::json!([]),
+            "overturn" => {
+                decision.as_object_mut().unwrap().remove("upheld");
+                decision["decision"] = "overturn".into();
+                decision["required_changes"] = serde_json::json!(["recheck"]);
+            }
+            "changes" => decision["required_changes"] = serde_json::json!(["recheck"]),
+            "stale" => decision["upheld"]["verdict"] = "needs_validation".into(),
+            _ => e["evaluator"] = "blue-1".into(),
+        }
+        w("evaluation.json", e.to_string());
+        let out = omgs(&["critic", "--run", run]);
+        assert_eq!(out.status.code(), Some(1), "{scenario}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains(fp));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

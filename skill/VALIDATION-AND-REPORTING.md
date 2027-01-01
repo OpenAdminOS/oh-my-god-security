@@ -182,7 +182,7 @@ reference; do not auto-apply a fix.
 
 Use `omgs fingerprint` after any identity correction, then `omgs validate --findings
 <run-dir>/findings.json` over the final records. Then run `omgs critic --run <run-dir>`: it
-reconciles the ledger, every `candidates*.json`, and `findings.json`, and exits 1 on any gap (a unit
+checks the ledger, `candidates*.json` and `findings.json`. Exit 1 means unfinished work (a unit
 still `planned` or `candidate`, a `covered` unit without evidence, a candidate no finding accounts
 for, a finding whose verifier hunted one of its candidates, a finding no unit cites as evidence).
 Close each gap in the ledger with `omgs ledger set` (evidence or a note) or by verifying the missing
@@ -218,6 +218,12 @@ brief. This does not rewrite the retained findings file or complete the attempt.
 The critic requires every finalized record to have an uphold decision with no outstanding changes;
 every upheld proof needs an attested reproduced replay named as an exact `proofs/N.json` evidence
 entry. Evaluator `gaps` describe evidence limits and are reported even when decisions are upheld.
+Architecture `unexamined` and evaluator `gaps` appear in full as disclosed limits. State them
+plainly. Exit 0 includes completion with disclosed limits. Exit 2 indicates invalid input or
+unreadable artifacts. A missing evaluation fails even with no findings. A blocked unit requires
+a reason, with optional references checked when supplied. It remains unfinished.
+Reconcile sensor hits and bounded omissions through their ledger units. Other scanner gaps
+require fresh scan evidence. Keep them visible and deliver a partial report if still unresolved.
 Structured `leads` contain `unit_id` and `reason`; each must have a ledger disposition. An in-scope
 lead returns through a fresh hunter and verifier. If budget or a provider block prevents that,
 record a deferred or blocked unit with the exact reason and report the gap. It cannot be silently

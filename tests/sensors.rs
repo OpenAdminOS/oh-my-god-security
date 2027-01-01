@@ -297,6 +297,11 @@ fn offline_tools_feed_redacted_artifacts_reports_and_critic() {
             omgs::attempts::append(&run, serde_json::from_value(event).unwrap()).unwrap();
         }
     }
+    let source = read(&run.join("run-metadata.json"))["source_ref"].clone();
+    write_private_fixture(
+        run.join("evaluation.json"),
+        json!({"evaluator":"evaluator","attempt":"evaluator","source_ref":source,"decisions":[],"gaps":[]}).to_string(),
+    ).unwrap();
     // Preserve all broad parent classes when closing the inventory fixture.
     let mapped_classes: std::collections::BTreeSet<_> = units
         .iter()
