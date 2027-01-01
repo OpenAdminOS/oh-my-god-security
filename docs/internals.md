@@ -368,7 +368,9 @@ supported OS. Offline flags do not substitute for this enforcement.
   `osv-scanner.toml` overrides and `.gitignore` cannot suppress results. Set
   `OMGS_OSV_DB` to an existing cache root with
   `osv-scalibr/<ecosystem>/all.zip` or `osv-scanner/<ecosystem>/all.zip`; the default is `<OMGS data dir>/osv-db`.
-  Missing or corrupt databases remain gaps. No dependency resolution, target
+  Missing or corrupt databases remain gaps. Exit 128 records OSV-Scanner in
+  `tools_run` with a coverage gap because it found no supported package sources
+  and checked no dependencies. No dependency resolution, target
   builds, tests or package scripts are requested.
 
 OSV database downloads remain a separate explicit network opt-in. The download

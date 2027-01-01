@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Report OSV-Scanner exit 128 as a coverage gap when no package sources are found.
 - Classify remediation provider errors, record refusals as unfinished work and
   retry rate limits and outages once after three seconds if time and budget allow.
 - Recognize offline databases downloaded by current and older OSV-Scanner releases.
