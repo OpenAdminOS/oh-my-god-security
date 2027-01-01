@@ -924,7 +924,10 @@ fn hostile_filenames_are_escaped_in_artifacts_ledger_cli_and_reports() {
         String::from_utf8_lossy(&out.stderr)
     );
     let markdown = std::fs::read_to_string(run.join("REPORT.md")).unwrap();
-    let section = markdown.split("## Sensor hits and gaps").nth(1).unwrap();
+    let section = markdown
+        .split("## Sensor hits and input manifest")
+        .nth(1)
+        .unwrap();
     assert!(!section.contains(['\r', '\x1b']));
     assert!(section
         .lines()

@@ -258,6 +258,20 @@ impl View {
             tolerant,
             &mut unreadable,
         )?;
+        let stored_sensors = if sensors.is_none() {
+            read(
+                crate::sensors::read_report(run),
+                "sensor artifacts",
+                tolerant,
+                &mut unreadable,
+            )?
+        } else {
+            None
+        };
+        let sensors = sensors.or(stored_sensors.as_ref());
+        let scanner_limits = sensors
+            .map(|s| crate::sensors::scanner_limits(s, ledger.as_ref()))
+            .unwrap_or_default();
         if let Some(ledger) = ledger {
             coverage_reasons.extend(
                 ledger
@@ -319,9 +333,11 @@ impl View {
             }
         }
         meta.review_limits.extend(unreadable);
-        if let Some(critic) = &meta.critic {
+        if let Some(critic) = &mut meta.critic {
+            critic.strict_limit_count = meta.disclosed_limits.len();
             meta.review_limits.extend(critic.gaps.clone());
         }
+        meta.disclosed_limits.extend(scanner_limits);
         let mut seen = std::collections::BTreeSet::new();
         meta.review_limits.retain(|gap| seen.insert(gap.clone()));
         let state = completion_state(&findings, &meta);
@@ -410,7 +426,9 @@ impl View {
     /// Keep evidence-sensitive consumers conservative even on finished runs.
     pub fn evidence_warning(&self) -> Option<String> {
         self.state.clone().or_else(|| {
-            (!self.meta.disclosed_limits.is_empty()).then(|| self.meta.complete_label().into())
+            self.meta
+                .has_strict_limits()
+                .then(|| self.meta.complete_label().into())
         })
     }
 

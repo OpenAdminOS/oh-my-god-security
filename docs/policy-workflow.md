@@ -65,6 +65,9 @@ jobs:
             --base "$BASE_SHA" --head "$HEAD_SHA" --run "$OMGS_RUN"
 ```
 
+The example uses `--require-no-limits` to reject evaluator gaps and architecture omissions.
+Optional scanner limits are printed in both modes. Unfinished ledger work always fails.
+
 Do not add `continue-on-error` for advisory. Advisory is selected by valid base
 policy and always exits 0, printing test failures and infrastructure errors.
 Invalid base policy cannot establish advisory mode and returns 3. In gate mode,

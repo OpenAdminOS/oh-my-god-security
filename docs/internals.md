@@ -731,18 +731,24 @@ intent remains unresolved. Zero sensor hits never establish safety. Gitleaks inc
 Functions URL-key rule; unknown formats can still be missed and no live credential is tested.
 ### Completion and evidence limits
 
-The critic reads evaluator `gaps` and architecture `unexamined` as ordered disclosures on every
-load, including older runs. The handoff stores them in `disclosed_limits` when present. No text
-matching or new classification flag is needed. Every record still needs a current independent
-verdict and every lead and ledger unit must be accounted for. A blocked unit needs a reason.
-Supplied attempt and blocker references must be valid. Missing evaluations fail even for empty
-reviews. Pending validation, deferred work, sensor gaps and contract failures remain unfinished.
+The critic lists evaluator `gaps`, architecture `unexamined` and optional scanner limits in
+`disclosed_limits` on the handoff. Unavailable tools with a recorded reason count once.
+Skipped input manifests belong to their inventory unit. Partial Semgrep results and partial
+dependency coverage with seeded units require review. Close each unit with evidence or an
+explicit scope disposition. Other scanner gaps are informational in both modes.
+
+Every finalized record needs a current independent verdict. Empty reviews still require
+completed verifier and evaluator attempts. They can omit `evaluation.json`. Supplied evaluations
+and attempt or blocker references must be valid. A blocked unit needs a reason.
+Pending validation, deferred work, unresolved leads and contract failures remain unfinished.
 
 A finished review can have `run_status: complete` and `review_complete: true` while its
 `review_state` says `complete with disclosed limits`. Neither flag authorizes merging.
-The default critic exits 0 for this state. Use `--require-no-limits` in strict CI to retain exit 1.
+The default critic exits 0 for this state. The additional check under `--require-no-limits`
+fails only on evaluator gaps and architecture omissions.
 Gate policy and registered tests are independent of this status. Gate advisories retain each
-limit. SARIF execution success and benchmark evidence checks still require no disclosures.
+limit. SARIF execution success and benchmark evidence checks still require no evaluator or
+architecture limits. Optional scanner limits remain warnings.
 
 ## Routing without configuration
 

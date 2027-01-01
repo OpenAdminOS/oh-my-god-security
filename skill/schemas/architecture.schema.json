@@ -133,7 +133,7 @@
     },
     "unexamined": {
       "type": "array",
-      "description": "State unmapped or unreviewed areas plainly. These disclosures do not fail the critic or close ledger units.",
+      "description": "State unmapped or unreviewed areas plainly. These disclosures fail only under --require-no-limits and never close ledger units.",
       "items": { "type": "string" }
     },
     "notes": { "type": "string" }

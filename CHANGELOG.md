@@ -3,8 +3,9 @@
 ## Unreleased
 
 - Separate disclosed evidence limits from unfinished reviews. The critic, reports and handoff
-  retain evaluator and architecture disclosures. Use `critic --require-no-limits` in strict
-  merge checks. Unresolved scanner gaps block completion even without a hit.
+  retain evaluator, architecture and optional scanner limits. Only evaluator gaps and
+  architecture omissions fail the additional check under `critic --require-no-limits`.
+  Scanner hits and omissions with ledger units still require dispositions.
   Blocked units still fail with a reason alone, without requiring a reference.
 
 - Keep Semgrep hits when strict mode reports only target parse warnings.

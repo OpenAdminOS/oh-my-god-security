@@ -202,9 +202,10 @@ function dashboard() {
     tools_unavailable = [],
     gaps = [],
   } = report
-  const reasons = [
-    ...new Set([...tools_unavailable.map((t) => t + ' did not run.'), ...gaps, ...report.reasons]),
-  ]
+  // Older exports have no classified disclosures.
+  const reasons = report.disclosedLimits
+    ? report.reasons
+    : [...new Set([...tools_unavailable.map((t) => t + ' did not run.'), ...gaps, ...report.reasons])]
   const content = box('content')
   main.replaceChildren(content)
   const title = findingsError

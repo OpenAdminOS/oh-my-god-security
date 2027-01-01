@@ -64,6 +64,8 @@ pub struct SourcedCandidate {
 pub struct CriticReport {
     pub gaps: Vec<String>,
     pub disclosed_limits: Vec<String>,
+    /// Evaluator and architecture disclosures subject to --require-no-limits.
+    pub strict_limit_count: usize,
     pub units: usize,
     pub candidates: usize,
     pub findings: usize,
@@ -285,6 +287,7 @@ pub fn critique(
     CriticReport {
         gaps,
         disclosed_limits: vec![],
+        strict_limit_count: 0,
         units: ledger.units.len(),
         candidates: candidates.len(),
         findings: findings.findings.len(),
@@ -325,13 +328,7 @@ fn published_report(view: crate::review::View) -> Result<CriticReport, String> {
     // Preserve distinct diagnostics without counting the same failure again
     // through the summary. A passing reconciliation still cannot certify an
     // unfinished review, including deferred coverage and reopened stages.
-    if report.passed()
-        || view
-            .meta
-            .coverage
-            .iter()
-            .any(|s| s.starts_with("blocked:") || s.starts_with("deferred:"))
-    {
+    if report.passed() {
         if let Some(state) = view.state {
             report.gaps.push(state);
         }
@@ -438,17 +435,10 @@ fn critique_dir_inner(
             report.gaps.push(format!("{role} completion not recorded"));
         }
     }
-    let sensors = match sensors {
-        Some(report) => Some(report.clone()),
-        None => crate::sensors::read_report(dir)?,
-    };
     if let Some(sensors) = sensors {
         report
             .gaps
-            .extend(crate::sensors::unresolved_gaps(&sensors));
-        report
-            .gaps
-            .extend(crate::sensors::reconcile(&sensors, &ledger));
+            .extend(crate::sensors::reconcile(sensors, &ledger));
     }
     if let Some(evaluation) = crate::adjudication::load(dir)? {
         for decision in &evaluation.decisions {

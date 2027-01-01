@@ -220,10 +220,11 @@ every upheld proof needs an attested reproduced replay named as an exact `proofs
 entry. Evaluator `gaps` describe evidence limits and are reported even when decisions are upheld.
 Architecture `unexamined` and evaluator `gaps` appear in full as disclosed limits. State them
 plainly. Exit 0 includes completion with disclosed limits. Exit 2 indicates invalid input or
-unreadable artifacts. A missing evaluation fails even with no findings. A blocked unit requires
-a reason, with optional references checked when supplied. It remains unfinished.
-Reconcile sensor hits and bounded omissions through their ledger units. Other scanner gaps
-require fresh scan evidence. Keep them visible and deliver a partial report if still unresolved.
+unreadable artifacts. Empty reviews require completed verifier and evaluator attempts but can
+omit `evaluation.json`. A blocked unit requires a reason and remains unfinished. Supplied
+references are checked. Reconcile scanner hits, skipped inputs and seeded partial results
+through their ledger units. Unavailable scanners and other scanner gaps are disclosed in both
+modes. Only evaluator gaps and architecture omissions also fail under `--require-no-limits`.
 Structured `leads` contain `unit_id` and `reason`; each must have a ledger disposition. An in-scope
 lead returns through a fresh hunter and verifier. If budget or a provider block prevents that,
 record a deferred or blocked unit with the exact reason and report the gap. It cannot be silently

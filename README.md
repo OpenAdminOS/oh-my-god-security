@@ -511,11 +511,14 @@ evidence stay the same. See [persona and accounting details](docs/internals.md#p
 for defaults, inventory accountability, usage reporting and shared fix budgets.
 Unidentified standalone legacy runs remain chargeable, but cannot start a linked fix family.
 
-### Storage migration
+### Critic limits
 
 `omgs critic --run DIR` can pass with disclosed limits. Read them in REPORT.md, REPORT.html
-or HANDOFF.md. They describe what could not be examined. For merge workflows that require
-no limits, use `omgs critic --run DIR --require-no-limits` before `omgs gate`.
+or HANDOFF.md. Use `omgs critic --run DIR --require-no-limits` before `omgs gate` to fail on
+evaluator gaps and architecture omissions. Both modes disclose unavailable scanners and scanner
+gaps without ledger units. Scanner hits and seeded omissions still require review.
+
+### Storage migration
 
 Upgrade existing runs with care: older runs with automatic vendor exclusions now fail the critic. Re-review those exclusions and explicitly resolve them with review evidence and a reason, or start a fresh run. Never prepend `reviewed, not security relevant:` automatically to a legacy note.
 

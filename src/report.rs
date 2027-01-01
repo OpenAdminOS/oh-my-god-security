@@ -303,13 +303,19 @@ fn critic_gaps(file: &FindingsFile, meta: &ReportMeta) -> Option<Vec<String>> {
             gaps.push(limit.clone());
         }
     }
-    if gaps.is_empty() || coverage_counts(meta) != (0, 0) {
+    if gaps.is_empty() {
         gaps.extend(review_state(file, meta));
     }
     Some(gaps)
 }
 
 impl ReportMeta {
+    pub(crate) fn has_strict_limits(&self) -> bool {
+        self.critic
+            .as_ref()
+            .is_some_and(|c| c.strict_limit_count > 0)
+    }
+
     pub fn complete_label(&self) -> &'static str {
         if self.disclosed_limits.is_empty() {
             "complete"
@@ -1622,7 +1628,7 @@ pub fn render_sarif(file: &FindingsFile, meta: &ReportMeta) -> String {
         "version": "2.1.0",
         "runs": [{
             "tool": { "driver": { "name": "omgs", "informationUri": "https://github.com/OpenAdminOS/oh-my-god-security", "version": env!("CARGO_PKG_VERSION"), "rules": rules } },
-            "invocations": [{"executionSuccessful": notifications.is_empty(), "toolExecutionNotifications": notifications}],
+            "invocations": [{"executionSuccessful": state.is_none() && !meta.has_strict_limits(), "toolExecutionNotifications": notifications}],
             "results": results
         }]
     })).unwrap())
@@ -1683,7 +1689,7 @@ pub fn sensor_section(report: Option<&crate::sensors::SensorsReport>, html: bool
             "semgrep" if report.semgrep_partial() => "partial results from locally supplied static rules; some input or results could not be verified",
             "semgrep" => "locally supplied static rules; misses semantics and languages not covered by those rules, runtime state and external controls",
             "trufflehog" => "offline secret detectors with verification disabled; no live credential validation and no guarantee for unknown secret shapes",
-            "osv-scanner" if report.gaps.iter().any(|g| g.starts_with("osv-scanner:") && g.ends_with("no dependencies checked")) => "no dependencies checked",
+            "osv-scanner" if report.gaps.iter().any(|g| g.starts_with("osv-scanner:") && g.ends_with("no dependencies checked")) => continue,
             "osv-scanner" => "lockfile packages against the local offline advisory database; stale or missing advisories, unlisted dependencies and application logic are outside coverage",
             _ => "coverage not recorded; no inference of safety is supported",
         };
@@ -1707,27 +1713,19 @@ pub fn sensor_section(report: Option<&crate::sensors::SensorsReport>, html: bool
             hit.fingerprint
         ));
     }
-    for tool in &report.tools_unavailable {
-        if !report
-            .gaps
-            .iter()
-            .any(|g| g.starts_with(&format!("{tool}:")))
-        {
-            lines.push(format!("{tool}: not present or unavailable"));
+    // The publication view already lists scanner limits and inventory units.
+    // Keep individual skipped paths available alongside the scanner hits.
+    for (gap, manifest) in crate::sensors::gap_rows(report) {
+        if manifest {
+            lines.push(gap.to_owned());
         }
     }
-    for gap in &report.gaps {
-        lines.push(format!("Gap: {gap}"));
-    }
-    if lines.is_empty() {
-        lines.push("No sensor hits or gaps recorded.".into());
-    }
     if html {
-        format!("<section class=\"wrap\" id=\"sensor-hits\"><h2>Sensor hits and gaps</h2><p>Scanner leads require review.</p><ul>{}</ul></section>",
+        format!("<section class=\"wrap\" id=\"sensor-hits\"><h2>Sensor hits and input manifest</h2><p>Scanner leads require review.</p><ul>{}</ul></section>",
             lines.iter().map(|l| format!("<li>{}</li>", html_escape(l))).collect::<String>())
     } else {
         format!(
-            "\n## Sensor hits and gaps\n\nScanner leads require review.\n\n{}\n",
+            "\n## Sensor hits and input manifest\n\nScanner leads require review.\n\n{}\n",
             lines
                 .iter()
                 .map(|l| {

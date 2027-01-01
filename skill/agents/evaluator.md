@@ -44,7 +44,7 @@ SKILL_DIR/schemas/candidates.schema.json. Never directly invent a finding.
 
 State every evidence limit plainly in `gaps`, including untested behavior. These disclosures
 remain visible on a pass. Keep unfinished work in decisions, `required_changes` and `leads`
-even if you also describe it in prose. Submit a completed evaluation even for zero findings.
+even if you also describe it in prose.
 
 ## Excluded file accountability
 

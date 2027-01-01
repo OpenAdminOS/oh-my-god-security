@@ -2250,9 +2250,9 @@ fn cmd_report(args: &[String]) -> Result<(), String> {
                 .transpose()?
                 .flatten();
             meta.sensors = sensors.as_ref().map(|rep| format!(
-                "{} run, {} hit(s), {} vendored, {} gap(s){}; pattern matches only, never a clean bill of health",
+                "{} run, {} hit(s), {} vendored{}; pattern matches only, never a clean bill of health",
                 if rep.tools_run.is_empty() { "no tools".into() } else { rep.tools_run.join(", ") },
-                rep.hits.len(), rep.hits.iter().filter(|h| h.vendored).count(), rep.gaps.len(),
+                rep.hits.len(), rep.hits.iter().filter(|h| h.vendored).count(),
                 if rep.semgrep_partial() { ", partial Semgrep results" } else { "" }
             ));
             let evidence = omgs::adjudication::report_lines_view(run, &view)?;
@@ -3674,11 +3674,12 @@ fn cmd_critic(args: &[String]) -> Result<(), String> {
         for gap in &report.gaps {
             omgs::out::err(&format!("gap: {}", omgs::platform::escape_controls(gap)));
         }
-        if has(args, "--require-no-limits") && !report.disclosed_limits.is_empty() {
+        if has(args, "--require-no-limits") && report.strict_limit_count > 0 {
             omgs::out::err(&format!(
-                "critic: --require-no-limits failed ({} gap(s), {} disclosed limit(s))",
+                "critic: --require-no-limits failed ({} gap(s), {} disclosed limit(s), {} evaluator or architecture limit(s))",
                 report.gaps.len(),
-                report.disclosed_limits.len()
+                report.disclosed_limits.len(),
+                report.strict_limit_count
             ));
             return Err("__EXIT1__".into());
         }

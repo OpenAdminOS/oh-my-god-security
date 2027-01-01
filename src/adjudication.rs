@@ -283,6 +283,9 @@ pub(crate) fn check_with_limits(
     findings: &FindingsFile,
 ) -> Result<(Vec<String>, Vec<String>), String> {
     let Some(e) = load(run)? else {
+        if findings.findings.is_empty() {
+            return Ok(Default::default());
+        }
         return Ok((
             vec![
                 "evaluation.json missing; finalized records require independent adjudication"

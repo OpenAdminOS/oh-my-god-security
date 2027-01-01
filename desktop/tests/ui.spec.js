@@ -262,10 +262,15 @@ test('unreviewed and empty reports', async ({ page }) => {
 })
 test('disclosures are visible as text separately from open work', async ({ page }) => {
   await page.evaluate(() =>
-    Object.assign(report, { reasons: [], state: null, disclosedLimits: ['Boundary <img> omitted'] }),
+    Object.assign(report, {
+      reviewed: true, reasons: [], state: null, tools_unavailable: ['tool'],
+      gaps: ['tool: missing'], disclosedLimits: ['Boundary <img> omitted', 'Scanner unavailable: tool: missing'],
+    }),
   )
   await load(page)
   await expect(page.getByText('Boundary <img> omitted')).toBeVisible()
+  await expect(page.getByText(/tool: missing/)).toHaveCount(1)
+  await expect(page.getByText(/Scanner unavailable: tool/)).toBeVisible()
   await expect(page.locator('img')).toHaveCount(0)
   await expect(page.getByText(/Review incomplete/)).toHaveCount(0)
 })

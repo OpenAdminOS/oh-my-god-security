@@ -873,28 +873,63 @@ fn ledger_gap(gap: &str) -> bool {
     gap.contains("input entries/subtrees skipped") || gap.starts_with(PARTIAL_SEMGREP)
 }
 
-/// Inventory omissions are reconciled via their seeded units. Other scan
-/// failures have no disposition in the ledger and require fresh evidence.
-pub(crate) fn unresolved_gaps(report: &SensorsReport) -> Vec<String> {
-    let mut gaps = Vec::new();
+/// Only consecutive manifest rows for the same scanner belong to a seeded
+/// omission. Unmatched rows must remain visible as standalone limits.
+pub(crate) fn gap_rows(report: &SensorsReport) -> impl Iterator<Item = (&str, bool)> {
     let mut manifest_tool = None;
-    for gap in &report.gaps {
+    report.gaps.iter().map(move |gap| {
         let (tool, detail) = gap.split_once(": ").unwrap_or(("", gap));
-        // A bounded input manifest follows its summary in scanner output.
-        if manifest_tool == Some(tool) && detail.starts_with("input skip: ") {
+        let manifest = manifest_tool == Some(tool) && detail.starts_with("input skip: ");
+        if !manifest {
+            manifest_tool = gap
+                .contains("input entries/subtrees skipped")
+                .then_some(tool);
+        }
+        (gap.as_str(), manifest)
+    })
+}
+
+pub(crate) fn scanner_limits(
+    report: &SensorsReport,
+    ledger: Option<&crate::ledger::Ledger>,
+) -> Vec<String> {
+    let mut limits = Vec::new();
+    let mut unavailable: std::collections::BTreeSet<_> = report
+        .tools_unavailable
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for (gap, manifest) in gap_rows(report) {
+        if manifest {
             continue;
         }
-        manifest_tool = gap
-            .contains("input entries/subtrees skipped")
-            .then_some(tool);
-        if !ledger_gap(gap) {
-            gaps.push(format!("Unresolved sensor gap: {gap}"));
+        let tool = gap.split_once(": ").map_or("", |(tool, _)| tool);
+        // Runs from versions that seed partial dependency coverage already
+        // account for this omission in the ledger, even after its note changes.
+        if ledger_gap(gap)
+            || (gap.starts_with("osv-scanner: partial dependency coverage")
+                && ledger.is_some_and(|l| {
+                    let id = format!(
+                        "inventory:sensor-partial:osv-scanner:{}",
+                        crate::sha256::digest(gap.as_bytes())
+                    );
+                    l.units.iter().any(|u| u.id == id)
+                }))
+        {
+            continue;
+        }
+        if unavailable.remove(tool) {
+            limits.push(format!("Scanner unavailable: {gap}"));
+        } else {
+            limits.push(format!("Scanner limit: {gap}"));
         }
     }
     for tool in &report.tools_unavailable {
-        gaps.push(format!("Sensor unavailable: {tool}"));
+        if unavailable.remove(tool.as_str()) {
+            limits.push(format!("Scanner unavailable: {tool}"));
+        }
     }
-    gaps
+    limits
 }
 
 /// Every code hit has its own candidate unit so one resolution cannot hide
@@ -1184,11 +1219,10 @@ mod offline_tests {
         assert_eq!(ledger.units.len(), 1);
         assert_eq!(ledger.units[0].status, "blocked");
         assert_eq!(
-            unresolved_gaps(&report),
+            scanner_limits(&report, Some(&ledger)),
             [
-                "Unresolved sensor gap: other: input skip: unmatched",
-                "Unresolved sensor gap: semgrep: scan failed",
-                "Sensor unavailable: other",
+                "Scanner unavailable: other: input skip: unmatched",
+                "Scanner limit: semgrep: scan failed",
             ]
         );
     }
