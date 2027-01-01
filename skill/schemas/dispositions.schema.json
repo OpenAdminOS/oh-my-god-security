@@ -33,6 +33,7 @@
             }
           },
           "note": {
+            "description": "Give the exact reason for blocked, deferred or out_of_scope work. References are optional. Blocked work remains unfinished.",
             "type": "string"
           },
           "attempt_ref": {
@@ -44,6 +45,10 @@
             "minLength": 1
           }
         },
+        "allOf": [{
+          "if": { "properties": { "disposition": { "enum": ["blocked", "deferred", "out_of_scope"] } } },
+          "then": { "properties": { "note": { "pattern": "\\S" } } }
+        }],
         "required": [
           "unit_id",
           "disposition",

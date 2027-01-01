@@ -116,6 +116,7 @@ fn html_report_escapes_target_content() {
             reroutes: vec![],
             artifact_base: String::new(),
             review_limits: vec![],
+            disclosed_limits: vec![],
             timeline: Vec::new(),
             accounting: Default::default(),
             persona: String::new(),
@@ -338,6 +339,7 @@ fn markdown_report_shows_rejected_and_pending_evidence() {
             reroutes: vec![],
             artifact_base: String::new(),
             review_limits: vec![],
+            disclosed_limits: vec![],
             timeline: Vec::new(),
             accounting: Default::default(),
             persona: String::new(),
@@ -368,6 +370,7 @@ fn meta() -> ReportMeta {
         reroutes: vec![],
         artifact_base: String::new(),
         review_limits: vec![],
+        disclosed_limits: vec![],
         timeline: Vec::new(),
         accounting: Default::default(),
         persona: String::new(),
@@ -500,6 +503,7 @@ fn html_escapes_hostile_strings_end_to_end() {
         reroutes: vec![],
         artifact_base: String::new(),
         review_limits: vec![],
+        disclosed_limits: vec![],
         timeline: Vec::new(),
         accounting: Default::default(),
         persona: String::new(),
@@ -678,6 +682,7 @@ fn report_shows_run_metadata_or_not_recorded() {
         reroutes: vec![],
         artifact_base: String::new(),
         review_limits: vec![],
+        disclosed_limits: vec![],
         timeline: Vec::new(),
         accounting: Default::default(),
         persona: String::new(),
@@ -695,6 +700,7 @@ fn report_shows_run_metadata_or_not_recorded() {
 fn semgrep_parser_keeps_only_metadata() {
     use omgs::sensors::{parse_semgrep, SensorsReport};
     let mut report = SensorsReport {
+        osv_extracted: Default::default(),
         tools_run: vec![],
         tools_unavailable: vec![],
         hits: vec![],

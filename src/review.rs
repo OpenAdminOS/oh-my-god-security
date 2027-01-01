@@ -278,6 +278,20 @@ impl View {
             tolerant,
             &mut unreadable,
         )?;
+        let stored_sensors = if sensors.is_none() {
+            read(
+                crate::sensors::read_report(run),
+                "sensor artifacts",
+                tolerant,
+                &mut unreadable,
+            )?
+        } else {
+            None
+        };
+        let sensors = sensors.or(stored_sensors.as_ref());
+        let scanner_limits = sensors
+            .map(crate::sensors::scanner_limits)
+            .unwrap_or_default();
         if let Some(ledger) = ledger {
             coverage_reasons.extend(
                 ledger
@@ -294,12 +308,13 @@ impl View {
                 &mut unreadable,
             )?;
         }
-        let adjudication_gaps = read(
-            crate::adjudication::check(run, &findings),
+        let (adjudication_gaps, limits) = read(
+            crate::adjudication::check_with_limits(run, &findings),
             "evaluation.json",
             tolerant,
             &mut unreadable,
         )?;
+        meta.disclosed_limits = limits;
         meta.review_limits.extend(
             adjudication_gaps
                 .iter()
@@ -325,7 +340,7 @@ impl View {
             &mut unreadable,
         )?;
         if let Some(architecture) = architecture {
-            meta.review_limits.extend(
+            meta.disclosed_limits.extend(
                 architecture
                     .unexamined
                     .into_iter()
@@ -338,9 +353,11 @@ impl View {
             }
         }
         meta.review_limits.extend(unreadable);
-        if let Some(critic) = &meta.critic {
+        if let Some(critic) = &mut meta.critic {
+            critic.strict_limit_count = meta.disclosed_limits.len();
             meta.review_limits.extend(critic.gaps.clone());
         }
+        meta.disclosed_limits.extend(scanner_limits);
         let mut seen = std::collections::BTreeSet::new();
         meta.review_limits.retain(|gap| seen.insert(gap.clone()));
         let state = completion_state(&findings, &meta);
@@ -376,7 +393,7 @@ impl View {
         progress["counters"]["confirmed"] = json!(confirmed);
         progress["counters"]["needs_validation"] = json!(needs_validation);
         progress["counters"]["rejected"] = json!(rejected);
-        progress["review_state"] = json!(state.as_deref().unwrap_or("complete"));
+        progress["review_state"] = json!(state.as_deref().unwrap_or(meta.complete_label()));
         progress["review_complete"] = json!(state.is_none());
         let accounting = crate::accounting::read(&saved)?;
         meta.accounting = accounting.clone();
@@ -430,10 +447,25 @@ impl View {
         self.state.is_none()
     }
 
+    pub fn state_label(&self) -> &str {
+        self.state.as_deref().unwrap_or(self.meta.complete_label())
+    }
+
+    /// Keep evidence-sensitive consumers conservative even on finished runs.
+    pub fn evidence_warning(&self) -> Option<String> {
+        self.state.clone().or_else(|| {
+            self.meta
+                .has_strict_limits()
+                .then(|| self.meta.complete_label().into())
+        })
+    }
+
     /// Carry the canonical completion inputs into a format renderer.
     pub fn apply(&self, meta: &mut ReportMeta) {
         meta.execution_contract
             .clone_from(&self.meta.execution_contract);
+        meta.disclosed_limits
+            .clone_from(&self.meta.disclosed_limits);
         meta.review_limits.clone_from(&self.meta.review_limits);
         meta.timeline = self.meta.timeline.clone();
         meta.coverage.clone_from(&self.meta.coverage);
@@ -475,6 +507,14 @@ pub(crate) fn completion_state(file: &FindingsFile, meta: &ReportMeta) -> Option
         .count();
     if blocked_units > 0 || deferred_units > 0 {
         let mut state = format!("Incomplete coverage: {blocked_units} blocked unit(s), {deferred_units} deferred unit(s). Verification and pending work still require review.");
+        let pending = file
+            .findings
+            .iter()
+            .filter(|f| f.verdict == Verdict::NeedsValidation)
+            .count();
+        if pending > 0 {
+            state.push_str(&format!(" {pending} finding(s) need validation."));
+        }
         for refusal in meta
             .review_limits
             .iter()

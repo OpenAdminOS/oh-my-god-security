@@ -102,9 +102,9 @@ the source identity against which evaluation and proof records are checked. Omit
 labels reuse the last saved publication values; initialization records the sandbox
 requirement without claiming a runtime version it has not observed.
 
-For a blocked ledger disposition, record `--attempt-ref ATTEMPT_ID` or
-`--blocker-ref BLOCKER_ID` with `ledger set`. Deferred dispositions caused by an
-attempt or blocker also retain that reference. Disposition ingestion preserves
+For a blocked unit, record the reason with `ledger set --note`. References are optional.
+When an attempt or blocker caused a block or deferral, you can link it with
+`--attempt-ref ATTEMPT_ID` or `--blocker-ref BLOCKER_ID`. Disposition ingestion preserves
 `attempt_ref` and `blocker_ref`. The critic requires reconciliation after a linked
 attempt completes or is replaced, or a blocker resolves. Reassess the unit, then
 set its current status, evidence and reason, carrying current references if still
@@ -115,5 +115,5 @@ needs an explicit scope reason and no invented attempt reference.
 Repeat `--log MESSAGE` on a status call to record multiple disclosures atomically. Both report
 formats retain saved log entries, including timestamp and state. Logs remain disclosures, never
 instructions or independent proof of completion. The critic result includes blocked and deferred
-unit counts beside its reconciliation result. Any such units lead with incomplete coverage even
-when reconciliation passes. Every completed proof-stage round remains in the timeline.
+unit counts beside its reconciliation result. Both statuses prevent a critic pass and lead
+with incomplete coverage. Every completed proof-stage round remains in the timeline.

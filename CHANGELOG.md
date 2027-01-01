@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- `omgs critic` now exits 0 when only evaluator gaps or architecture omissions remain.
+  Scripts that use its exit code to decide whether to merge must add `--require-no-limits`
+  to keep the previous exit status of 1 in these cases. Reports and handoff retain these
+  limits and optional scanner limits.
+  Scanner hits and omissions with ledger units still require dispositions.
+  Blocked units still fail with a reason alone, without requiring a reference.
+  Both modes list scanner failures without ledger units, including failed scans,
+  files too large to scan and package extraction failures that checked no dependencies.
+  These limits alone do not fail the critic.
+  For evaluations saved before this version, rerun the evaluator or use
+  `--require-no-limits`. Older evaluations may record incomplete sampling only in `gaps`.
+
+- Keep OSV matches when another lockfile fails extraction. Report partial
+  dependency coverage in the ledger and reports. Ignore advisory prose and
+  drop only entries with ambiguous identities. Audits flag filtered local or
+  unscannable packages for information. Unparseable licence or SBOM files
+  and valid lockfiles without dependencies count as partial coverage.
+  Verification requires the original package in the same file, a version
+  for every extracted copy, and no remaining advisory or original version.
+  Fewer distinct versions of a package in a file require manual review.
+  As before, damage to or removal of one entry can go undetected if another
+  entry keeps the distinct version count unchanged.
+
 - Keep Semgrep hits when strict mode reports only target parse warnings.
   This includes YAML templates and mixed-language failures. Ambiguous identifiers
   produce a counted gap without dropping other hits. Reports name affected files even when quoted source contains invalid bytes.

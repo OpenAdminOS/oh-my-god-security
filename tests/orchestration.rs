@@ -492,6 +492,10 @@ fn watch_serves_loopback_and_stops_when_the_run_completes() {
         }
     }
     for (name, text) in [
+        (
+            "evaluation.json",
+            r#"{"evaluator":"independent","attempt":"independent","source_ref":"synthetic","decisions":[],"gaps":["No live traffic"]}"#,
+        ),
         ("findings.json", r#"{"findings":[]}"#),
         ("coverage-ledger.json", r#"{"units":[]}"#),
         ("candidates-empty.json", r#"{"candidates":[]}"#),

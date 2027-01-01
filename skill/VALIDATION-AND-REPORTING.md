@@ -180,22 +180,18 @@ reference; do not auto-apply a fix.
 
 ## Validate, render, and hand off
 
-Use `omgs fingerprint` after any identity correction, then `omgs validate --findings
-<run-dir>/findings.json` over the final records. Exit 3 from `validate` means verification is still
-pending and validation has not passed, while exit 3 from `prove` means no proof ran.
-Then run `omgs critic --run <run-dir>`: it
-reconciles the ledger, every `candidates*.json`, and `findings.json`, and exits 1 on any gap (a unit
-still `planned` or `candidate`, a `covered` unit without evidence, a candidate no finding accounts
-for, a finding whose verifier hunted one of its candidates, a finding no unit cites as evidence).
-A valid `needs_validation` record keeps the review incomplete. The host runs `omgs report`
-with that gap visible. Never change the verdict to pass the critic.
-Resolve coverage gaps with `omgs ledger set` (evidence or a note) or by verifying the missing
-candidate. Never present open gaps as a completed review. A budget or provider block may require
-a partial handoff with every gap visible, as described in [PIPELINE.md](PIPELINE.md). `omgs report`
-also runs the critic and prints its result in
-the report. Resolve schema errors, duplicate identity conflicts, missing evidence, invalid
-severity/verdict combinations, and inconsistent tiers before `omgs report`. A validator pass checks
-structure and deterministic consistency, not the truth of an agent's claim.
+After identity changes run `omgs fingerprint`, then validate final records with
+`omgs validate --findings <run-dir>/findings.json`. Exit 3 means verification is pending and
+validation has not passed. Exit 3 from `prove` means no proof ran.
+Run `omgs critic --run <run-dir>` to check the ledger, `candidates*.json` and `findings.json`.
+Exit 1 means unfinished work, such as planned or candidate units, missing evidence, unaccounted
+candidates, self-verification or findings without ledger citations.
+A valid `needs_validation` record fails both critic modes. Never change its verdict to pass.
+Resolve coverage gaps with `omgs ledger set` or verify the missing candidate. For pending records,
+budget or provider blocks, the host runs `omgs report` with unfinished work visible in a partial
+handoff per [PIPELINE.md](PIPELINE.md). The report includes the critic result.
+Before reporting, resolve schema errors, duplicate identities, missing evidence and inconsistent
+severities, verdicts or tiers. Validation checks consistency, not the truth of a claim.
 
 The CLI renders `findings.json`, SARIF, `REPORT.md`, and `REPORT.html` from the same verified
 records outside the target. Check that the offline HTML escapes target text, embeds no scripts from
@@ -222,10 +218,19 @@ brief. This does not rewrite the retained findings file or complete the attempt.
 The critic requires every finalized record to have an uphold decision with no outstanding changes;
 every upheld proof needs an attested reproduced replay named as an exact `proofs/N.json` evidence
 entry. Evaluator `gaps` describe evidence limits and are reported even when decisions are upheld.
-Structured `leads` contain `unit_id` and `reason`; each must have a ledger disposition. An in-scope
-lead returns through a fresh hunter and verifier. If budget or a provider block prevents that,
-record a deferred or blocked unit with the exact reason and report the gap. It cannot be silently
-dropped to pass the critic. Out-of-scope leads require an explicit scope reason and evidence.
+Architecture `unexamined` and evaluator `gaps` appear in full as disclosed limits. State them
+plainly. Critic exit 0 includes completion with disclosed limits. Critic exit 2 indicates
+invalid input or unreadable artifacts. Empty reviews require completed verifier and evaluator
+attempts but can omit `evaluation.json`. A blocked unit requires a reason and remains unfinished.
+Supplied references are checked. Reconcile scanner hits, skipped inputs and seeded partial results
+through their ledger units. Unavailable scanners and other scanner gaps are disclosed in both
+modes. Only evaluator gaps and architecture omissions also fail under `--require-no-limits`.
+Give each new evaluator lead a `unit_id` absent from the ledger. Name any challenged unit in
+`reason` because a closed unit would already satisfy the lead. The host must add and resolve the
+new unit before the critic can pass. An in-scope lead returns through a fresh hunter and
+verifier. If budget or a provider block prevents that, record a deferred or blocked unit with
+the exact reason and report the gap. It cannot be silently dropped to pass the critic.
+Out-of-scope leads require an explicit scope reason and evidence.
 
 Proof tier describes demonstrated behavior, while verdict describes the vulnerability decision.
 A `needs_validation` record can have `test_proven` behavior when intent, deployment or production

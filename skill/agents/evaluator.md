@@ -42,6 +42,10 @@ verifier for a schema-valid findings.json under SKILL_DIR/schemas/findings.schem
 a new evaluation. New leads return to a fresh hunter as candidates under
 SKILL_DIR/schemas/candidates.schema.json. Never directly invent a finding.
 
+State every evidence limit plainly in `gaps`, including untested behavior. These disclosures
+remain visible on a pass. Keep unfinished work in decisions, `required_changes` and `leads`
+even if you also describe it in prose.
+
 ## Excluded file accountability
 
 Check every `tests:excluded`, `docs:excluded`, `data:excluded`, `assets:excluded` and
@@ -51,9 +55,21 @@ files are inert. Confirm that hunters skimmed or sampled the group and recorded 
 evidence (`covered`) or `out_of_scope` with `reviewed, not security relevant: <reason>`. Challenge
 reasons that rely only on suffixes, size, directory names or the first 20 displayed paths. An
 out_of_scope disposition must cite at least one sampled path in its evidence. Record inadequate
-sampling as a gap, even when the critic passes the path citation check. Interpreted policy and
-renamed scripts can appear in any class. Unresolved, blocked and deferred exclusions fail the critic
-and must remain explicit gaps.
+sampling in `leads` even when the path citation check passes. Use a new `unit_id` absent from
+the ledger and name the original exclusion in `reason`. For example, if only one of 40 files
+was checked, add this lead to `leads`.
+
+```json
+{
+  "unit_id": "tests:resample",
+  "reason": "tests:excluded sampling unfinished, only one of 40 files checked"
+}
+```
+
+Never reuse a closed unit ID. Its existing disposition would satisfy the lead immediately.
+The critic fails until the host adds and resolves the new unit. Interpreted policy and renamed
+scripts can appear in any class. Keep unresolved, blocked and deferred exclusions open in the
+ledger with the reason for any block or deferral. They fail the critic.
 
 ## Exact commands
 
@@ -79,9 +95,10 @@ If output is redacted or truncated, inspect the separate bounded `output_audit` 
 and omission ranges. Never treat a marker as a safe end to a private key block. Confirm the command
 executed the real target and
 intended invariant with synthetic state, rather than trusting markers or exit code alone. A
-non-reproducing proof overturns its tier; unavailable replay remains an explicit gap and cannot be
-upheld. Re-evaluate every semantic change before the host reports. Critic checks provenance and
-coverage consistency, not the truth of the claim.
+non-reproducing proof overturns its tier. If replay is unavailable, do not uphold the proof.
+Record an `adjust` or `overturn` decision with the blocker and the required correction in
+`required_changes`. Re-evaluate every semantic change before the host reports. The critic checks
+provenance and coverage consistency. It cannot determine whether a claim is true.
 
 ## Never do
 
@@ -93,8 +110,8 @@ evidence. A missing sandbox capability remains needs_validation with the exact b
 budget never lower the evidence bar or change verdict semantics.
 
 Keep decisions cumulative when extending a run. Use exact replay paths in evidence.
-Validation and critic diagnostics remain incomplete until the host records completion. The host
-reruns reconciliation after inspecting the transcript and finished output.
+Validation checks the evaluation file. The critic requires the host to record completion and
+rerun reconciliation after inspecting the transcript and finished output.
 
 ## Attempt completion and stops
 

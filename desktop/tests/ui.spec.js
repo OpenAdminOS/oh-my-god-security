@@ -260,6 +260,31 @@ test('unreviewed and empty reports', async ({ page }) => {
   await expect(page.locator('.review-state p')).toContainText('Data <img> incomplete')
   await expect(page.locator('img')).toHaveCount(0)
 })
+test('disclosures are visible as text separately from open work', async ({ page }) => {
+  await page.evaluate(() =>
+    Object.assign(report, {
+      reviewed: true, reasons: [], state: null, tools_unavailable: ['tool'],
+      gaps: ['tool: missing'], disclosedLimits: ['Boundary <img> omitted', 'Scanner unavailable: tool: missing'],
+    }),
+  )
+  await load(page)
+  await expect(page.getByText('Boundary <img> omitted')).toBeVisible()
+  await expect(page.getByText(/tool: missing/)).toHaveCount(1)
+  await expect(page.getByText(/Scanner unavailable: tool/)).toBeVisible()
+  await expect(page.locator('img')).toHaveCount(0)
+  await expect(page.getByText(/Review incomplete/)).toHaveCount(0)
+})
+test('partial scan paths remain visible alongside ledger and disclosed limits', async ({ page }) => {
+  const gap = 'semgrep: partial results; unparsed <sample>.rs'
+  await page.evaluate((gap) => Object.assign(report, {
+    reviewed: true, reasons: ['blocked unit inventory:sensor-partial:semgrep:abc'],
+    gaps: [gap, gap, 'tool: failed'], disclosedLimits: ['Scanner limit: tool: failed'],
+  }), gap)
+  await load(page)
+  await expect(page.getByText(gap, { exact: true })).toBeVisible()
+  await expect(page.getByText(/tool: failed/)).toHaveCount(1)
+  await expect(page.locator('.review-state p')).toContainText('inventory:sensor-partial:semgrep:abc')
+})
 test('shows why a draft is unavailable', async ({ page }) => {
   await page.evaluate(() => (report.prError = 'Install gh to continue.'))
   await load(page)

@@ -299,7 +299,11 @@ fn public_progress(progress: serde_json::Value, run_name: Option<String>) -> ser
     }
     if let Some(done) = complete {
         out["review_complete"] = done.into();
-        out["review_state"] = if done {
+        out["review_state"] = if done
+            && progress["review_state"] == "complete with disclosed limits"
+        {
+            "complete with disclosed limits".into()
+        } else if done {
             "complete".into()
         } else {
             "The review is incomplete. Run omgs critic and omgs validate in the run directory for details.".into()

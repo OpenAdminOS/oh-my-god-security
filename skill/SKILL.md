@@ -92,9 +92,9 @@ Before consuming any handoff artifacts, read
 6. [Adjudicate](PIPELINE.md#adjudicate): a separate evaluator replays every proof it upholds.
    Semantic changes require another adjudication pass before reporting.
 7. [Report](PIPELINE.md#report): before reporting, read
-   [HANDOFF-AND-PROGRESS.md](HANDOFF-AND-PROGRESS.md). Reconcile coverage, validate, pass the critic
-   and render local reports. Include confirmed findings, pending facts, blockers, unexamined areas
-   and run metadata.
+   [HANDOFF-AND-PROGRESS.md](HANDOFF-AND-PROGRESS.md).
+   Reconcile coverage, validate and run the critic. Report unfinished work as partial.
+   Include findings, pending facts, blockers, disclosed limits and run metadata.
 
 ## Non-negotiable rules
 

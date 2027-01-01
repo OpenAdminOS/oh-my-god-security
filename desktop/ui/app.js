@@ -202,9 +202,10 @@ function dashboard() {
     tools_unavailable = [],
     gaps = [],
   } = report
-  const reasons = [
-    ...new Set([...tools_unavailable.map((t) => t + ' did not run.'), ...gaps, ...report.reasons]),
-  ]
+  // Older exports have no classified disclosures.
+  const reasons = report.disclosedLimits
+    ? report.reasons
+    : [...new Set([...tools_unavailable.map((t) => t + ' did not run.'), ...gaps, ...report.reasons])]
   const content = box('content')
   main.replaceChildren(content)
   const title = findingsError
@@ -228,6 +229,20 @@ function dashboard() {
   content.append(el('h1', title))
   if (findingsError) content.append(note(findingsError))
   if (tools_run.length) content.append(note('Scanners run: ' + tools_run.join(', ')))
+  if (report.disclosedLimits?.length) {
+    const limits = disclosure('Disclosed limits', report.disclosedLimits)
+    limits.open = true
+    content.append(limits)
+  }
+  if (report.disclosedLimits) {
+    const listed = new Set(report.disclosedLimits.map((line) => line.replace(/^Scanner (?:limit|unavailable): /, '')))
+    const details = [...new Set(gaps)].filter((gap) => !listed.has(gap) && !reasons.includes(gap))
+    if (details.length) {
+      const scanner = disclosure('Scanner details', details)
+      scanner.open = true
+      content.append(scanner)
+    }
+  }
   if (reasons.length) {
     const first = reasons[0].replace(/^One /, 'one ').replace(/\.$/, '')
     const details = disclosure('Open items', reasons)

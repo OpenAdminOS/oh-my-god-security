@@ -184,6 +184,7 @@ fn run_in_scratch(
         .args
         .iter()
         .any(|arg| arg == "--offline-vulnerabilities");
+    let inventory = req.args.iter().any(|arg| arg == "--all-packages");
     for arg in req.args {
         // These placeholders are owned by OMGS, never target input.
         let arg = match arg.as_str() {
@@ -299,19 +300,44 @@ fn run_in_scratch(
     {
         gaps.push("memory and task limits not applied: Linux cgroups required".into());
     }
-    // ErrNoPackagesFound can follow extraction failures. Search the entire
-    // bounded capture, regardless of line boundaries or a later success
-    // message. A deceptive filename can only make classification stricter.
-    if osv && run.exit_code == Some(128) {
-        let diagnostic = run.output.to_ascii_lowercase();
-        if diagnostic.contains("error running")
-            || diagnostic.contains("could not extract")
-            || diagnostic.contains(char::REPLACEMENT_CHARACTER)
+    // The supervisor concatenates stdout then stderr. OSV writes JSON
+    // to stdout and extraction diagnostics to stderr. Never search advisory
+    // prose or use an untrusted diagnostic as positive package evidence.
+    let diagnostics = if osv {
+        run.output.strip_prefix(&run.stdout).unwrap_or_default()
+    } else {
+        &run.output
+    };
+    if osv && matches!(run.exit_code, Some(0 | 1 | 128)) {
+        let lower = diagnostics.to_ascii_lowercase();
+        if !inventory && lower.contains("local/unscannable package") {
+            gaps.push("local or unscannable packages were filtered out, including possible unpinned dependencies".into());
+        }
+        let incomplete = run.decoded_capture_bytes > run.output.len() as u64
+            || !run.output.starts_with(&run.stdout);
+        if incomplete
+            || [
+                "error running",
+                "could not extract",
+                "failed to determine version",
+                "failed to parse",
+                "error parsing",
+                "failed to extract",
+                "could not parse",
+            ]
+            .iter()
+            .any(|s| lower.contains(s))
+            || lower.contains(char::REPLACEMENT_CHARACTER)
         {
-            return Err("package extraction failed; no dependencies checked".into());
+            if run.exit_code == Some(128) {
+                return Err("package extraction failed; no dependencies checked".into());
+            }
+            gaps.push("partial dependency coverage; possible package extraction failure".into());
+        } else if run.exit_code != Some(128) && lower.contains("found 0 packages") {
+            gaps.push("partial dependency coverage; no packages extracted from some inputs".into());
         }
     }
-    if run.output.lines().any(|line| {
+    if diagnostics.lines().any(|line| {
         let lower = line.to_ascii_lowercase();
         lower.contains("\"level\":\"error\"")
             || lower.contains("\"level\":\"warn\"")

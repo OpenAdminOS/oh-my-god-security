@@ -1406,6 +1406,12 @@ fn advisory_lines_locked(run: &Path, p: &Policy) -> Result<Vec<String>, String> 
             crate::platform::escape_controls(state)
         ));
     }
+    for limit in &view.meta.disclosed_limits {
+        lines.push(format!(
+            "advisory: disclosed limit: {}",
+            crate::platform::escape_controls(limit)
+        ));
+    }
     for f in view
         .findings
         .findings

@@ -1783,6 +1783,11 @@ fn completed_review_fixture(run: &std::path::Path) {
             omgs::attempts::append(run, serde_json::from_value(event).unwrap()).unwrap();
         }
     }
+    let source = read(&run.join("run-metadata.json"))["source_ref"].clone();
+    write_private_fixture(
+        run.join("evaluation.json"),
+        json!({"evaluator":"evaluator","attempt":"evaluator","source_ref":source,"decisions":[],"gaps":[]}).to_string(),
+    ).unwrap();
 }
 
 #[test]

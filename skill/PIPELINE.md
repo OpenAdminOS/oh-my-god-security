@@ -231,9 +231,10 @@ recorded, using the existing keys `candidates`, `confirmed`, `needs_validation`,
    omgs status --run OUTPUT_DIR --stage adjudicate --state active --detail "Reviewing the evidence"
    ```
 
-   The evaluator's gaps describe the run as it saw it. When the host later closes a ledger
-   placeholder or fixes a record the evaluator flagged, run the evaluator again so evaluation.json
-   reflects the current run; never edit or delete its gaps by hand.
+   Record unfinished coverage in `leads` with a new unit ID absent from the ledger. Reference
+   any challenged unit in the reason. Reserve `gaps` for evidence limits. After the host resolves
+   a lead or corrects a record, rerun the evaluator to refresh evaluation.json. Never edit or
+   delete its gaps by hand.
 
 ### Report
 
@@ -242,11 +243,15 @@ recorded, using the existing keys `candidates`, `confirmed`, `needs_validation`,
    disposition with `omgs ledger set --ledger OUTPUT_DIR/coverage-ledger.json --unit <id> --status
    <status> --evidence <fingerprint or path>` (a `covered` unit needs evidence; `deferred`,
    `blocked`, and `out_of_scope` need `--note`). Run `omgs validate --findings
-   OUTPUT_DIR/findings.json`, then `omgs critic --run OUTPUT_DIR`. Resolve correctable gaps.
-   A valid `needs_validation` record keeps the review
-   incomplete. Never change its verdict to pass the critic. The host reports with the gap visible.
-   Run `omgs report` with `--hunters <n> --verifier <id> --agent-calls
-   <n>` so the run metadata (and any batch index) records who ran the review and at what cost.
+   OUTPUT_DIR/findings.json`, then `omgs critic --run OUTPUT_DIR`. Resolve correctable gaps and
+   rerun the critic. A valid `needs_validation` record keeps the review incomplete in both modes.
+   Never change its verdict to pass the critic. The host reports with the pending record visible.
+   A pass with disclosed limits is complete. State those limits plainly in the handoff. Preserve
+   every evaluator `gaps` and architecture `unexamined` entry. Disclose unavailable scanners and
+   scanner gaps without ledger units. Never edit limits to get a pass. Keep unresolved records,
+   leads and units in their structured artifacts. Then run `omgs report` with
+   `--hunters <n> --verifier <id> --agent-calls <n>` so the run metadata and batch index record
+   who ran the review and at what cost.
    Verify `findings.json`, SARIF, `REPORT.md`, and offline `REPORT.html` agree and all live under
    `OUTPUT_DIR`, alongside the `ARCHITECTURE.md` and `ARCHITECTURE.html` map from the Map phase.
    Report confirmed findings with tier and severity, pending questions, exact blockers, what was not
