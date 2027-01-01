@@ -357,7 +357,12 @@ supported OS. Offline flags do not substitute for this enforcement.
   copy removes every `.semgrepignore` in any letter case (and every
   `.gitleaksignore` for Gitleaks), and `--no-git-ignore --disable-nosem`
   disables repository ignores and inline `nosemgrep` comments. Scanner defaults
-  may still skip unsupported inputs; reported skips remain gaps. Inside MXC,
+  may still skip unsupported inputs; reported skips remain gaps.
+  Strict exit 3 retains validated hits only when every diagnostic is a per-file
+  warning with code 3 and type `Syntax error`, `Lexical error` or structured
+  `PartialParsing`. The report counts distinct affected files without storing
+  messages or source. Partial coverage creates a blocked ledger unit for
+  review and prevents remediation verification. Inside MXC,
   Semgrep can read its whole site-packages directory, including unrelated
   packages and anything stored there; install it in a dedicated virtual
   environment.

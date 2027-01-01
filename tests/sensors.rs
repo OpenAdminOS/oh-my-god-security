@@ -1684,3 +1684,96 @@ fn dedicated_python_bootstrap_limits_reads_and_classifies_empty_import_failure()
         "{report}"
     );
 }
+
+#[test]
+fn semgrep_parse_warning_preserves_other_hits_but_blocks_completion() {
+    if !ready() {
+        return;
+    }
+    let f = Fixture::new();
+    std::fs::write(f.target.join("broken.swift"), "func {").unwrap();
+    let mut output = json!({
+        "results":[{"check_id":"other-rule","path":"src/main.rs","start":{"line":1}}],
+        "errors":[{"code":3,"level":"warn","type":"Syntax error","path":"broken.swift","message":"raw-secret-must-never-be-stored"}]
+    });
+    f.tool("semgrep", &output.to_string(), 3);
+    let run = f.init("partial");
+    let report = omgs::sensors::read_report(&run).unwrap().unwrap();
+    assert_eq!(report.tools_run, ["semgrep"]);
+    assert_eq!(report.hits.len(), 1);
+    let hit = &report.hits[0];
+    assert_eq!(
+        (&*hit.file, &*hit.rule, hit.line),
+        ("src/main.rs", "other-rule", Some(1))
+    );
+    assert!(report
+        .gaps
+        .iter()
+        .any(|g| g == "semgrep: partial results; 1 file(s) could not be fully parsed"));
+    let ledger = read(&run.join("coverage-ledger.json"));
+    let units = ledger["units"].as_array().unwrap();
+    assert!(units
+        .iter()
+        .any(|u| u["id"] == format!("sensor:semgrep:{}", hit.fingerprint)
+            && u["status"] == "candidate"));
+    let gap = units
+        .iter()
+        .find(|u| {
+            u["note"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("semgrep: partial results"))
+        })
+        .unwrap();
+    assert_eq!(gap["status"], "blocked");
+    assert!(omgs::critic::critique_run(&run)
+        .unwrap()
+        .gaps
+        .iter()
+        .any(|g| g.contains(gap["id"].as_str().unwrap())));
+    let mut fresh = report.clone();
+    fresh.hits.clear();
+    fresh
+        .gaps
+        .retain(|g| g.starts_with("semgrep: partial results"));
+    assert!(matches!(
+        omgs::remediation::check_report(&[hit], &fresh, false),
+        omgs::remediation::Outcome::Unavailable(_)
+    ));
+    let mut other = hit.clone();
+    other.tool = "gitleaks".into();
+    fresh.tools_run.push(other.tool.clone());
+    assert!(matches!(
+        omgs::remediation::check_report(&[&other], &fresh, false),
+        omgs::remediation::Outcome::Unavailable(_)
+    ));
+    let out = f.cli(&[
+        "report",
+        "--findings",
+        run.join("findings.json").to_str().unwrap(),
+        "--out",
+        run.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for name in [
+        "REPORT.md",
+        "REPORT.html",
+        "sensors.json",
+        "coverage-ledger.json",
+    ] {
+        let content = std::fs::read_to_string(run.join(name)).unwrap();
+        assert!(content.contains("semgrep: partial results"));
+        assert!(!content.contains("raw-secret"));
+    }
+    output["errors"].as_array_mut().unwrap().push(
+        json!({"code":2,"level":"error","type":"Timeout","path":"other.swift","message":"discard"}),
+    );
+    f.tool("semgrep", &output.to_string(), 3);
+    let refused = read(&f.init("mixed").join("sensors.json"));
+    assert_eq!(refused["tools_run"], json!([]));
+    assert_eq!(refused["hits"], json!([]));
+    assert!(refused["gaps"].to_string().contains("exit=3"));
+}

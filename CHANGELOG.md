@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Keep Semgrep hits when strict mode reports only target parse warnings.
+  Reports flag partial results and count affected files. Partial scans cannot
+  verify a fix.
+
 - Support sandboxed Semgrep discovery on macOS with dedicated versioned CPython
   installations and report missing runtime dependencies as coverage gaps.
 - Report OSV-Scanner exit 128 as a coverage gap when no packages were extracted.

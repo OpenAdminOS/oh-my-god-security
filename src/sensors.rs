@@ -463,6 +463,74 @@ fn sensor_limits() -> crate::supervise::Limits {
 
 pub(crate) const SEMGREP_MAX_TARGET_BYTES: usize = 1_000_000;
 
+const PARTIAL_SEMGREP: &str = "semgrep: partial results";
+
+impl SensorsReport {
+    pub fn semgrep_partial(&self) -> bool {
+        self.gaps.iter().any(|gap| gap.starts_with(PARTIAL_SEMGREP))
+    }
+}
+
+// Semgrep 1.190 core_output.py maps only these three target errors to
+// TARGET_PARSE_FAILURE_EXIT_CODE. Match the wire tags from semgrep_output_v1.
+fn parse_warning_files(output: &str) -> Result<usize, ()> {
+    let v = crate::shape::strict_json(output).map_err(|_| ())?;
+    array(field(&v, "results")?)?;
+    for pointer in [
+        "/skipped_rules",
+        "/warnings",
+        "/skipped",
+        "/skipped_files",
+        "/paths/skipped",
+    ] {
+        if let Some(value) = v.pointer(pointer) {
+            if !array(value)?.is_empty() {
+                return Err(());
+            }
+        }
+    }
+    let mut files = std::collections::BTreeSet::new();
+    for error in array(field(&v, "errors")?)? {
+        let path = text(field(error, "path")?)?;
+        if error["code"].as_u64() != Some(3)
+            || error["level"] != "warn"
+            || !crate::paths::safe_relative(Path::new(path))
+            || !error["rule_id"].is_null()
+        {
+            return Err(());
+        }
+        text(field(error, "message")?)?;
+        let kind = field(error, "type")?;
+        if !matches!(kind.as_str(), Some("Syntax error" | "Lexical error")) {
+            let [tag, locations] = array(kind)?.as_slice() else {
+                return Err(());
+            };
+            let locations = array(locations)?;
+            if tag != "PartialParsing" || locations.is_empty() {
+                return Err(());
+            }
+            for location in locations {
+                if location["path"] != path {
+                    return Err(());
+                }
+                for pos in [&location["start"], &location["end"]] {
+                    if pos["line"].as_u64().unwrap_or(0) == 0
+                        || pos["col"].as_u64().unwrap_or(0) == 0
+                        || pos["offset"].as_u64().is_none()
+                    {
+                        return Err(());
+                    }
+                }
+            }
+        }
+        files.insert(path);
+    }
+    if files.is_empty() {
+        return Err(());
+    }
+    Ok(files.len())
+}
+
 fn scanner_has_results(
     tool: &str,
     code: i32,
@@ -629,7 +697,12 @@ fn run_offline(
     } else {
         ""
     };
-    if !scanner_has_results(tool, code, report, version_hint) {
+    let partial = if tool == "semgrep" && code == 3 {
+        parse_warning_files(&output).ok()
+    } else {
+        None
+    };
+    if partial.is_none() && !scanner_has_results(tool, code, report, version_hint) {
         return;
     }
     let hits = if output.contains('\u{fffd}') {
@@ -652,6 +725,9 @@ fn run_offline(
             "warnings",
             "paths.skipped",
         ] {
+            if partial.is_some() && key == "errors" {
+                continue;
+            }
             let value = if key == "paths.skipped" {
                 v.pointer("/paths/skipped")
             } else {
@@ -667,6 +743,11 @@ fn run_offline(
     match hits {
         Ok(hits) => {
             report.tools_run.push(tool.into());
+            if let Some(count) = partial {
+                report.gaps.push(format!(
+                    "{PARTIAL_SEMGREP}; {count} file(s) could not be fully parsed"
+                ));
+            }
             report.hits.extend(hits);
         }
         Err(()) => report.gaps.push(format!(
@@ -733,21 +814,20 @@ fn trufflehog_hits(output: &str, target: &Path) -> Result<Vec<SensorHit>, ()> {
 /// Every code hit has its own candidate unit so one resolution cannot hide
 /// another hit from the same tool. Excluded classes retain their group review.
 pub fn seed_units(report: &SensorsReport, ledger: &mut crate::ledger::Ledger) {
-    for (i, gap) in report
-        .gaps
-        .iter()
-        .enumerate()
-        .filter(|(_, gap)| gap.contains("input entries/subtrees skipped"))
-    {
+    for (i, gap) in report.gaps.iter().enumerate().filter(|(_, gap)| {
+        gap.contains("input entries/subtrees skipped") || gap.starts_with(PARTIAL_SEMGREP)
+    }) {
         let id = format!("inventory:sensor-input:{i}");
         if !ledger.units.iter().any(|u| u.id == id) {
             let mut unit = crate::ledger::Unit::new(&id, "bounded sensor input", &[], "blocked");
             unit.note = Some(gap.clone());
             unit.extra.insert(
                 "inventory_gap_reason".into(),
-                serde_json::json!(
-                    "sensor input skipped; reconcile retained path/reason manifest in sensors.json"
-                ),
+                if gap.starts_with(PARTIAL_SEMGREP) {
+                    serde_json::json!("Semgrep parse coverage incomplete; review unparsed input")
+                } else {
+                    serde_json::json!("sensor input skipped; reconcile retained path/reason manifest in sensors.json")
+                },
             );
             ledger.units.push(unit);
         }
@@ -865,6 +945,62 @@ keywords = ["azurewebsites.net"]
 mod offline_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_structured_target_parse_warnings_can_salvage_exit_three() {
+        let pos = json!({"line":1, "col":1, "offset":0});
+        let loc = json!({"path":"broken.swift","start":pos,"end":pos});
+        let warning = json!({"code":3,"level":"warn","message":"omitted","path":"broken.swift","type":["PartialParsing",[loc]]});
+        let mut v = json!({"results":[],"errors":[warning,warning]});
+        let count = |v: &serde_json::Value| parse_warning_files(&v.to_string());
+        assert_eq!(count(&v), Ok(1));
+        for kind in ["Lexical error", "Syntax error"] {
+            v["errors"][1]["type"] = json!(kind);
+            v["errors"][1]["path"] = json!("other.swift");
+            assert_eq!(count(&v), Ok(2));
+        }
+        for kind in [
+            json!("Timeout"),
+            json!("Out of memory"),
+            json!("Fatal error"),
+            json!("Pattern parse error"),
+            json!("Invalid YAML"),
+            json!("Unknown"),
+            json!("PartialParsing"),
+            json!(["PartialParsing", []]),
+            json!(["PartialParsing", [{}]]),
+            json!(["PartialParsing", [loc]]),
+        ] {
+            v["errors"][1]["type"] = kind;
+            assert!(count(&v).is_err());
+        }
+        for (key, bad) in [
+            ("level", json!("error")),
+            ("code", json!(2)),
+            ("rule_id", json!("rule")),
+            ("path", json!("../escape")),
+            ("message", json!("")),
+        ] {
+            v["errors"][1] = warning.clone();
+            v["errors"][1][key] = bad;
+            assert!(count(&v).is_err());
+        }
+        for key in ["level", "type", "path", "code", "message"] {
+            v["errors"][1] = warning.clone();
+            v["errors"][1].as_object_mut().unwrap().remove(key);
+            assert!(count(&v).is_err());
+        }
+        for invalid in [
+            json!({"errors":[warning]}),
+            json!({"results":[]}),
+            json!({"results":[],"errors":[]}),
+            json!({"results":[],"errors":[warning],"skipped_rules":[{}]}),
+            json!({"results":[],"errors":[warning],"paths":{"skipped":[{}]}}),
+        ] {
+            assert!(count(&invalid).is_err());
+        }
+        assert!(parse_warning_files("{").is_err());
+    }
 
     #[test]
     fn only_osv_exit_128_records_a_run_without_dependency_coverage() {
