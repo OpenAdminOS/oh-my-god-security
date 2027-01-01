@@ -15,7 +15,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # Even with cancel-in-progress disabled, a retry would evict a pending
+  # push. Isolate attempts by run ID. recover-ci cancels obsolete retries.
+  group: ci-${{ github.ref }}-${{ github.run_attempt == '1' && 'fresh' || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -32,18 +34,31 @@ jobs:
           persist-credentials: false
       - id: classify
         env:
+          BASE_REF: ${{ github.base_ref }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           python3 -I - <<'PYTHON'
           import os, re, subprocess
 
-          # Compare the entire PR. Treat a rename as deletion plus addition.
+          if os.environ["BASE_REF"] != "main":
+              raise SystemExit(0)
+
+          # Raw -z records alternate metadata and path. Renames become D + A.
           span = os.environ["BASE"] + "..." + os.environ["HEAD_SHA"]
-          diff = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", span])
-          paths = diff.rstrip(b"\0").split(b"\0")
-          docs = rb"(?:CHANGELOG|DECISIONS|IMPROVEMENTS|README|RELEASE-NOTES|SECURITY)\.md|docs/[^/]+\.(?:md|svg)|docs/desktop/[^/]+\.png"
-          if all(re.fullmatch(docs, path) for path in paths):
+          diff = subprocess.check_output(["git", "diff", "--raw", "--no-renames", "-z", span])
+          if not diff:
+              raise SystemExit(0)
+          records = diff.removesuffix(b"\0").split(b"\0")
+          docs = rb"(?:CHANGELOG|DECISIONS|IMPROVEMENTS|README|RELEASE-NOTES|SECURITY)\.md|docs/[^/\r\n]+\.(?:md|svg)|docs/desktop/[^/\r\n]+\.png"
+
+          def ordinary_edit(meta, path):
+              old, new, _, _, status = meta.split()
+              return (old == b":100644" and new == b"100644" and status == b"M"
+                      and re.fullmatch(docs, path))
+
+          if len(records) % 2 == 0 and all(
+                  ordinary_edit(meta, path) for meta, path in zip(records[::2], records[1::2])):
               with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                   print("docs=true", file=output)
           PYTHON
@@ -165,6 +180,7 @@ jobs:
     timeout-minutes: 45
     steps: *rust-steps
 
+  # Documentation-only PRs to main skip both isolation jobs.
   # Temporary PR regression gate for survivor and fixture races. Keep both
   # thread counts and ten repetitions until four consecutive weeks of clean
   # runner results, then move repetitions to a scheduled workflow while keeping
@@ -367,3 +383,12 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP" actionlint
       - name: Lint workflows
         run: '"$RUNNER_TEMP/actionlint" -color'
+      - name: Keep recovery targets free of dependent jobs
+        run: |
+          ruby -ryaml -e '
+            jobs = YAML.load_file(".github/workflows/ci.yml", aliases: true).fetch("jobs")
+            jobs.each do |id, job|
+              next if (Array(job["needs"]) - ["changes"]).empty?
+              abort "#{id} depends on a job that recover-ci.yml may retry"
+            end
+          '
