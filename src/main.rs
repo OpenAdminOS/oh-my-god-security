@@ -1,7 +1,7 @@
 use omgs::architecture::{
     render_architecture_html, render_architecture_markdown, validate_architecture, ArchitectureFile,
 };
-use omgs::ledger::{add_unit, coverage_lines, set_status, validate_ledger, Ledger, Unit, STATUSES};
+use omgs::ledger::{add_unit, set_status, validate_ledger, Ledger, Unit, STATUSES};
 use omgs::model::{identity, FindingsFile};
 use omgs::policy::Scope;
 use omgs::report::{render_html, render_markdown_with_sensors, render_sarif, ReportMeta};
@@ -3598,8 +3598,8 @@ fn ledger_locked(sub: &str, rest: &[String], path: &str) -> Result<(), String> {
             Ok(())
         }
         "list" => {
-            for line in coverage_lines(&ledger) {
-                omgs::out::line(&line);
+            for unit in &ledger.units {
+                omgs::out::line(&unit.coverage_line());
             }
             let errors = validate_ledger(&ledger);
             for e in &errors {

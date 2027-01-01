@@ -72,7 +72,9 @@ Each unit records:
 - Assignment owner, call/time budget, status, candidate fingerprints, and reason for the status.
 
 The ledger file stores each unit as `id`, `surface`, `attack_classes`, `status`, plus `evidence`
-(finding fingerprints, candidate files, or paths) and `note`; keep the richer planning detail above
+(finding fingerprints, candidate files, or paths), optional `description` and `note`. OSV units
+keep the package, version, advisory and file in `description`. Give the reason in `--note`.
+Repeating the description with only case or whitespace changes does not count. Keep planning detail
 in the unit's surface text or the architecture map. Use statuses `planned`, `candidate`, `covered`,
 `deferred`, `blocked`, and `out_of_scope`. A covered unit has a trace and disposition even when it
 yielded no candidate, and `omgs ledger set` refuses `covered` without at least one `--evidence`

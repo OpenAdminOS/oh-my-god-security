@@ -484,7 +484,7 @@ must be regenerated.
 OSV hits may also carry an optional `advisory` object in both sensor files.
 Its bounded summary, aliases, stated severity, explicit development-only flag,
 applicable fixed versions and optional next introduction are display metadata.
-When a summary is missing, the first line of advisory details is bounded and
+When a summary is missing, the first nonblank line outside Markdown headings is bounded and
 escaped for display. Valid CVSS v3.0 and v3.1 vectors supply a labelled base
 score when no usable stated rating precedes them. The original vector stays
 visible. Unrated matches sort between medium and low, including unsupported
@@ -496,8 +496,11 @@ fixed boundary only if every advisory has a supported range and none reopens
 at or below that boundary. Supported comparisons include SemVer and simple
 numeric PyPI releases. Commit ranges are ignored only alongside a usable
 release range in the same affected package entry. Unsupported or incomplete data yields “not stated”.
-A seeded OSV unit note identifies the match. Replace it with a review reason
-when deferring, blocking or excluding that unit.
+A matching package entry can supply severity if the advisory has no usable
+rating. Withdrawn matches remain visible and labelled. The optional ledger
+`description` identifies the match and survives disposition. Use `note` for the
+reason when deferring, blocking or excluding that unit. Case and whitespace
+changes alone do not turn a description into a reason.
 
 The builder Markdown report lists the first 100 blocked or deferred ledger
 units and their reasons in ledger order, then counts omitted units. When

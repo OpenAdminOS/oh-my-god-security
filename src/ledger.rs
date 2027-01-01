@@ -13,8 +13,6 @@ pub const STATUSES: [&str; 6] = [
     "out_of_scope",
 ];
 
-pub(crate) const OSV_DESCRIPTION: &str = "OSV match · ";
-
 /// Statuses that close a unit without examining it, so each needs a reason.
 const NEEDS_NOTE: [&str; 3] = ["deferred", "blocked", "out_of_scope"];
 
@@ -44,6 +42,9 @@ pub struct Unit {
     /// files, or repo paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<String>,
+    /// Scanner-provided context, separate from the reviewer's reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// Why a unit was deferred, blocked, or put out of scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -81,7 +82,18 @@ impl Unit {
     }
 
     fn has_note(&self) -> bool {
-        self.note.as_deref().is_some_and(|n| !n.trim().is_empty())
+        fn normalized(s: &str) -> impl Iterator<Item = char> + '_ {
+            s.chars()
+                .filter(|c| !c.is_whitespace())
+                .flat_map(char::to_lowercase)
+        }
+        self.note.as_deref().is_some_and(|note| {
+            !note.trim().is_empty()
+                && self
+                    .description
+                    .as_deref()
+                    .is_none_or(|description| !normalized(note).eq(normalized(description)))
+        })
     }
 }
 
@@ -134,13 +146,7 @@ fn unit_errors(u: &Unit) -> Vec<String> {
             );
         }
     }
-    // A seeded description cannot serve as a disposition reason, even
-    // when the ledger was edited directly.
-    let description = u.id.starts_with("sensor:osv-scanner:")
-        && u.note
-            .as_deref()
-            .is_some_and(|s| s.trim_start().starts_with(OSV_DESCRIPTION));
-    if NEEDS_NOTE.contains(&u.status.as_str()) && (!u.has_note() || description) {
+    if NEEDS_NOTE.contains(&u.status.as_str()) && !u.has_note() {
         errors.push(format!("{} requires a note giving the reason", u.status));
     }
     errors.extend(crate::mapping::unit_errors(u));
@@ -229,31 +235,39 @@ pub fn set_status(
     Ok(())
 }
 
-/// One line per unit for reports, for example "covered: route:x (2 evidence)".
-pub fn coverage_lines(ledger: &Ledger) -> Vec<String> {
-    ledger
-        .units
-        .iter()
-        .map(|u| {
-            let mut line = format!("{}: {}", u.status, u.id);
-            if let Some(count) = u.extra.get("excluded_count") {
-                line.push_str(&format!(" ({count} excluded files)"));
-                if let Some(paths) = u.extra.get("excluded_paths").and_then(|v| v.as_array()) {
-                    let paths: Vec<_> = paths.iter().filter_map(|v| v.as_str()).collect();
-                    line.push_str(&format!(
-                        ", first {} sorted paths: {}",
-                        paths.len(),
-                        paths.join(", ")
-                    ));
-                }
+impl Unit {
+    pub fn coverage_label(&self) -> String {
+        let mut line = format!("{}: {}", self.status, self.id);
+        if let Some(count) = self.extra.get("excluded_count") {
+            line.push_str(&format!(" ({count} excluded files)"));
+            if let Some(paths) = self.extra.get("excluded_paths").and_then(|v| v.as_array()) {
+                let paths: Vec<_> = paths.iter().filter_map(|v| v.as_str()).collect();
+                line.push_str(&format!(
+                    ", first {} sorted paths: {}",
+                    paths.len(),
+                    paths.join(", ")
+                ));
             }
-            if !u.evidence.is_empty() {
-                line.push_str(&format!(" ({} evidence)", u.evidence.len()));
-            }
-            if let Some(n) = u.note.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
-                line.push_str(&format!(", note: {n}"));
-            }
-            line
-        })
-        .collect()
+        }
+        if !self.evidence.is_empty() {
+            line.push_str(&format!(" ({} evidence)", self.evidence.len()));
+        }
+        if let Some(description) = &self.description {
+            line.push_str(&format!(" ({description})"));
+        }
+        line
+    }
+
+    pub fn coverage_line(&self) -> String {
+        let mut line = self.coverage_label();
+        if let Some(n) = self
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            line.push_str(&format!(", note: {n}"));
+        }
+        line
+    }
 }

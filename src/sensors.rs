@@ -1079,9 +1079,8 @@ pub fn seed_units(report: &SensorsReport, ledger: &mut crate::ledger::Ledger) {
             let mut unit = crate::ledger::Unit::new(&id, &hit.file, &["sensor_hit"], "candidate");
             if let Some(p) = &hit.package {
                 use crate::platform::bounded_label as bounded;
-                unit.note = Some(format!(
-                    "{}{} {} ({}) · {} · {}",
-                    crate::ledger::OSV_DESCRIPTION,
+                unit.description = Some(format!(
+                    "OSV match · {} {} ({}) · {} · {}",
                     bounded(&p.name, 192),
                     bounded(&p.version, 96),
                     bounded(&p.ecosystem, 64),
@@ -1837,6 +1836,51 @@ mod offline_tests {
     }
 
     #[test]
+    fn package_severity_and_withdrawal_are_display_only() {
+        let p = json!({"name":"demo_pkg","version":"1.0","ecosystem":"PyPI"});
+        let mut v = json!({"id":"DEMO","affected":[
+            {"package":{"name":"other","ecosystem":"PyPI"},"severity":[{"score":"CRITICAL"}]},
+            {"package":{"name":"demo_pkg","ecosystem":"npm"},"severity":[{"score":"LOW"}]},
+            {"package":{"name":"Demo-Pkg","ecosystem":"PyPI"},"severity":[{"score":"CVSS:3.1/AV:N"},{"score":"High "}]}
+        ],"details":"\n# Heading\n  \nTitle\n===\n  ## More\n  Useful <text>\nignored"});
+        let parse = |v: &serde_json::Value| {
+            let input = json!({"results":[{"source":{"path":"requirements.txt"},"packages":[{"package":p,"vulnerabilities":[v]}]}]});
+            osv_hits(&input.to_string(), Path::new("/target"))
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        let original = parse(&v);
+        let a = original.advisory.as_ref().unwrap();
+        assert_eq!(a.summary, "Useful <text>");
+        assert_eq!(a.severity, "High");
+        assert!(!a.withdrawn);
+        v["withdrawn"] = json!("2026-01-01T00:00:00Z");
+        v["affected"][2]["severity"][1]["score"] =
+            json!("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H");
+        let hit = parse(&v);
+        assert_eq!(original.fingerprint, hit.fingerprint);
+        assert_eq!(original.occurrence, hit.occurrence);
+        let report = SensorsReport {
+            hits: vec![hit],
+            tools_run: vec!["osv-scanner".into()],
+            tools_unavailable: vec![],
+            gaps: vec![],
+            osv_extracted: Default::default(),
+        };
+        let mut ledger = crate::ledger::Ledger::default();
+        seed_units(&report, &mut ledger);
+        assert_eq!(ledger.units.len(), 1);
+        assert!(ledger.units[0].description.is_some() && ledger.units[0].note.is_none());
+        for html in [true, false] {
+            let table = crate::dependencies::table(&report, html);
+            assert!(table.contains("CRITICAL 9.8") && table.contains("withdrawn · DEMO"));
+        }
+        v["database_specific"] = json!({"severity":" High "});
+        assert_eq!(parse(&v).advisory.unwrap().severity, "High");
+    }
+
+    #[test]
     fn dependency_table_and_identity_contract() {
         let package = json!({"name":"demo","version":"1.0.0","ecosystem":"npm"});
         let advisory = |id: &str, severity: &str, fixed: &str| {
@@ -1864,7 +1908,8 @@ mod offline_tests {
         seed_units(&report, &mut ledger);
         let u = &ledger.units[0];
         let id = u.id.clone();
-        let note = u.note.as_ref().unwrap();
+        assert!(u.note.is_none());
+        let note = u.description.as_ref().unwrap();
         assert!(note.contains("demo 1.0.0 (npm) · A · package-lock.json"));
         let mut edited = ledger.clone();
         edited.units[0].status = "blocked".into();
@@ -1878,7 +1923,7 @@ mod offline_tests {
 
         let meta = crate::report::ReportMeta {
             persona: "builder".into(),
-            coverage: crate::ledger::coverage_lines(&ledger),
+            coverage: ledger.units.clone(),
             ..Default::default()
         };
         let md = crate::report::render_markdown_with_sensors(
@@ -1886,7 +1931,8 @@ mod offline_tests {
             &meta,
             Some(&report),
         );
-        assert!(md.contains("(demo 1.0.0 · A), note: needs review"));
+        assert!(md
+            .contains("OSV match · demo 1.0.0 (npm) · A · package-lock.json), note: needs review"));
 
         let mut vectors = input.clone();
         let items = &mut vectors["results"][0]["packages"][0]["vulnerabilities"];

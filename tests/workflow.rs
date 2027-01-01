@@ -809,6 +809,67 @@ fn omgs(args: &[&str]) -> std::process::Output {
 }
 
 #[test]
+fn cli_and_edited_ledgers_distinguish_descriptions_from_reasons() {
+    let dir = scratch("description");
+    let path = dir.join("coverage-ledger.json");
+    let file = path.to_str().unwrap();
+    let id = "sensor:osv-scanner:demo";
+    let description = "OSV match · demo 1.0 (npm) · A · package-lock.json";
+    let mut unit = Unit::new(id, "package-lock.json", &["sensor_hit"], "candidate");
+    unit.description = Some(description.into());
+    let write = |u: &Unit| {
+        write_private_fixture(&path, serde_json::json!({"units":[u]}).to_string()).unwrap();
+    };
+    for (note, valid) in [
+        (description.to_owned(), false),
+        (format!("   {description}"), false),
+        (description.to_lowercase(), false),
+        (description.to_uppercase(), false),
+        (description.replace(' ', "  "), false),
+        (description.replace(' ', "\t"), false),
+        (description.replace(' ', "\u{a0}"), false),
+        (description.replace(" · ", "·"), false),
+        (description.replace(' ', ""), false),
+        (
+            format!("{description}: not reachable, build tooling only"),
+            true,
+        ),
+        (format!("{description}\nReason: dev only"), true),
+        (
+            "OSV match · false positive, package is not shipped".into(),
+            true,
+        ),
+    ] {
+        write(&unit);
+        let set = omgs(&[
+            "ledger", "set", "--ledger", file, "--unit", id, "--status", "deferred", "--note",
+            &note,
+        ]);
+        assert_eq!(set.status.success(), valid, "{note:?} {:?}", set.stderr);
+        let saved = omgs::shape::ledger(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.units[0].description, unit.description);
+        assert_eq!(
+            saved.units[0].note.as_deref(),
+            valid.then_some(note.as_str())
+        );
+        let mut edited = unit.clone();
+        edited.status = "blocked".into();
+        edited.note = Some(note.clone());
+        write(&edited);
+        let list = omgs(&["ledger", "list", "--ledger", file]);
+        assert_eq!(list.status.success(), valid, "{note:?} {:?}", list.stderr);
+        assert!(String::from_utf8_lossy(&list.stdout).contains(description));
+        if !valid {
+            for out in [&set, &list] {
+                assert!(String::from_utf8_lossy(&out.stderr)
+                    .contains("requires a note giving the reason"));
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn cli_ledger_and_critic_end_to_end() {
     let dir = scratch("cli");
     let (ledger, cands, findings) = complete_run();
@@ -1420,6 +1481,7 @@ fn ledger_notes_must_be_strings() {
         )
     };
     assert!(omgs::shape::ledger(&unit("null")).is_err());
+    assert!(omgs::shape::ledger(&unit("null").replace("note", "description")).is_err());
     assert!(omgs::shape::ledger(&unit("7")).is_err());
     assert!(omgs::shape::ledger(&unit(r#""why""#)).is_ok());
 }
@@ -2771,12 +2833,17 @@ fn golden(name: &str, actual: &str) {
 #[test]
 fn concise_coverage_names_unfinished_units_and_counts_omissions() {
     let file = FindingsFile { findings: vec![] };
+    let unit = |status: &str, id: &str, note: &str| {
+        let mut u = Unit::new(id, "demo", &[], status);
+        u.note = Some(note.into());
+        u
+    };
     let mut meta = ReportMeta {
         persona: "builder".into(),
         coverage: vec![
-            "covered: hidden".into(),
-            "blocked: API, note: waiting for access".into(),
-            "deferred: UI, note: missing fixture".into(),
+            unit("covered", "hidden", ""),
+            unit("blocked", "API", "waiting for access"),
+            unit("deferred", "UI", "missing fixture"),
         ],
         ..Default::default()
     };
@@ -2789,13 +2856,26 @@ fn concise_coverage_names_unfinished_units_and_counts_omissions() {
         .unwrap()
         .0;
     golden("concise-coverage.md", &format!("{}\n", coverage.trim()));
-    meta.coverage.push(format!(
-        "blocked: forged, note: \n## fake | [link](https://bad) <script>{}",
-        "a".repeat(2000)
+    let mut embedded = unit("blocked", "API, note: embedded", &"x".repeat(1024));
+    embedded.evidence.push("fixture".into());
+    meta.coverage.push(embedded);
+    assert!(render_markdown(&file, &meta).contains(&format!(
+        "API, note: embedded (1 evidence), note: {}",
+        "x".repeat(1024)
+    )));
+    meta.coverage.pop();
+    meta.coverage.push(unit(
+        "blocked",
+        "forged, note: embedded",
+        &format!(
+            "real reason\n## fake | [link](https://bad) <script>{}",
+            "a".repeat(2000)
+        ),
     ));
     meta.coverage
-        .extend((4..=103).map(|i| format!("deferred: item-{i}, note: pending")));
+        .extend((4..=103).map(|i| unit("deferred", &format!("item-{i}"), "pending")));
     let md = render_markdown(&file, &meta);
+    assert!(md.contains("forged, note: embedded, note: real reason"));
     assert!(md.contains("Showing 100 of 103 unfinished units. 3 more in coverage-ledger.json."));
     assert!(md.contains("item-100,") && !md.contains("item-101,"));
     assert!(!md.contains("\n## fake") && !md.contains("https://bad") && !md.contains("<script>"));

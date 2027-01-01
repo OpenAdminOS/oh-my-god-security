@@ -302,10 +302,13 @@ pub fn build_view(
             .meta
             .coverage
             .iter()
-            .filter(|line| line.starts_with("blocked:") || line.starts_with("deferred:"))
-            .chain(&view.reasons)
-            .filter(|line| seen.insert(line.as_str()))
-            .cloned()
+            .filter(|u| {
+                matches!(u.status.as_str(), "blocked" | "deferred")
+                    || (u.status == "candidate" && u.description.is_some())
+            })
+            .map(crate::ledger::Unit::coverage_line)
+            .chain(view.reasons.iter().cloned())
+            .filter(|line| seen.insert(line.clone()))
             .collect();
     }
     Ok(Handoff {

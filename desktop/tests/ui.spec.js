@@ -334,6 +334,7 @@ test('dependency groups count every advisory and keep markup inert', async ({ pa
   await page.evaluate(() => Object.assign(report, {
     reviewed: false,
     dependencies: [[['lock'], ['pkg'], ['1.0.0'], ['1.2.0'], ['HIGH <img>', 'LOW <script>']]],
+    dependencyUnits: ['deferred: OSV match · demo 1.0 · <img>, note: build only'],
     dependencyHeaders: ['File', 'Package', 'Installed', 'Fix', 'Advisories'],
     dependencyWarning: 'A dependency match is not a confirmed vulnerability.',
   }))
@@ -342,4 +343,7 @@ test('dependency groups count every advisory and keep markup inert', async ({ pa
   await expect(page.locator('.dependencies tbody tr')).toHaveCount(1)
   await expect(page.locator('.dependencies')).toContainText('HIGH <img>')
   await expect(page.locator('.dependencies img, .dependencies script')).toHaveCount(0)
+  await page.getByText('Dependency coverage', { exact: false }).click()
+  await expect(page.getByText('deferred: OSV match · demo 1.0 · <img>, note: build only')).toBeVisible()
+  await expect(page.locator('details img')).toHaveCount(0)
 })

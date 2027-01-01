@@ -271,6 +271,7 @@ pub fn load(job: &Job, r: &Request) -> Result<Value> {
             "tools_unavailable":sensors.as_ref().map(|s|s.tools_unavailable.as_slice()).unwrap_or_default(),
             "gaps":sensors.as_ref().map(|s|s.gaps.as_slice()).unwrap_or_default(),
             "dependencies":sensors.as_ref().map(omgs::dependencies::rows).unwrap_or_default(),
+            "dependencyUnits":v.meta.coverage.iter().filter(|u| u.description.is_some() && u.id.starts_with("sensor:osv-scanner:")).map(omgs::ledger::Unit::coverage_line).collect::<Vec<_>>(),
             "dependencyHeaders":omgs::dependencies::HEADERS,
             "dependencyWarning":omgs::dependencies::WARNING,
             "signals":sensors.map(|s|s.hits.into_iter().filter(|h| h.tool != "osv-scanner").collect::<Vec<_>>()).unwrap_or_default()

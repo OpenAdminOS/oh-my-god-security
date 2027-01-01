@@ -266,7 +266,7 @@ impl View {
                     .filter(|u| u.status == "blocked")
                     .map(|u| format!("blocked unit {}", u.id)),
             );
-            meta.coverage = crate::ledger::coverage_lines(&ledger);
+            meta.coverage = ledger.units;
             meta.critic = read(
                 crate::critic::critique_projection(run, &findings, sensors),
                 "coverage critic",
@@ -418,13 +418,14 @@ pub(crate) fn completion_state(file: &FindingsFile, meta: &ReportMeta) -> Option
         .review_limits
         .iter()
         .any(|s| s.contains("stopped") || s.starts_with("blocker "))
-        || meta.coverage.iter().any(|s| s.starts_with("blocked:"));
+        || meta.coverage.iter().any(|s| s.status == "blocked");
     let unfinished = meta.critic.as_ref().is_none_or(|c| !c.passed())
         || !meta.review_limits.is_empty()
         || meta.coverage.iter().any(|s| {
-            ["blocked:", "deferred:", "planned:", "candidate:"]
-                .iter()
-                .any(|prefix| s.starts_with(prefix))
+            matches!(
+                s.status.as_str(),
+                "blocked" | "deferred" | "planned" | "candidate"
+            )
         })
         || !crate::model::validate(file).is_empty()
         || file
@@ -438,12 +439,12 @@ pub(crate) fn completion_state(file: &FindingsFile, meta: &ReportMeta) -> Option
     let blocked_units = meta
         .coverage
         .iter()
-        .filter(|s| s.starts_with("blocked:"))
+        .filter(|s| s.status == "blocked")
         .count();
     let deferred_units = meta
         .coverage
         .iter()
-        .filter(|s| s.starts_with("deferred:"))
+        .filter(|s| s.status == "deferred")
         .count();
     if blocked_units > 0 || deferred_units > 0 {
         let mut state = format!("Incomplete coverage: {blocked_units} blocked unit(s), {deferred_units} deferred unit(s). Verification and pending work still require review.");

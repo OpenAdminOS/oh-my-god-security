@@ -13,6 +13,8 @@ pub struct Advisory {
     pub aliases: Vec<String>,
     pub summary: String,
     pub severity: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub withdrawn: bool,
     pub development_only: bool,
     pub fixed_versions: Vec<String>,
     /// First subsequent introduction, an exclusive ceiling for a shared fix.
@@ -43,6 +45,16 @@ fn version(ecosystem: &str, s: &str) -> Option<Version> {
     parsed.build.is_empty().then_some(parsed)
 }
 
+fn matches_package(p: &PackageIdentity, package: &Value) -> Option<bool> {
+    use crate::sensors::OsvInventory;
+    let name = package["name"].as_str()?;
+    Some(
+        package["ecosystem"].as_str()? == p.ecosystem
+            && OsvInventory::canonical_name(&p.ecosystem, name)
+                == OsvInventory::canonical_name(&p.ecosystem, &p.name),
+    )
+}
+
 // Require complete, ordered ranges. Never infer a fix from a different branch,
 // an explicit version list, a last_affected event, or an unknown comparator.
 fn fixes(p: &PackageIdentity, v: &Value) -> Option<(Vec<String>, Option<String>)> {
@@ -52,12 +64,7 @@ fn fixes(p: &PackageIdentity, v: &Value) -> Option<(Vec<String>, Option<String>)
     let mut ceiling = BTreeMap::new();
     let mut explicit = Vec::new();
     for affected in v["affected"].as_array()? {
-        let package = &affected["package"];
-        let name = package["name"].as_str()?;
-        if package["ecosystem"].as_str()? != p.ecosystem
-            || crate::sensors::OsvInventory::canonical_name(&p.ecosystem, name)
-                != crate::sensors::OsvInventory::canonical_name(&p.ecosystem, &p.name)
-        {
+        if !matches_package(p, &affected["package"])? {
             continue;
         }
         // Some databases enumerate affected releases alongside ranges.
@@ -149,20 +156,63 @@ fn fixes(p: &PackageIdentity, v: &Value) -> Option<(Vec<String>, Option<String>)
     Some((fixed.into_values().collect(), ceiling.into_values().next()))
 }
 
+fn scores(value: &Value) -> impl Iterator<Item = &str> + Clone {
+    value.as_str().into_iter().chain(
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s["score"].as_str()),
+    )
+}
+
+fn details_line(details: &str) -> Option<&str> {
+    let mut lines = details.lines().map(str::trim).peekable();
+    while let Some(line) = lines.next() {
+        let title = line.trim_start_matches('#');
+        if line.is_empty()
+            || ((1..=6).contains(&(line.len() - title.len()))
+                && (title.is_empty() || title.starts_with(char::is_whitespace)))
+        {
+            continue;
+        }
+        // A Setext heading is followed by an underline.
+        if lines.peek().is_some_and(|s| {
+            !s.is_empty() && (s.bytes().all(|c| c == b'=') || s.bytes().all(|c| c == b'-'))
+        }) {
+            lines.next();
+            continue;
+        }
+        return Some(line);
+    }
+    None
+}
+
+// Be tolerant of padded labels, but validate CVSS vectors exactly as received.
+fn stated(raw: &str) -> &str {
+    if raw.trim_start().starts_with("CVSS:") {
+        raw
+    } else {
+        raw.trim()
+    }
+}
+
 pub(crate) fn extract(package: &Value, p: &PackageIdentity, v: &Value) -> Advisory {
     let (fixed_versions, reintroduced) = fixes(p, v).unwrap_or_default();
     let mut scores = v["database_specific"]["severity"]
         .as_str()
         .into_iter()
-        .chain(v["severity"].as_str())
+        .chain(scores(&v["severity"]))
         .chain(
-            v["severity"]
+            v["affected"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|s| s["score"].as_str()),
+                .filter(|a| matches_package(p, &a["package"]) == Some(true))
+                .flat_map(|a| scores(&a["severity"])),
         )
-        .filter(|s| !s.trim().is_empty());
+        .map(stated)
+        .filter(|s| !s.is_empty());
     // A v4 vector can precede a usable v3 vector in the same record.
     let severity = scores
         .clone()
@@ -185,11 +235,14 @@ pub(crate) fn extract(package: &Value, p: &PackageIdentity, v: &Value) -> Adviso
             v["summary"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
-                .or_else(|| v["details"].as_str()?.lines().next())
+                .or_else(|| details_line(v["details"].as_str()?))
                 .unwrap_or_default(),
             320,
         ),
         severity: bounded(severity.unwrap_or_default(), 160),
+        withdrawn: v["withdrawn"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()),
         development_only: package["dependency_groups"]
             .as_array()
             .is_some_and(|groups| {
@@ -286,6 +339,7 @@ fn cvss_base(vector: &str) -> Option<u16> {
 }
 
 fn rating(raw: &str) -> Option<u16> {
+    let raw = stated(raw);
     match raw.to_ascii_uppercase().as_str() {
         "CRITICAL" => Some(90),
         "HIGH" => Some(70),
@@ -302,6 +356,7 @@ fn rating(raw: &str) -> Option<u16> {
 }
 
 fn severity_label(raw: &str) -> String {
+    let raw = stated(raw);
     let text = bounded(raw, 160);
     if let Some(score) = cvss_base(raw) {
         let level = match score {
@@ -375,8 +430,9 @@ fn detail(hit: &SensorHit) -> String {
     let empty = Advisory::default();
     let a = hit.advisory.as_ref().unwrap_or(&empty);
     format!(
-        "{} · {} · aliases {} · {} · fixed {} · fingerprint {}",
+        "{} · {}{} · aliases {} · {} · fixed {} · fingerprint {}",
         severity_label(&a.severity),
+        if a.withdrawn { "withdrawn · " } else { "" },
         bounded(&hit.rule, 128),
         list(&a.aliases),
         bounded(&a.summary, 320),

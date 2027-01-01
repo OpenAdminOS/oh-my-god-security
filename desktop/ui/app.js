@@ -197,6 +197,7 @@ function dashboard() {
     reviewed,
     signals,
     dependencies = [],
+    dependencyUnits = [],
     dependencyHeaders,
     dependencyWarning,
     findingsError,
@@ -319,6 +320,7 @@ function dashboard() {
   }
   scanner.open = !reviewed
   content.append(scanner)
+  if (dependencyUnits.length) content.append(disclosure('Dependency coverage', dependencyUnits))
   if (reviewed)
     content.append(
       disclosure(

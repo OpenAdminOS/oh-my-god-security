@@ -18,8 +18,8 @@ pub struct ReportMeta {
     pub source_ref: String,
     pub mode: String,
     pub sandbox: String,
-    /// Human readable coverage lines, for example "covered: client:import".
-    pub coverage: Vec<String>,
+    /// Structured ledger units keep identifiers separate from notes.
+    pub coverage: Vec<crate::ledger::Unit>,
     /// One line sensor summary, for example "gitleaks: 0 hits (2 vendored)".
     pub sensors: Option<String>,
     /// Isolated hunters dispatched this run, when recorded.
@@ -237,11 +237,11 @@ fn coverage_counts(meta: &ReportMeta) -> (usize, usize) {
     (
         meta.coverage
             .iter()
-            .filter(|s| s.starts_with("blocked:"))
+            .filter(|s| s.status == "blocked")
             .count(),
         meta.coverage
             .iter()
-            .filter(|s| s.starts_with("deferred:"))
+            .filter(|s| s.status == "deferred")
             .count(),
     )
 }
@@ -593,22 +593,24 @@ pub fn render_markdown_with_sensors(
         let unfinished = meta
             .coverage
             .iter()
-            .filter(|line| line.starts_with("blocked:") || line.starts_with("deferred:"));
+            .filter(|u| matches!(u.status.as_str(), "blocked" | "deferred"));
         let total = unfinished.clone().count();
         if total > 0 {
             out.push_str("### Unfinished work\n\n");
-            // The seeded description has been replaced by a disposition reason.
+            // Older ledgers may lack descriptions. Recover those labels from sensor data.
             let matches: std::collections::BTreeMap<_, _> = sensors
                 .into_iter()
                 .flat_map(|report| &report.hits)
                 .filter(|h| h.tool == "osv-scanner")
                 .filter_map(|h| Some((h.fingerprint.as_str(), (h.package.as_ref()?, &h.rule))))
                 .collect();
-            for line in unfinished.take(LIMIT) {
-                let (unit, reason) = line.split_once(", note: ").unwrap_or((line, "not stated"));
+            for unit in unfinished.take(LIMIT) {
+                let reason = unit.note.as_deref().unwrap_or("not stated");
                 let label = unit
-                    .split_once(": sensor:osv-scanner:")
-                    .and_then(|(_, rest)| matches.get(rest.split(' ').next()?))
+                    .id
+                    .strip_prefix("sensor:osv-scanner:")
+                    .filter(|_| unit.description.is_none())
+                    .and_then(|fingerprint| matches.get(fingerprint))
                     .map(|(p, rule)| {
                         use crate::platform::bounded_label as bounded;
                         format!(
@@ -621,7 +623,10 @@ pub fn render_markdown_with_sensors(
                     .unwrap_or_default();
                 out.push_str(&format!(
                     "- {}{}, note: {}\n",
-                    markdown_inline(&crate::platform::bounded_label(unit, 512)),
+                    markdown_inline(&crate::platform::bounded_label(
+                        &unit.coverage_label(),
+                        1024
+                    )),
                     markdown_inline(&label),
                     markdown_inline(&crate::platform::bounded_label(reason, 1024))
                 ));
@@ -633,8 +638,8 @@ pub fn render_markdown_with_sensors(
         }
         out.push_str("See findings.json and the full coverage ledger for details.\n\n");
     } else {
-        for line in &meta.coverage {
-            out.push_str(&format!("- {}\n", markdown_inline(line)));
+        for unit in &meta.coverage {
+            out.push_str(&format!("- {}\n", markdown_inline(&unit.coverage_line())));
         }
         out.push('\n');
     }
@@ -1393,8 +1398,8 @@ pub fn render_html(file: &FindingsFile, meta: &ReportMeta) -> String {
         "<p class=\"empty\">No coverage ledger was supplied for this report.</p>".to_string()
     } else {
         let mut items = String::from("<ul class=\"coverage\">");
-        for line in &meta.coverage {
-            items.push_str(&format!("<li>{}</li>", html_escape(line)));
+        for unit in &meta.coverage {
+            items.push_str(&format!("<li>{}</li>", html_escape(&unit.coverage_line())));
         }
         items.push_str("</ul>");
         items

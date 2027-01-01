@@ -686,7 +686,7 @@ fn additional_c_host_safety_stop_requires_an_authorized_fresh_attempt() {
 fn additional_d_critic_reconciliation_discloses_incomplete_coverage_counts() {
     let file = FindingsFile::default();
     let meta = omgs::report::ReportMeta {
-        coverage: vec!["blocked: unavailable".into(), "deferred: later".into()],
+        coverage: vec![omgs::ledger::Unit::new("unavailable", "", &[], "blocked"), omgs::ledger::Unit::new("later", "", &[], "deferred")],
         review_limits: vec!["Unfinished work: provider refusal for summary by codex (default) at 2026-01-01T00:00:00Z. Review manually.".into()],
         critic: Some(omgs::critic::CriticReport::default()),
         ..Default::default()
