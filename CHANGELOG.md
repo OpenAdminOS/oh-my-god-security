@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Prevent Windows scratch recovery from blocking metadata reads in another
+  active command.
+
 - Keep OSV matches when another lockfile fails extraction. Report partial
   dependency coverage in the ledger and reports. Ignore advisory prose and
   drop only entries with ambiguous identities. Audits flag filtered local or
