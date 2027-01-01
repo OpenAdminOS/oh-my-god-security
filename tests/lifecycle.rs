@@ -687,6 +687,7 @@ fn additional_d_critic_reconciliation_discloses_incomplete_coverage_counts() {
     let file = FindingsFile::default();
     let meta = omgs::report::ReportMeta {
         coverage: vec!["blocked: unavailable".into(), "deferred: later".into()],
+        review_limits: vec!["Unfinished work: provider refusal for summary by codex (default) at 2026-01-01T00:00:00Z. Review manually.".into()],
         critic: Some(omgs::critic::CriticReport::default()),
         ..Default::default()
     };
@@ -694,6 +695,7 @@ fn additional_d_critic_reconciliation_discloses_incomplete_coverage_counts() {
         omgs::report::render_markdown(&file, &meta),
         omgs::report::render_html(&file, &meta),
     ] {
+        assert!(text.contains("provider refusal") && text.contains("2026-01-01T00:00:00Z"));
         assert!(text.contains("Incomplete coverage: 1 blocked unit(s), 1 deferred unit(s)"));
         assert!(text.contains("blocked units: 1; deferred units: 1"));
         assert!(text.contains("Reconciliation does not establish complete coverage"));

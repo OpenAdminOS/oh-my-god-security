@@ -121,7 +121,9 @@ impl<'a> Pipeline<'a> {
             |brief, workspace, ticket| {
                 let dispatch = |id: &str, model: Option<&str>| {
                     ticket.admit(|m| match (snapshot.managed, m) {
-                        (true, Some(m)) => admit(m, id, model),
+                        (true, Some(m)) => {
+                            req.check(m, id, model).and_then(|_| admit(m, id, model))
+                        }
                         (false, None) => Ok(()),
                         (false, Some(_)) => {
                             Err("run metadata appeared; reload before dispatch".into())
@@ -225,7 +227,7 @@ struct Adapter<'a, F> {
     generator: Option<&'a mut Generate>,
 }
 
-impl<F: FnOnce(&str, Option<&str>) -> Result<()>> FixProvider for Adapter<'_, F> {
+impl<F: Fn(&str, Option<&str>) -> Result<()>> FixProvider for Adapter<'_, F> {
     fn fix(&mut self, brief: &FixBrief, workspace: &Path) -> Result<()> {
         let scope = Scope::whole(workspace)?;
         let files = sources(self.finding, &scope)?;
@@ -235,15 +237,18 @@ impl<F: FnOnce(&str, Option<&str>) -> Result<()>> FixProvider for Adapter<'_, F>
             data["previous_output"] = json!(output);
         }
         let dispatch = self.dispatch.take().ok_or("dispatch already used")?;
-        let build = |n, id: &str, model: Option<&str>| {
-            let text = prompt(n, &data, Some(&self.finding.attack_class))?;
-            dispatch(id, model)?;
-            Ok(text)
-        };
+        let build = |n| prompt(n, &data, Some(&self.finding.attack_class));
         let raw = match &mut self.generator {
-            Some(generate) => generate(&build(self.req.tokens, self.req.id, self.req.model)?)?,
-            None => self.req.generate(build)?,
-        };
+            Some(generate) => {
+                let text = build(self.req.tokens)?;
+                dispatch(self.req.id, self.req.model)?;
+                generate(&text)
+            }
+            None => self.req.generate(build, dispatch),
+        }
+        .inspect_err(|e| {
+            *self.req.state.error.borrow_mut() = Some(platform::escape_controls(&redact(e)))
+        })?;
         let value = parse(&raw, &files)?;
         let mut seen = BTreeSet::new();
         for file in &files {
@@ -410,6 +415,9 @@ mod tests {
                 count.set(count.get() + 1);
                 assert!(!text.contains("DIRTY LIVE CONTENT"));
                 assert_eq!(text.contains("unexpected value"), retry);
+                if retry && case == "corrective" {
+                    return Err("corrective dispatch failed".into());
+                }
                 let (old, new) = if retry {
                     ("checked", "checked_again")
                 } else {
@@ -423,7 +431,7 @@ mod tests {
             })),
             verifier: Box::new(Gate(match case {
                 "retry" => 1,
-                "failed" => 2,
+                "failed" | "corrective" => 2,
                 _ => 0,
             })),
             confirm: Box::new(move |text| {
@@ -452,10 +460,18 @@ mod tests {
             "draft" | "draft_decline" | "draft_stale" => {
                 args.extend([("--draft-pr", Some("owner/repo")), ("--base", Some("main"))])
             }
-            "changed" | "failed" | "export" => args.push(("--export", export.to_str())),
+            "changed" | "failed" | "corrective" | "export" => {
+                args.push(("--export", export.to_str()))
+            }
             _ => (),
         }
         let result = run_with(&args, services);
+        if case == "corrective" {
+            assert!(result
+                .as_ref()
+                .unwrap_err()
+                .contains("corrective dispatch failed"));
+        }
         assert_eq!(
             result.is_ok(),
             matches!(case, "dirty" | "retry" | "export" | "apply" | "draft"),
@@ -470,7 +486,7 @@ mod tests {
         assert_eq!(pushed.get(), case == "draft");
         let expected = match case {
             "blocked" | "exhausted" => 0,
-            "retry" | "failed" => 2,
+            "retry" | "failed" | "corrective" => 2,
             _ => 1,
         };
         assert_eq!(calls.get(), expected, "{case}: {result:?}");
@@ -492,7 +508,7 @@ mod tests {
         }
         assert_eq!(
             export.join("fix.patch").exists(),
-            matches!(case, "export" | "failed")
+            matches!(case, "export" | "failed" | "corrective")
         );
         if matches!(case, "blocked" | "changed") {
             assert!(!record.exists());
@@ -502,7 +518,7 @@ mod tests {
         let proposal = &data["proposal"];
         assert_eq!(
             proposal["status"],
-            if matches!(case, "failed" | "exhausted") {
+            if matches!(case, "failed" | "corrective" | "exhausted") {
                 "NeedsManualReview"
             } else {
                 "VerifiedFixed"
@@ -516,7 +532,14 @@ mod tests {
 
     #[test]
     fn verification_and_budget() {
-        for case in ["dirty", "retry", "failed", "blocked", "exhausted"] {
+        for case in [
+            "dirty",
+            "retry",
+            "failed",
+            "corrective",
+            "blocked",
+            "exhausted",
+        ] {
             exercise(case)
         }
     }

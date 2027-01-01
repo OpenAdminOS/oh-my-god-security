@@ -81,8 +81,13 @@ fn http(port: u16, path: &str, data: Option<Value>, end: Instant) -> Result<Valu
         .ok_or("invalid HTTP")?;
     let mut lines = headers.split("\r\n");
     let mut status = lines.next().unwrap_or_default().split_whitespace();
-    if !matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1")) || status.next() != Some("200") {
+    if !matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
         return Err("HTTP request refused".into());
+    }
+    match status.next() {
+        Some("200") => (),
+        Some(code @ ("429" | "503" | "529")) => return Err(format!("HTTP {code}")),
+        _ => return Err("HTTP request refused".into()),
     }
     let mut length = None;
     for line in lines {
@@ -278,18 +283,213 @@ pub fn diagnostics(as_json: bool, doctor: bool) {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Kind {
+    PolicyRefusal,
+    RateLimited,
+    Unavailable,
+    QuotaExhausted,
+    NotSignedIn,
+    TimedOut,
+    Interrupted,
+    #[default]
+    Other,
+}
+use Kind::*;
+impl Kind {
+    fn message(self, reason: &str) -> String {
+        let step = match self {
+            PolicyRefusal => "The check stays open. Review it manually or use a provider whose terms and access cover this work.",
+            RateLimited | QuotaExhausted => "Wait for the limit to reset.",
+            Unavailable => "Try again when the service recovers.",
+            NotSignedIn => "Sign in to the provider.",
+            TimedOut | Interrupted => "Check whether the request completed before trying again.",
+            Other => "Review the provider diagnostic.",
+        };
+        format!(
+            "{}: {step} Provider message: {reason:?}",
+            json!(self).as_str().unwrap().replace('_', " ")
+        )
+    }
+}
+#[derive(Debug)]
+struct Failure(Kind, String);
+impl From<String> for Failure {
+    fn from(s: String) -> Self {
+        Self(Other, s)
+    }
+}
+impl From<&str> for Failure {
+    fn from(s: &str) -> Self {
+        s.to_owned().into()
+    }
+}
+fn diagnostic(text: &str, prompt: &str) -> Failure {
+    let clean = text.replace(prompt, "[prompt omitted]");
+    let safe = platform::escape_controls(&crate::proof::redact(clean.trim()));
+    let start = safe.char_indices().rev().nth(4095).map_or(0, |(i, _)| i);
+    let s = safe[start..].to_ascii_lowercase();
+    let (kind, at) = [
+        ("flagged for possible", PolicyRefusal),
+        ("reason: content_filter", PolicyRefusal),
+        ("blocked by a content filter", PolicyRefusal),
+        ("blocked by content policy", PolicyRefusal),
+        ("violates our usage policies", PolicyRefusal),
+        ("policy-restricted capacity is unavailable", Other),
+        ("selected model is at capacity", Unavailable),
+        ("server overloaded", Unavailable),
+        ("currently experiencing high demand", Unavailable),
+        ("hit your limit", QuotaExhausted),
+        ("credit balance is too low", QuotaExhausted),
+        ("spend limit exceeded", QuotaExhausted),
+        ("please run /login", NotSignedIn),
+        ("invalid api key", NotSignedIn),
+        ("oauth token expired", NotSignedIn),
+        ("oauth token revoked", NotSignedIn),
+        ("usage limit", QuotaExhausted),
+        ("insufficient_quota", QuotaExhausted),
+        ("quota exceeded", QuotaExhausted),
+        ("exceeded your current quota", QuotaExhausted),
+        ("not logged in", NotSignedIn),
+        ("not signed in", NotSignedIn),
+        ("429 too many requests", RateLimited),
+        ("rate limit exceeded", RateLimited),
+        ("rate_limit_error", RateLimited),
+        ("503 service unavailable", Unavailable),
+        ("529 overloaded", Unavailable),
+        ("overloaded_error", Unavailable),
+        ("http 503", Unavailable),
+        ("http 529", Unavailable),
+    ]
+    .into_iter()
+    .find_map(|(phrase, k)| s.rfind(phrase).map(|i| (k, i)))
+    .or_else(|| (s == "overloaded").then_some((Unavailable, 0)))
+    .unwrap_or((Other, s.len()));
+    let at = start + at;
+    let tail = safe.char_indices().rev().nth(499).map_or(0, |(i, _)| i);
+    let from = tail.min(
+        safe[..at]
+            .char_indices()
+            .rev()
+            .nth(99)
+            .map_or(0, |(i, _)| i),
+    );
+    Failure(kind, safe[from..].chars().take(500).collect())
+}
+
+#[derive(Default)]
+pub(crate) struct Outcome {
+    pub attempts: std::cell::Cell<u32>,
+    pub kind: std::cell::Cell<Option<Kind>>,
+    pub error: std::cell::RefCell<Option<String>>,
+}
 pub(crate) struct Request<'a> {
     pub id: &'a str,
     pub model: Option<&'a str>,
     pub consent: bool,
     pub tokens: usize,
     pub timeout: u64,
+    pub state: &'a Outcome,
+    pub run: Option<&'a Path>,
+    pub fix: Option<&'a str>,
     pub out: &'a Path,
 }
 impl Request<'_> {
+    fn dispatch(
+        &self,
+        end: Instant,
+        id: &str,
+        model: Option<&str>,
+        text: String,
+        admit: impl Fn(&str, Option<&str>) -> Result<()>,
+        send: impl Fn(&str) -> std::result::Result<String, Failure>,
+    ) -> Result<String> {
+        let delay = if cfg!(test) {
+            Duration::from_millis(30)
+        } else {
+            Duration::from_secs(3)
+        };
+        for attempt in 0..=1 {
+            if attempt > 0 {
+                let wake = Instant::now() + delay;
+                while let Some(left) = wake.checked_duration_since(Instant::now()) {
+                    if supervise::check_interrupted().is_err() {
+                        break;
+                    }
+                    std::thread::sleep(left.min(Duration::from_millis(50)));
+                }
+            }
+            remaining(end).map_err(|e| {
+                let kind = if e.contains("interrupted") {
+                    Interrupted
+                } else {
+                    TimedOut
+                };
+                self.state.kind.set(Some(kind));
+                kind.message(&e)
+            })?;
+            admit(id, model).map_err(|e| match self.state.kind.get() {
+                Some(k) if attempt > 0 && k != PolicyRefusal => k.message(&e),
+                _ => e,
+            })?;
+            self.state.attempts.set(self.state.attempts.get() + 1);
+            match send(&text) {
+                Ok(v) => {
+                    self.state.kind.set(None);
+                    return Ok(v);
+                }
+                Err(Failure(kind, reason)) => {
+                    self.state.kind.set(Some(kind));
+                    if attempt == 0
+                        && matches!(kind, RateLimited | Unavailable)
+                        && end.saturating_duration_since(Instant::now()) > delay
+                    {
+                        continue;
+                    }
+                    if kind == PolicyRefusal {
+                        if let Some(run) = self.run {
+                            crate::runmeta::update(run, |m| {
+                                let rows = m.entry("provider_refusals").or_insert(json!([]));
+                                rows.as_array_mut().ok_or("invalid provider_refusals")?.push(json!({
+                                    "time":crate::runmeta::now_unix(),"provider":id,"model":model,
+                                    "fingerprint":self.fix,"reason":reason
+                                }));
+                                Ok(())
+                            })?;
+                        }
+                    }
+                    return Err(kind.message(&reason));
+                }
+            }
+        }
+        unreachable!()
+    }
+    pub fn check(
+        &self,
+        m: &serde_json::Map<String, Value>,
+        id: &str,
+        model: Option<&str>,
+    ) -> Result<()> {
+        let rows = m.get("provider_refusals").and_then(Value::as_array);
+        if let Some(r) = rows.into_iter().flatten().find(|r| {
+            r["provider"] == id
+                && r["model"].as_str() == model
+                && r["fingerprint"].as_str() == self.fix
+        }) {
+            self.state.kind.set(Some(PolicyRefusal));
+            return Err(format!(
+                "Earlier refusal at {}. {}",
+                crate::runmeta::timestamp(r["time"].as_u64().unwrap().saturating_mul(1000)),
+                PolicyRefusal.message(r["reason"].as_str().unwrap())
+            ));
+        }
+        Ok(())
+    }
     pub fn generate(
         &self,
-        prompt: impl FnOnce(usize, &str, Option<&str>) -> Result<String>,
+        build: impl FnOnce(usize) -> Result<String>,
+        admit: impl Fn(&str, Option<&str>) -> Result<()>,
     ) -> Result<String> {
         let _guard = supervise::interruption::Guard::install().map_err(|e| e.to_string())?;
         if matches!(self.id, "claude" | "codex") {
@@ -298,14 +498,24 @@ impl Request<'_> {
                     "hosted service sends content externally and requires --allow-external".into(),
                 );
             }
-            let binary = platform::which(self.id).ok_or("external coding CLI unavailable")?;
-            return self.external(binary, &prompt(self.tokens, self.id, self.model)?);
+            let binary = platform::which(self.id)
+                .ok_or_else(|| Other.message("external coding CLI unavailable"))?;
+            let end = Instant::now() + Duration::from_millis(self.timeout);
+            return self.dispatch(
+                end,
+                self.id,
+                self.model,
+                build(self.tokens)?,
+                admit,
+                |text| self.external(&binary, text, end),
+            );
         }
-        self.local(prompt, &LOCAL)
+        self.local(build, admit, &LOCAL)
     }
     fn local(
         &self,
-        prompt: impl FnOnce(usize, &str, Option<&str>) -> Result<String>,
+        build: impl FnOnce(usize) -> Result<String>,
+        admit: impl Fn(&str, Option<&str>) -> Result<()>,
         runtime: &[(&str, u16)],
     ) -> Result<String> {
         let end = Instant::now() + Duration::from_millis(self.timeout);
@@ -331,31 +541,50 @@ impl Request<'_> {
                 continue;
             };
             let n = self.tokens.min(m.context.unwrap_or(self.tokens));
-            let messages = json!([{"role":"user","content":prompt(n,id,Some(&m.name))?}]);
-            let mut payload = json!({"model":m.name,"messages":messages,"stream":false});
-            let (path, selector) = if id == "ollama" {
-                payload["think"] = json!(false);
-                payload["format"] = json!("json");
-                payload["options"] = json!({"num_ctx":n,"num_predict":OUTPUT});
-                ("/api/chat", "/message/content")
-            } else {
-                payload["max_tokens"] = json!(OUTPUT);
-                ("/v1/chat/completions", "/choices/0/message/content")
+            let send = |text: &str| {
+                let messages = json!([{"role":"user","content":text}]);
+                let mut payload = json!({"model":m.name,"messages":messages,"stream":false});
+                let (path, selector) = if id == "ollama" {
+                    payload["think"] = json!(false);
+                    payload["format"] = json!("json");
+                    payload["options"] = json!({"num_ctx":n,"num_predict":OUTPUT});
+                    ("/api/chat", "/message/content")
+                } else {
+                    payload["max_tokens"] = json!(OUTPUT);
+                    ("/v1/chat/completions", "/choices/0/message/content")
+                };
+                let chat_error = |e: &str| format!("{id} model {}: {e}", m.name);
+                let response = http(port, path, Some(payload), end).map_err(|e| {
+                    Failure(
+                        match e.as_str() {
+                            "HTTP 429" => RateLimited,
+                            "HTTP 503" | "HTTP 529" => Unavailable,
+                            "runtime timeout" => TimedOut,
+                            "proof interrupted before execution" => Interrupted,
+                            _ => Other,
+                        },
+                        chat_error(&e),
+                    )
+                })?;
+                let content = response
+                    .pointer(selector)
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| chat_error("invalid chat response"))?;
+                if content.trim().is_empty() {
+                    return Err(chat_error("empty message content").into());
+                }
+                Ok(content.to_owned())
             };
-            let chat_error = |e: &str| format!("{id} model {}: {e}", m.name);
-            let response = http(port, path, Some(payload), end).map_err(|e| chat_error(&e))?;
-            let content = response
-                .pointer(selector)
-                .and_then(Value::as_str)
-                .ok_or_else(|| chat_error("invalid chat response"))?;
-            if content.trim().is_empty() {
-                return Err(chat_error("empty message content"));
-            }
-            return Ok(content.to_owned());
+            return self.dispatch(end, id, Some(&m.name), build(n)?, admit, send);
         }
-        Err(errors.join(", "))
+        Err(Other.message(&errors.join(", ")))
     }
-    fn external(&self, binary: PathBuf, prompt: &str) -> Result<String> {
+    fn external(
+        &self,
+        binary: &Path,
+        prompt: &str,
+        end: Instant,
+    ) -> std::result::Result<String, Failure> {
         let root = self.out.join(platform::random_nonce().map_err(err)?);
         platform::create_private_dir_new(&root).map_err(err)?;
         let dir = Private(root);
@@ -441,23 +670,46 @@ impl Request<'_> {
         if codex {
             cmd.arg("-");
         }
-        let r = supervise::run_with_stdin(cmd, &limits(self.timeout), stdin);
+        let r = supervise::run_with_stdin(
+            cmd,
+            &limits(remaining(end)?.as_millis().max(1) as u64),
+            stdin,
+        );
         if r.timed_out {
-            return Err("external CLI timed out".into());
+            return Err(Failure(TimedOut, "external CLI timed out".into()));
         }
         if r.interrupted {
-            return Err("external CLI interrupted".into());
+            return Err(Failure(Interrupted, "external CLI interrupted".into()));
         }
         // Capture completeness means both pipes drained cleanly. The supervisor
         // retains a bounded prefix even when the CLI echoes a much larger prompt.
         if r.output_bytes_total > 65536 && (!codex || !r.success) {
             return Err("external CLI exceeded output limit".into());
         }
-        if !r.success || !r.cleanup_complete || !r.capture_complete {
-            let diagnostic = r.output.replace(prompt, "[prompt omitted]");
-            let safe = platform::escape_controls(&crate::proof::redact(&diagnostic));
-            let start = safe.char_indices().rev().nth(499).map_or(0, |(i, _)| i);
-            return Err(format!("external CLI failed: {}", &safe[start..]));
+        let result = (!codex)
+            .then(|| crate::shape::strict_json(&r.stdout).ok())
+            .flatten();
+        if let Some(v) = result.as_ref().filter(|v| v["stop_reason"] == "refusal") {
+            let reason = v["result"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Request refused");
+            return Err(Failure(PolicyRefusal, diagnostic(reason, prompt).1));
+        }
+        if let Some(v) = result.as_ref().filter(|v| v["is_error"] == true) {
+            return Err(diagnostic(
+                v["result"].as_str().unwrap_or("external generation failed"),
+                prompt,
+            ));
+        }
+        if !r.cleanup_complete || !r.capture_complete {
+            return Err("external CLI capture or cleanup incomplete".into());
+        }
+        if !r.success {
+            if result.is_some() {
+                return Err("external generation failed".into());
+            }
+            return Err(diagnostic(&r.output, prompt));
         }
         if codex {
             return String::from_utf8(
@@ -465,10 +717,7 @@ impl Request<'_> {
             )
             .map_err(|_| "invalid message".into());
         }
-        let v = crate::shape::strict_json(&r.stdout).map_err(|_| "invalid external response")?;
-        if v["is_error"] == true {
-            return Err("external generation failed".into());
-        }
+        let v = result.ok_or("invalid external response")?;
         v["result"]
             .as_str()
             .map(String::from)
@@ -550,6 +799,56 @@ mod tests {
         format!("HTTP/1.0 200 OK\r\n\r\n{body}")
     }
     #[test]
+    fn classification() {
+        let prompt = "429 Too Many Requests flagged for possible cybersecurity risk";
+        for (msg, kind) in [
+            (
+                "This content was flagged for possible cybersecurity risk.",
+                PolicyRefusal,
+            ),
+            (
+                "This request has been flagged for possible biological risk.",
+                PolicyRefusal,
+            ),
+            (
+                "Incomplete response returned, reason: content_filter",
+                PolicyRefusal,
+            ),
+            ("blocked by a content filter", PolicyRefusal),
+            (
+                "You hit your limit (usage limit). This request violates our usage policies.",
+                PolicyRefusal,
+            ),
+            ("Selected model is at capacity", Unavailable),
+            ("Server overloaded; retry later", Unavailable),
+            ("currently experiencing high demand", Unavailable),
+            ("Policy-restricted capacity is unavailable", Other),
+            ("You've hit your usage limit", QuotaExhausted),
+            ("You've hit your limit", QuotaExhausted),
+            ("Usage limit reached", QuotaExhausted),
+            ("Credit balance is too low", QuotaExhausted),
+            ("spend limit exceeded", QuotaExhausted),
+            ("Quota exceeded", QuotaExhausted),
+            ("Not logged in", NotSignedIn),
+            ("Please run /login", NotSignedIn),
+            ("Invalid API key", NotSignedIn),
+            ("OAuth token expired", NotSignedIn),
+            ("OAuth token revoked", NotSignedIn),
+            (
+                "exceeded retry limit, last status: 429 Too Many Requests",
+                RateLimited,
+            ),
+            ("usage limit resets later", QuotaExhausted),
+            ("529 overloaded", Unavailable),
+            ("rate limit handling failed", Other),
+        ] {
+            let Failure(actual, reason) =
+                diagnostic(&format!("{prompt} {msg} {}", "é".repeat(900)), prompt);
+            assert_eq!(actual, kind, "{msg}");
+            assert!(reason.chars().count() <= 500 && (kind == Other || reason.contains(msg)));
+        }
+    }
+    #[test]
     fn http_bounds() {
         for reply in [
             "HTTP/1.0 302 Found\r\n\r\n{}".into(),
@@ -598,21 +897,26 @@ mod tests {
             consent: false,
             tokens: 8192,
             timeout: 3000,
+            state: &Outcome::default(),
+            run: None,
+            fix: None,
             out: Path::new("."),
         };
         let (port, server) = serve(
             vec![
                 version.clone(),
                 tags.clone(),
+                "HTTP/1.0 503 Busy\r\n\r\n".into(),
                 ok(json!({"message":{"content":"yes"}})),
             ],
             false,
         );
         assert_eq!(
             req.local(
-                |_, id, model| {
+                |_| Ok("hello".into()),
+                |id, model| {
                     assert_eq!((id, model), ("ollama", Some("z")));
-                    Ok("hello".into())
+                    Ok(())
                 },
                 &[("ollama", port)]
             )
@@ -620,6 +924,7 @@ mod tests {
             "yes"
         );
         let requests = server.join().unwrap();
+        assert_eq!(requests[2], requests[3]);
         assert!(requests[2].starts_with("POST /api/chat HTTP/1.0"));
         assert!(
             requests[2].contains("\"num_ctx\":8192") && requests[2].contains("\"model\":\"z\"")
@@ -634,7 +939,7 @@ mod tests {
         ] {
             let (port, server) = serve(vec![version.clone(), tags.clone(), reply], false);
             let error = req
-                .local(|_, _, _| Ok("hello".into()), &[("ollama", port)])
+                .local(|_| Ok("hello".into()), |_, _| Ok(()), &[("ollama", port)])
                 .unwrap_err();
             assert!(
                 error.contains("model z:") && error.contains(reason),
@@ -647,7 +952,7 @@ mod tests {
             model: Some("d"),
             ..req
         }
-        .local(|_, _, _| panic!(), &[("ollama", port)])
+        .local(|_| panic!(), |_, _| Ok(()), &[("ollama", port)])
         .is_err());
         server.join().unwrap();
         let (port, server) = serve(
@@ -661,10 +966,11 @@ mod tests {
         );
         assert_eq!(
             req.local(
-                |n, _, _| {
+                |n| {
                     assert_eq!(n, 4096);
                     Ok("hello".into())
                 },
+                |_, _| Ok(()),
                 &[("lm-studio", port)]
             )
             .unwrap(),

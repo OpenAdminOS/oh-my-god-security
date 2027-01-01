@@ -174,7 +174,7 @@ pub(crate) struct Dispatch<'a> {
 }
 impl Dispatch<'_> {
     pub(crate) fn admit(
-        self,
+        &self,
         check: impl FnOnce(Option<&Metadata>) -> Result<(), String>,
     ) -> Result<(), String> {
         let run = self.req.run;

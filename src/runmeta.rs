@@ -328,6 +328,33 @@ fn parse(path: &Path, text: &str) -> Result<Map<String, Value>, String> {
 
 /// Counters and budgets are unsigned integers when present, never null.
 pub fn check_numeric_fields(meta: &Map<String, Value>) -> Result<(), String> {
+    if let Some(v) = meta.get("provider_refusals") {
+        let valid = |v: &Value| {
+            v.as_str().is_some_and(|s| {
+                !s.trim().is_empty() && !s.chars().any(crate::platform::display_control)
+            })
+        };
+        for r in v.as_array().ok_or("invalid provider_refusals")? {
+            if !r.as_object().is_some_and(|o| {
+                o.len() == 5 && o.contains_key("model") && o.contains_key("fingerprint")
+            }) || !r["time"].is_u64()
+                || !matches!(
+                    r["provider"].as_str(),
+                    Some("codex" | "claude" | "ollama" | "lm-studio")
+                )
+                || !(r["model"].is_null() || valid(&r["model"]))
+                || !(r["fingerprint"].is_null()
+                    || r["fingerprint"]
+                        .as_str()
+                        .is_some_and(crate::model::is_fingerprint))
+                || !valid(&r["reason"])
+                || r["reason"].as_str().unwrap().chars().count() > 500
+            {
+                return Err("invalid provider_refusals".into());
+            }
+        }
+    }
+
     for key in ["budget_agent_calls", "agent_calls_used", "proof_runs_used"] {
         if meta.get(key).is_some_and(|v| v.as_u64().is_none()) {
             return Err(format!("{key} must be a non-negative integer or absent"));
