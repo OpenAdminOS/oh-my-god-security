@@ -997,7 +997,12 @@ mod offline_tests {
         let mut v = json!({"results":[],"errors":[warning,warning]});
         let count =
             |v: &serde_json::Value| parse_warning_files(&v.to_string()).map(|files| files.len());
+        v["errors"][0]["message"] = json!("�\n".repeat(100_000));
         assert_eq!(count(&v), Ok(1));
+        v["errors"][0] = warning.clone();
+        v["errors"][0]["type"][1][0]["path"] = json!("broken�.swift");
+        assert!(count(&v).is_err());
+        v["errors"][0] = warning.clone();
         for kind in ["Lexical error", "Syntax error"] {
             v["errors"][1]["type"] = json!(kind);
             v["errors"][1]["path"] = json!("other.swift");

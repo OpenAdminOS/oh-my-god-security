@@ -1782,6 +1782,7 @@ fn semgrep_parse_warning_preserves_other_hits_but_blocks_completion() {
     let mut other = hit.clone();
     other.tool = "gitleaks".into();
     fresh.tools_run.push(other.tool.clone());
+    fresh.tools_unavailable.retain(|tool| tool != &other.tool);
     assert!(matches!(
         omgs::remediation::check_report(&[&other], &fresh, false),
         omgs::remediation::Outcome::Pass
