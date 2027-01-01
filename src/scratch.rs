@@ -462,9 +462,14 @@ mod usage {
         // SAFETY: fd is an owned directory descriptor.
         let stream = unsafe { libc::fdopendir(fd) };
         if stream.is_null() {
+            let error = io::Error::last_os_error();
             // SAFETY: fdopendir failed without taking ownership.
             unsafe { libc::close(fd) };
-            return Err(io::Error::last_os_error());
+            // On macOS a child can disappear between openat and fdopendir.
+            if depth > 0 && error.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(());
+            }
+            return Err(error);
         }
         struct Stream(*mut libc::DIR);
         impl Drop for Stream {
