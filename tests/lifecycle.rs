@@ -2227,6 +2227,7 @@ fn failed_handoff_and_sensor_export_leave_every_previous_byte() {
     assert!(!cli(&run, &["handoff"]).status.success());
     assert_eq!(publication_bytes(&run), before);
     let report = omgs::sensors::SensorsReport {
+        osv_extracted: Default::default(),
         tools_run: vec![],
         tools_unavailable: vec![],
         hits: vec![],
@@ -2254,6 +2255,7 @@ fn sensor_export_waits_for_publication_and_invalidates_completion() {
         let worker = std::thread::spawn(move || {
             started.send(()).unwrap();
             let report = omgs::sensors::SensorsReport {
+                osv_extracted: Default::default(),
                 tools_run: vec![],
                 tools_unavailable: vec!["gitleaks".into()],
                 hits: vec![],

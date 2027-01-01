@@ -1617,3 +1617,67 @@ fn restricted_runs_stop_before_workspace_and_dispatch() {
         );
     }
 }
+
+#[test]
+fn osv_fix_requires_packages_in_original_input_through_remediation() {
+    use omgs::sensors::{SensorHit, SensorsReport};
+    struct EmptyRequirements;
+    impl FixProvider for EmptyRequirements {
+        fn fix(&mut self, _: &FixBrief, workspace: &Path) -> Result<(), String> {
+            fs::write(workspace.join("requirements.txt"), "# no packages\n")
+                .map_err(|e| e.to_string())
+        }
+    }
+    let file = "requirements.txt";
+    let x = Fixture::new(file, false);
+    fs::write(x.target.join(file), "example==1\n").unwrap();
+    let mut initial = omgs::sensors::read_report(&x.run).unwrap().unwrap();
+    initial.tools_run = vec!["osv-scanner".into()];
+    let hit = &mut initial.hits[0];
+    hit.tool = "osv-scanner".into();
+    hit.package = Some(omgs::sensors::PackageIdentity {
+        name: "example".into(),
+        version: "1".into(),
+        ecosystem: "PyPI".into(),
+    });
+    fs::write(
+        x.run.join("sensors.json"),
+        serde_json::to_vec(&initial).unwrap(),
+    )
+    .unwrap();
+    let mut after = initial.clone();
+    after.hits.clear();
+    after.osv_extracted.insert("other/yarn.lock".into());
+    assert!(matches!(
+        remediation::check_report(&[&initial.hits[0]], &after, false),
+        Outcome::Unavailable(_)
+    ));
+    let mut complete = after.clone();
+    complete.osv_extracted.insert(file.into());
+    assert_eq!(
+        remediation::check_report(&[&initial.hits[0]], &complete, false),
+        Outcome::Pass
+    );
+    let mut data = [initial, after].into_iter();
+    let source = move |_: &Path, _: &[&SensorHit]| -> Result<SensorsReport, String> {
+        Ok(data.next().unwrap())
+    };
+    let mut gate = remediation::ReportVerifier::new(source);
+    let result =
+        remediation::remediate_with_verifier(&x.req(), &mut EmptyRequirements, &mut gate).unwrap();
+    assert_eq!(
+        result.checks(),
+        ["baseline", "sensor"],
+        "{:?}",
+        result.diagnostics()
+    );
+    assert_eq!(result.status(), Status::NeedsManualReview);
+    assert!(
+        result
+            .diagnostics()
+            .join(" ")
+            .contains("no package extraction evidence"),
+        "{:?}",
+        result.diagnostics()
+    );
+}

@@ -388,8 +388,17 @@ supported OS. Offline flags do not substitute for this enforcement.
   Missing or corrupt databases remain gaps. Exit 128 records OSV-Scanner in
   `tools_run` with a coverage gap because no packages were extracted and no
   dependencies were checked. Dependency files may be absent, empty, unsupported
-  or unreadable. Extraction errors on this exit are failures instead. Only a
-  fixed gap is retained, never the diagnostic text. No dependency resolution, target
+  or unreadable. Extraction errors on this exit are failures instead. On
+  exits 0 and 1, extraction diagnostics preserve validated hits but mark
+  dependency coverage partial and block OSV fix verification. This includes
+  Yarn version warnings and zero-package inputs. Only diagnostics outside the
+  JSON are searched. A filename can trigger a stricter result. Ambiguous source
+  paths, package identities and advisory IDs are omitted with a counted gap.
+  Advisory prose is ignored. Partial coverage creates a blocked ledger unit.
+  Verification requests `--all-packages` and requires a versioned package in
+  the original file in the fresh JSON. Removal, renaming or empty extraction
+  requires manual review. Extraction evidence stays in memory. Only fixed
+  gaps are retained, never diagnostic text. No dependency resolution, target
   builds, tests or package scripts are requested.
 
 OSV database downloads remain a separate explicit network opt-in. The download

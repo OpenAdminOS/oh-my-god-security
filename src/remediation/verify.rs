@@ -40,10 +40,14 @@ pub type SandboxVerifier =
 
 impl Default for SandboxVerifier {
     fn default() -> Self {
-        Self::new(|workspace, _| {
+        Self::new(|workspace, hits| {
             let scope = crate::policy::Scope::whole(workspace)?;
             scan(workspace, |_, artifacts| {
-                crate::sensors::run_sensors(&scope, artifacts)
+                crate::sensors::scan_with_inventory(
+                    &scope,
+                    artifacts,
+                    hits.iter().any(|h| h.tool == "osv-scanner"),
+                )
             })
         })
     }
@@ -110,6 +114,11 @@ where
                             .symlink_metadata()
                             .is_ok_and(|m| m.is_file() && !platform::is_link(&m))
                     {
+                        if hit.tool == "osv-scanner" {
+                            return Unavailable(
+                                "original dependency input is missing or replaced".into(),
+                            );
+                        }
                         return Fail("original sensor input is missing or replaced".into());
                     }
                 }
@@ -176,6 +185,11 @@ pub fn check_report(original: &[&SensorHit], fresh: &SensorsReport, baseline: bo
     for old in original {
         if !fresh.tools_run.contains(&old.tool) || fresh.tools_unavailable.contains(&old.tool) {
             return Unavailable("required sensor unavailable or did not complete".into());
+        }
+        if !baseline && old.tool == "osv-scanner" && !fresh.osv_extracted.contains(&old.file) {
+            return Unavailable(
+                "no package extraction evidence for original dependency file".into(),
+            );
         }
         let found = fresh
             .hits
@@ -380,6 +394,7 @@ fn scan_uses_private_disposable_artifacts() {
         std::fs::write(artifacts.join("output"), "fixture").unwrap();
         dir = Some(artifacts.to_owned());
         SensorsReport {
+            osv_extracted: Default::default(),
             tools_run: vec!["fixture".into()],
             tools_unavailable: vec![],
             hits: vec![],

@@ -1612,6 +1612,40 @@ fn invalid_bundle_is_a_gap_even_when_path_has_an_executable() {
 }
 
 #[test]
+fn osv_mixed_lockfiles_keep_hits_and_block_verification() {
+    if !ready() {
+        return;
+    }
+    let f = Fixture::new();
+    f.database();
+    std::fs::write(f.target.join("package-lock.json"), "{bad").unwrap();
+    f.tool("osv-scanner", &osv().to_string(), 1);
+    let report = omgs::sensors::read_report(&f.init("mixed"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.hits.len(), 1);
+    assert_eq!(report.hits[0].rule, "OSV-fixture");
+    f.tool("osv-scanner", r#"{"results":[]}"#, 0);
+    let fresh = omgs::sensors::read_report(&f.init("rescan"))
+        .unwrap()
+        .unwrap();
+    for scan in [&report, &fresh] {
+        assert_eq!(scan.tools_run, ["osv-scanner"]);
+        assert!(scan
+            .gaps
+            .iter()
+            .any(|g| g.starts_with("osv-scanner: partial dependency coverage")));
+        assert!(omgs::report::sensor_section(Some(scan), false)
+            .contains("osv-scanner coverage: partial"));
+        assert!(!serde_json::to_string(scan).unwrap().contains("raw-secret"));
+    }
+    assert!(matches!(
+        omgs::remediation::check_report(&[&report.hits[0]], &fresh, false),
+        omgs::remediation::Outcome::Unavailable(_)
+    ));
+}
+
+#[test]
 fn osv_empty_and_failed_extraction_are_distinct() {
     if !ready() {
         return;
@@ -1829,5 +1863,78 @@ fn semgrep_keeps_unambiguous_hits_and_blocks_incomplete_coverage() {
             omgs::remediation::check_report(&[&report.hits[0]], &fresh, false),
             omgs::remediation::Outcome::Unavailable(_)
         ));
+    }
+}
+
+#[test]
+fn osv_diagnostics_are_separate_from_advisories_and_partial_results_are_blocked() {
+    if !ready() {
+        return;
+    }
+    let f = Fixture::new();
+    f.database();
+    let mut doc = osv();
+    doc["results"][0]["packages"][0]["vulnerabilities"][0]["details"] =
+        json!("error running skipped �");
+    f.tool("osv-scanner", &doc.to_string(), 1);
+    let clean = omgs::sensors::read_report(&f.init("prose"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(clean.hits.len(), 1);
+    assert!(
+        !clean.gaps.iter().any(|g| g.starts_with("osv-scanner:")),
+        "{:?}",
+        clean.gaps
+    );
+    for marker in ["yarn.lock", "Gemfile.lock", "bad-name"] {
+        if marker == "bad-name" {
+            let mut bad = doc["results"][0].clone();
+            bad["source"]["path"] = json!("bad�");
+            doc["results"].as_array_mut().unwrap().push(bad);
+            f.tool("osv-scanner", &doc.to_string(), 1);
+        } else {
+            std::fs::write(f.target.join(marker), "broken").unwrap();
+        }
+        let run = f.init(marker);
+        let report = omgs::sensors::read_report(&run).unwrap().unwrap();
+        assert!(report.osv_partial(), "{report:?}");
+        assert_eq!(report.hits.len(), 1);
+        assert!(!serde_json::to_string(&report)
+            .unwrap()
+            .contains("raw-secret"));
+        let ledger = read(&run.join("coverage-ledger.json"));
+        let unit = ledger["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| {
+                u["id"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("inventory:sensor-partial:osv-scanner:")
+            })
+            .unwrap();
+        assert_eq!(unit["status"], "blocked");
+        assert!(omgs::critic::critique_run(&run)
+            .unwrap()
+            .gaps
+            .iter()
+            .any(|g| g.contains(unit["id"].as_str().unwrap())));
+        let out = f.cli(&[
+            "report",
+            "--findings",
+            run.join("findings.json").to_str().unwrap(),
+            "--out",
+            run.to_str().unwrap(),
+        ]);
+        assert!(out.status.success());
+        for name in ["REPORT.md", "REPORT.html"] {
+            let report = std::fs::read_to_string(run.join(name)).unwrap();
+            assert!(report.contains("partial OSV dependency coverage"));
+            assert!(!report.contains("raw-secret"));
+        }
+        if marker != "bad-name" {
+            std::fs::remove_file(f.target.join(marker)).unwrap();
+        }
     }
 }

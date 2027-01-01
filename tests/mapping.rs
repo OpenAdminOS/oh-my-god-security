@@ -302,6 +302,7 @@ fn t09_t49_native_map_and_architecture_array_contracts_are_explicit() {
 #[test]
 fn t47_sensor_skip_summary_seeds_an_unresolved_inventory_unit() {
     let report = omgs::sensors::SensorsReport {
+        osv_extracted: Default::default(),
         tools_run: vec!["synthetic".into()],
         tools_unavailable: vec![],
         hits: vec![],
