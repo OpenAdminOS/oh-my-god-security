@@ -274,6 +274,17 @@ test('disclosures are visible as text separately from open work', async ({ page 
   await expect(page.locator('img')).toHaveCount(0)
   await expect(page.getByText(/Review incomplete/)).toHaveCount(0)
 })
+test('partial scan paths remain visible alongside ledger and disclosed limits', async ({ page }) => {
+  const gap = 'semgrep: partial results; unparsed <sample>.rs'
+  await page.evaluate((gap) => Object.assign(report, {
+    reviewed: true, reasons: ['blocked unit inventory:sensor-partial:semgrep:abc'],
+    gaps: [gap, gap, 'tool: failed'], disclosedLimits: ['Scanner limit: tool: failed'],
+  }), gap)
+  await load(page)
+  await expect(page.getByText(gap, { exact: true })).toBeVisible()
+  await expect(page.getByText(/tool: failed/)).toHaveCount(1)
+  await expect(page.locator('.review-state p')).toContainText('inventory:sensor-partial:semgrep:abc')
+})
 test('shows why a draft is unavailable', async ({ page }) => {
   await page.evaluate(() => (report.prError = 'Install gh to continue.'))
   await load(page)

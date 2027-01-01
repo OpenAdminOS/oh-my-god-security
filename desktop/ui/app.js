@@ -234,6 +234,15 @@ function dashboard() {
     limits.open = true
     content.append(limits)
   }
+  if (report.disclosedLimits) {
+    const listed = new Set(report.disclosedLimits.map((line) => line.replace(/^Scanner (?:limit|unavailable): /, '')))
+    const details = [...new Set(gaps)].filter((gap) => !listed.has(gap) && !reasons.includes(gap))
+    if (details.length) {
+      const scanner = disclosure('Scanner details', details)
+      scanner.open = true
+      content.append(scanner)
+    }
+  }
   if (reasons.length) {
     const first = reasons[0].replace(/^One /, 'one ').replace(/\.$/, '')
     const details = disclosure('Open items', reasons)
