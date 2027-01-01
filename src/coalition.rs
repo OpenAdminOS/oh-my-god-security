@@ -2802,6 +2802,14 @@ mod tests {
         let protected = Path::new("/Volumes/protected");
         assert!(recover_with(&root, &api, &mut |_| crate::tcc::admit_path(protected)).is_err());
         assert!(recover_with(&root, &api, &mut |_| Err(io::ErrorKind::NotFound.into())).is_err());
+        let replaced = recover_with(&root, &api, &mut |path| {
+            std::fs::remove_dir(path)?;
+            std::os::unix::fs::symlink("missing-target", path)?;
+            Err(io::ErrorKind::NotFound.into())
+        });
+        assert_eq!(replaced.unwrap_err().kind(), io::ErrorKind::NotFound);
+        std::fs::remove_file(&dir).unwrap();
+        platform::create_private_dir_new(&dir).unwrap();
         let denied = recover_with(&root, &api, &mut |path| {
             std::fs::remove_dir(path)?;
             crate::tcc::admit_path_with_volume(path, &mut |_| {
