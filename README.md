@@ -517,9 +517,10 @@ Unidentified standalone legacy runs remain chargeable, but cannot start a linked
 If a script uses this exit code to decide whether to merge, add `--require-no-limits` to
 keep the previous exit status of 1 in these cases. Run `omgs critic --run DIR --require-no-limits`
 before `omgs gate`. Read the limits in REPORT.md, REPORT.html or HANDOFF.md. Both modes disclose
-unavailable scanners, files over Semgrep's target size limit and complete failures of other
-scanners. A failed Semgrep scan blocks both modes, even if its only process fails or no
-batch starts. Scanner hits and seeded omissions still require review.
+unavailable scanners and complete failures of other scanners without ledger units.
+A failed Semgrep scan blocks both modes, even when setup fails before the first batch.
+Files over Semgrep's 1,000,000 byte limit count as skipped input. Both modes require
+review of that ledger unit even though the report also lists the size limit.
 
 For evaluations saved before this version, rerun the evaluator or use `--require-no-limits`.
 Older evaluations may record incomplete sampling only in `gaps`, which the default critic

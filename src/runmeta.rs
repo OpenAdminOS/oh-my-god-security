@@ -427,13 +427,23 @@ pub(crate) fn with_lock_file_checked<T>(
     let file = opened.map_err(|e| format!("open lock {}: {e}", lock_path.display()))?;
     crate::platform::check_private_file(&file)
         .map_err(|e| format!("storage {}: {e}", lock_path.display()))?;
+    let timeout = std::time::Duration::from_secs(30);
+    // Exercise contention on the real scratch lock without a full wait in CLI tests.
+    #[cfg(debug_assertions)]
+    let timeout = if lock_path.ends_with(".omgs-scratch.lock")
+        && std::env::var_os("OMGS_TEST_SHORT_SCRATCH_LOCK").is_some()
+    {
+        std::time::Duration::from_millis(50)
+    } else {
+        timeout
+    };
     let start = std::time::Instant::now();
     loop {
         check().map_err(|e| e.to_string())?;
         match file.try_lock() {
             Ok(()) => break,
             Err(std::fs::TryLockError::WouldBlock) => {
-                if start.elapsed() > std::time::Duration::from_secs(30) {
+                if start.elapsed() > timeout {
                     return Err(format!("timed out waiting for {}", lock_path.display()));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));

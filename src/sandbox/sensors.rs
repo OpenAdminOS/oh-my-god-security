@@ -282,15 +282,9 @@ fn prepare_input(
     }
     if semgrep && budget.semgrep_oversized > 0 {
         gaps.push(format!(
-            "{} input files exceed Semgrep's 1000000 byte target limit; not scanned by Semgrep; {} manifest records omitted",
-            budget.semgrep_oversized, budget.semgrep_oversized-budget.size_manifest.len()
+            "{} input files exceed Semgrep's 1000000 byte target limit; not scanned by Semgrep",
+            budget.semgrep_oversized
         ));
-        gaps.extend(
-            budget
-                .size_manifest
-                .into_iter()
-                .map(|record| format!("input skip: {record}")),
-        );
     }
     result?;
     if !split {
@@ -756,29 +750,20 @@ struct InputBudget {
     skipped: usize,
     files: Vec<InputFile>,
     semgrep_oversized: usize,
-    size_manifest: Vec<String>,
     semgrep: bool,
     manifest: Vec<String>,
 }
 impl InputBudget {
     fn skip(&mut self, path: &Path, reason: &str) {
         self.skipped += 1;
-        self.record(path, reason, false);
-    }
-    fn record(&mut self, path: &Path, reason: &str, size_limit: bool) {
-        if self.manifest.len() + self.size_manifest.len() < 128 {
+        if self.manifest.len() < 128 {
             let path = if path.as_os_str().is_empty() {
                 ".".into()
             } else {
                 crate::paths::display(path)
             };
             let shortened: String = path.chars().take(1024).collect();
-            let records = if size_limit {
-                &mut self.size_manifest
-            } else {
-                &mut self.manifest
-            };
-            records.push(
+            self.manifest.push(
                 serde_json::json!({
                     "path": shortened, "path_truncated": path.chars().count() > 1024,
                     "reason": reason,
@@ -826,10 +811,9 @@ fn copy_input(
                 if bytes.len() > crate::sensors::SEMGREP_MAX_TARGET_BYTES {
                     budget.semgrep_oversized += 1;
                     if budget.semgrep {
-                        budget.record(
+                        budget.skip(
                             &path,
                             "Semgrep target byte limit; file staged but not scanned",
-                            true,
                         );
                     }
                 }
@@ -1785,10 +1769,10 @@ mod semgrep_input_tests {
         )
         .unwrap();
         assert!(dest.join("large.ts").is_file());
-        assert_eq!(budget.skipped, 0);
+        assert_eq!(budget.skipped, 1);
         assert_eq!(budget.semgrep_oversized, 1);
-        assert!(budget.size_manifest[0].contains("large.ts"));
-        assert!(budget.size_manifest[0].contains("Semgrep target byte limit"));
+        assert!(budget.manifest[0].contains("large.ts"));
+        assert!(budget.manifest[0].contains("Semgrep target byte limit"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

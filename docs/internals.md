@@ -829,10 +829,14 @@ Skipped input manifests belong to their inventory unit. Partial Semgrep results 
 dependency coverage with seeded units require review. Close each unit with evidence or an
 explicit scope disposition. A failed Semgrep scan blocks both critic modes, including
 a failure before any batch starts, failure of a single process, malformed output,
-capture overflow and incomplete cleanup. Unavailable scanners, files over the
-Semgrep target size limit and failures of other scanners without ledger units are
-disclosed without failing either mode. A Semgrep gap of either kind prevents
-automatic verification of a Semgrep fix.
+capture overflow and incomplete cleanup. When Semgrep and local rules are
+available, failures in scratch recovery, occurrence randomness or interruption
+setup mark the entire input unchecked. Files over Semgrep's target limit
+contribute to the blocked input unit and its bounded manifest. The separate
+size count remains visible after review. Unavailable scanners, missing local
+rules and failures of other scanners without ledger units are disclosed
+without failing either mode. Any Semgrep gap prevents automatic verification
+of a Semgrep fix.
 
 Every finalized record needs a current independent verdict. Empty reviews still require
 completed verifier and evaluator attempts. They can omit `evaluation.json`. Supplied evaluations

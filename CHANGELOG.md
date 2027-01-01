@@ -8,10 +8,11 @@
   limits and optional scanner limits.
   Scanner hits and omissions with ledger units still require dispositions.
   Blocked units still fail with a reason alone, without requiring a reference.
-  Both modes disclose unavailable scanners, files over Semgrep's target size
-  limit and failures of other scanners without ledger units, including package
-  extraction failures that checked no dependencies. A failed Semgrep scan
-  blocks both modes even when no batch succeeds.
+  Both modes disclose unavailable scanners and failures of other scanners
+  without ledger units, including package extraction failures that checked
+  no dependencies. Failed Semgrep scans block both modes even when setup
+  fails before the first batch. Files over Semgrep's target size limit
+  still require review of the skipped input unit.
   For evaluations saved before this version, rerun the evaluator or use
   `--require-no-limits`. Older evaluations may record incomplete sampling only in `gaps`.
 

@@ -193,23 +193,29 @@ pub(crate) fn scan_with_inventory(
         hits: Vec::new(),
         gaps: Vec::new(),
     };
-    if let Err(e) = crate::scratch::recover() {
+    // A shared setup failure prevents all installed scanners from starting.
+    // Preserve the optional limit when Semgrep could not have run anyway.
+    let setup_failure = |mut report: SensorsReport, reason: String| {
+        let configured = SCANNERS.iter().any(|scanner| {
+            scanner.name() == "semgrep"
+                && scanner.missing_prerequisite().is_none()
+                && matches!(scanner.resolve(), Ok(Some(_)))
+        });
+        report.gaps.push(if configured {
+            format!("{PARTIAL_SEMGREP}; whole input was not checked; {reason}")
+        } else {
+            reason
+        });
         report
-            .gaps
-            .push(format!("scratch recovery unavailable: {e}"));
-        return report;
+    };
+    if let Err(e) = crate::scratch::recover() {
+        return setup_failure(report, format!("scratch recovery unavailable: {e}"));
     }
     let Ok(mut identities) = OccurrenceCoordinator::new() else {
-        report
-            .gaps
-            .push("sensor occurrence randomness unavailable".into());
-        return report;
+        return setup_failure(report, "sensor occurrence randomness unavailable".into());
     };
     let Ok(_signals) = crate::supervise::interruption::Guard::install() else {
-        report
-            .gaps
-            .push("cannot install sensor interruption guard".into());
-        return report;
+        return setup_failure(report, "cannot install sensor interruption guard".into());
     };
     for scanner in SCANNERS {
         if crate::supervise::interruption::pending() {
@@ -668,8 +674,7 @@ fn warning_files(
         if error["code"].as_i64() != Some(code.into())
             || error["level"] != "warn"
             || !crate::paths::safe_relative(Path::new(path))
-            || (matching
-                && (path.contains(char::REPLACEMENT_CHARACTER) || path.contains(char::is_control)))
+            || (matching && path.contains(char::REPLACEMENT_CHARACTER))
             || (!error["rule_id"].is_null()
                 && (!matching
                     || text(&error["rule_id"])?
@@ -701,7 +706,16 @@ fn warning_files(
             }
         }
         if matching {
-            if !targets.iter().any(|p| p == Path::new(path)) {
+            // Compare raw names before display escaping. A control-bearing
+            // name must match exactly, even across path normalization.
+            let exact = path.contains(char::is_control);
+            if !targets.iter().any(|p| {
+                if exact {
+                    p.as_os_str() == path
+                } else {
+                    p == Path::new(path)
+                }
+            }) {
                 return Err(());
             }
             incomplete.insert(crate::paths::display(Path::new(path)));
@@ -1243,26 +1257,23 @@ fn size_summary(gap: &str) -> bool {
         })
 }
 
-fn input_summary(gap: &str) -> bool {
-    // A quoted path in a manifest must never create a second ledger unit.
-    !gap.split_once(": ")
-        .is_some_and(|(_, detail)| detail.starts_with("input skip: "))
-        && gap.contains("input entries/subtrees skipped")
-}
-
 pub(crate) fn ledger_gap(gap: &str) -> bool {
-    input_summary(gap) || gap.starts_with(PARTIAL_SEMGREP) || gap.starts_with(PARTIAL_OSV)
+    gap.contains("input entries/subtrees skipped")
+        || gap.starts_with(PARTIAL_SEMGREP)
+        || gap.starts_with(PARTIAL_OSV)
 }
 
-/// Consecutive manifest rows belong to one scanner's staging omission
-/// or Semgrep size disclosure. Unmatched rows remain standalone limits.
+/// Only consecutive manifest rows for the same scanner belong to a seeded
+/// omission. Unmatched rows must remain visible as standalone limits.
 pub(crate) fn gap_rows(report: &SensorsReport) -> impl Iterator<Item = (&str, bool)> {
     let mut manifest_tool = None;
     report.gaps.iter().map(move |gap| {
         let (tool, detail) = gap.split_once(": ").unwrap_or(("", gap));
         let manifest = manifest_tool == Some(tool) && detail.starts_with("input skip: ");
         if !manifest {
-            manifest_tool = (input_summary(gap) || size_summary(gap)).then_some(tool);
+            manifest_tool = gap
+                .contains("input entries/subtrees skipped")
+                .then_some(tool);
         }
         (gap.as_str(), manifest)
     })

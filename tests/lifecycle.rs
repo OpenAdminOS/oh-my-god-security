@@ -3326,6 +3326,9 @@ fn semgrep_batch_gaps_block_both_critics_and_are_published_once() {
     let run = finished_review();
     let mut gaps:Vec<String>=[
         "whole input was not checked",
+        "whole input was not checked; scratch recovery unavailable",
+        "whole input was not checked; sensor occurrence randomness unavailable",
+        "whole input was not checked; cannot install sensor interruption guard",
         "batch count limit",
         "overall deadline",
         "batch staging interrupted",
@@ -3405,7 +3408,8 @@ fn semgrep_batch_gaps_block_both_critics_and_are_published_once() {
             } else {
                 gap.clone()
             };
-            assert_eq!(text.matches(&value).count(), 1, "{name}: {value}");
+            let expected = gaps.iter().filter(|other| other.contains(gap)).count();
+            assert_eq!(text.matches(&value).count(), expected, "{name}: {value}");
             assert!(text.contains(&format!(
                 "Original scanner gap (see coverage ledger): {value}"
             )));
@@ -3414,17 +3418,85 @@ fn semgrep_batch_gaps_block_both_critics_and_are_published_once() {
 }
 
 #[test]
-fn semgrep_size_and_absence_and_other_scanner_failures_only_disclose() {
+fn semgrep_size_omission_blocks_until_reviewed_in_both_modes() {
     let run = finished_review();
-    let size="semgrep: 1 input files exceed Semgrep's 1000000 byte target limit; not scanned by Semgrep; 0 manifest records omitted";
+    let summary = "semgrep: 1 input entries/subtrees skipped; 0 manifest records omitted";
+    let size =
+        "semgrep: 1 input files exceed Semgrep's 1000000 byte target limit; not scanned by Semgrep";
     let manifest = "semgrep: input skip: oversized.rs";
+    let doc = json!({"tools_run":["semgrep"],"tools_unavailable":[],"hits":[],"gaps":[summary,manifest,size]});
+    let report = omgs::shape::sensors(&doc.to_string()).unwrap();
+    let mut ledger = omgs::ledger::Ledger::default();
+    omgs::sensors::seed_units(&report, &mut ledger);
+    assert_eq!(ledger.units.len(), 1);
+    let id = "inventory:sensor-input:0";
+    assert_eq!(ledger.units[0].id, id);
+    run.put("sensors.json", doc);
+    run.put("coverage-ledger.json", json!(ledger));
+    for args in [vec!["critic"], vec!["critic", "--require-no-limits"]] {
+        let out = cli(&run, &args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains(id));
+    }
+    omgs::runmeta::write_atomic(
+        &run.0.join("review.md"),
+        "Reviewed oversized.rs manually and checked the omitted input.",
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"))
+        .args(["ledger", "set", "--ledger"])
+        .arg(run.0.join("coverage-ledger.json"))
+        .args([
+            "--unit",
+            id,
+            "--status",
+            "covered",
+            "--evidence",
+            "review.md",
+            "--note",
+            "Reviewed the omitted input manually",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for args in [vec!["critic"], vec!["critic", "--require-no-limits"]] {
+        let out = cli(&run, &args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains(size));
+    }
+    assert!(publish_report(&run, &[], &run.0).status.success());
+    for name in ["REPORT.md", "REPORT.html"] {
+        let text = std::fs::read_to_string(run.0.join(name)).unwrap();
+        for gap in [summary, manifest, size] {
+            let value = if name.ends_with("html") {
+                omgs::html_escape(gap)
+            } else {
+                gap.to_string()
+            };
+            assert_eq!(text.matches(&value).count(), 1, "{name}: {gap}");
+        }
+    }
+}
+
+#[test]
+fn semgrep_absence_and_other_scanner_failures_only_disclose() {
+    let run = finished_review();
     let missing = "semgrep: not present on PATH";
     let other = "gitleaks: scan failed, timed out, or output incomplete (exit=7)";
-    for (tools, unavailable, gaps) in [
-        (json!(["semgrep"]), json!([]), vec![size, manifest, other]),
-        (json!([]), json!(["semgrep"]), vec![missing, other]),
+    for missing in [
+        missing,
+        "semgrep: local rules required; registry fetching is disabled inside MXC",
     ] {
-        let doc = json!({"tools_run":tools,"tools_unavailable":unavailable,"hits":[],"gaps":gaps});
+        let gaps = vec![missing, other];
+        let doc = json!({"tools_run":[],"tools_unavailable":["semgrep"],"hits":[],"gaps":gaps});
         let report = omgs::shape::sensors(&doc.to_string()).unwrap();
         let mut ledger = omgs::ledger::Ledger::default();
         omgs::sensors::seed_units(&report, &mut ledger);
