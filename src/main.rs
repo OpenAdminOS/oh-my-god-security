@@ -4353,7 +4353,7 @@ fn cmd_route(args: &[String]) -> Result<(), String> {
                 c.roles
                     .get(&role)
                     .map(|e| e.model.clone())
-                    .ok_or_else(|| "role absent from execution contract".to_string())
+                    .ok_or_else(|| omgs::contract::missing_role(&role))
             }
         } else if default_route && !refused.is_empty() {
             Err(format!(

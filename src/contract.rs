@@ -525,13 +525,13 @@ pub fn check_publication(m: &Map<String, Value>) -> Result<(), String> {
     Ok(())
 }
 
+pub fn missing_role(role: &str) -> String {
+    format!("locked execution contract has no {role} role; declare it before locking a new run")
+}
+
 pub fn check_model(m: &Map<String, Value>, role: &str, model: &str) -> Result<(), String> {
     if let Some(c) = load(m)? {
-        let execution = c.roles.get(role).ok_or_else(|| {
-            format!(
-                "locked execution contract has no {role} role; declare it before locking a new run"
-            )
-        })?;
+        let execution = c.roles.get(role).ok_or_else(|| missing_role(role))?;
         if execution.model != model {
             return Err("model label/route differs from locked execution contract".into());
         }
