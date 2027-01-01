@@ -1886,6 +1886,22 @@ fn osv_diagnostics_are_separate_from_advisories_and_partial_results_are_blocked(
         "{:?}",
         clean.gaps
     );
+    std::fs::write(f.target.join("filtered"), "").unwrap();
+    let run = f.init("filtered");
+    let filtered = omgs::sensors::read_report(&run).unwrap().unwrap();
+    assert!(filtered
+        .gaps
+        .iter()
+        .any(|g| g.contains("unpinned dependencies")));
+    assert!(!filtered.osv_partial());
+    assert!(!read(&run.join("coverage-ledger.json"))["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|u| u["id"]
+            .as_str()
+            .unwrap()
+            .starts_with("inventory:sensor-partial:osv-scanner:")));
     for marker in ["yarn.lock", "Gemfile.lock", "bad-name"] {
         if marker == "bad-name" {
             let mut bad = doc["results"][0].clone();

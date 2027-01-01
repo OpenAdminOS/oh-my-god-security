@@ -116,7 +116,7 @@ where
                     {
                         if hit.tool == "osv-scanner" {
                             return Unavailable(
-                                "original dependency input is missing or replaced".into(),
+                                "original dependency input is missing or replaced, manual review required".into(),
                             );
                         }
                         return Fail("original sensor input is missing or replaced".into());
@@ -141,6 +141,23 @@ where
                 let Some(before) = &self.baseline else {
                     return Unavailable("missing baseline report".into());
                 };
+                // A previously safe copy must not stand in for a dropped
+                // vulnerable one. Consolidation also needs manual review.
+                for hit in hits.iter().filter(|h| h.tool == "osv-scanner") {
+                    if let Some(pkg) = &hit.package {
+                        let count = |r: &SensorsReport| {
+                            r.osv_extracted
+                                .versions(&hit.file, pkg)
+                                .map_or(0, |v| v.len())
+                        };
+                        if count(&report) < count(before) {
+                            return Unavailable(
+                                "package versions removed or consolidated, manual review required"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
                 for h in &report.hits {
                     if hits.iter().any(|old| same_issue(old, h))
                         && !before
@@ -162,7 +179,7 @@ fn same_issue(a: &SensorHit, b: &SensorHit) -> bool {
     a.tool == b.tool
         && a.rule == b.rule
         && match (&a.package, &b.package) {
-            (Some(a), Some(b)) => a.name == b.name && a.ecosystem == b.ecosystem,
+            (Some(a), Some(b)) => crate::sensors::OsvInventory::same_package(a, b),
             _ => true,
         }
 }
@@ -186,15 +203,26 @@ pub fn check_report(original: &[&SensorHit], fresh: &SensorsReport, baseline: bo
         if !fresh.tools_run.contains(&old.tool) || fresh.tools_unavailable.contains(&old.tool) {
             return Unavailable("required sensor unavailable or did not complete".into());
         }
-        if !baseline && old.tool == "osv-scanner" && !fresh.osv_extracted.contains(&old.file) {
-            return Unavailable(
-                "no package extraction evidence for original dependency file".into(),
-            );
-        }
         let found = fresh
             .hits
             .iter()
             .any(|h| same_issue(old, h) && same_file(old, h));
+        if !baseline && old.tool == "osv-scanner" {
+            let Some(pkg) = &old.package else {
+                return Unavailable("missing original package identity".into());
+            };
+            let Some(versions) = fresh.osv_extracted.versions(&old.file, pkg) else {
+                return Unavailable(
+                    "original package missing or renamed, removal requires manual review".into(),
+                );
+            };
+            if versions.contains("") || (!found && versions.contains(&pkg.version)) {
+                return Unavailable(
+                    "unversioned package or original version still present, manual review required"
+                        .into(),
+                );
+            }
+        }
         if baseline != found {
             return Fail(
                 if found {
@@ -404,4 +432,56 @@ fn scan_uses_private_disposable_artifacts() {
     .unwrap();
     assert_eq!(report.tools_run, ["fixture"]);
     assert!(!dir.unwrap().exists());
+}
+
+#[test]
+fn osv_requires_versioned_evidence_for_the_original_package() {
+    use crate::sensors::PackageIdentity;
+    for (file, eco, name, upgraded) in [
+        ("package-lock.json", "npm", "lodash", "lodash"),
+        ("yarn.lock", "npm", "lodash", "lodash"),
+        ("requirements.txt", "PyPI", "Django", "django"),
+        ("requirements.txt", "PyPI", "Some_Pkg.test", "some-pkg-test"),
+    ] {
+        let mut old: SensorHit = serde_json::from_value(serde_json::json!({
+            "tool":"osv-scanner","file":file,"rule":"OSV-1","vendored":false,"class":"code","fingerprint":"test"
+        })).unwrap();
+        old.package = Some(PackageIdentity {
+            name: name.into(),
+            version: "1".into(),
+            ecosystem: eco.into(),
+        });
+        let mut fresh = SensorsReport {
+            osv_extracted: Default::default(),
+            tools_run: vec![old.tool.clone()],
+            tools_unavailable: vec![],
+            hits: vec![],
+            gaps: vec![],
+        };
+        for (ecosystem, other) in [(eco, "lodahs"), ("other", name), (eco, "ms")] {
+            fresh.osv_extracted.record(file, ecosystem, other, "2");
+        }
+        assert!(matches!(
+            check_report(&[&old], &fresh, false),
+            Unavailable(_)
+        ));
+        fresh.osv_extracted.record(file, eco, upgraded, "2");
+        fresh.osv_extracted.record(file, eco, upgraded, "3");
+        assert_eq!(check_report(&[&old], &fresh, false), Pass);
+        for bad in ["", "1"] {
+            let mut mixed = fresh.clone();
+            mixed.osv_extracted.record(file, eco, name, bad);
+            assert!(matches!(
+                check_report(&[&old], &mixed, false),
+                Unavailable(_)
+            ));
+        }
+        fresh.hits.push(old.clone());
+        assert!(matches!(check_report(&[&old], &fresh, false), Fail(_)));
+        fresh.osv_extracted.record(file, eco, name, "");
+        assert!(matches!(
+            check_report(&[&old], &fresh, false),
+            Unavailable(_)
+        ));
+    }
 }

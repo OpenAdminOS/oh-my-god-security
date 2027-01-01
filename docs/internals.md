@@ -395,9 +395,15 @@ supported OS. Offline flags do not substitute for this enforcement.
   JSON are searched. A filename can trigger a stricter result. Ambiguous source
   paths, package identities and advisory IDs are omitted with a counted gap.
   Advisory prose is ignored. Partial coverage creates a blocked ledger unit.
-  Verification requests `--all-packages` and requires a versioned package in
-  the original file in the fresh JSON. Removal, renaming or empty extraction
-  requires manual review. Extraction evidence stays in memory. Only fixed
+  When OSV reports filtering local or unscannable packages, audits record an
+  informational gap. This can include workspace packages and unpinned dependencies.
+  The notice alone neither marks coverage partial nor creates a blocked unit.
+  Verification requests `--all-packages` and checks the original file, ecosystem
+  and package name. PyPI names use case and separator normalization. Other names
+  must match exactly. The advisory and original version must be gone and the
+  package must still have a version. Any unversioned copy, fewer distinct versions,
+  package or file removal, or rename requires manual review. The inventory stays
+  in memory and cannot establish whether a declared version was installed. Only fixed
   gaps are retained, never diagnostic text. No dependency resolution, target
   builds, tests or package scripts are requested.
 

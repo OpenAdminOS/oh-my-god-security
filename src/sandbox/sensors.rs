@@ -184,6 +184,7 @@ fn run_in_scratch(
         .args
         .iter()
         .any(|arg| arg == "--offline-vulnerabilities");
+    let inventory = req.args.iter().any(|arg| arg == "--all-packages");
     for arg in req.args {
         // These placeholders are owned by OMGS, never target input.
         let arg = match arg.as_str() {
@@ -309,6 +310,9 @@ fn run_in_scratch(
     };
     if osv && matches!(run.exit_code, Some(0 | 1 | 128)) {
         let lower = diagnostics.to_ascii_lowercase();
+        if !inventory && lower.contains("local/unscannable package") {
+            gaps.push("local or unscannable packages were filtered out, including possible unpinned dependencies".into());
+        }
         let incomplete = run.decoded_capture_bytes > run.output.len() as u64
             || !run.output.starts_with(&run.stdout);
         if incomplete

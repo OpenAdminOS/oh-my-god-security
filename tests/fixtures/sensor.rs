@@ -169,6 +169,9 @@ fn main() {
     if tool=="osv-scanner" && target.join("Gemfile.lock").exists() {
         eprintln!("Scanned raw-secret file and found 0 packages");
     }
+    if tool == "osv-scanner" && target.join("filtered").exists() {
+        eprintln!("Filtered 1 local/unscannable package/s from the scan.");
+    }
     if mode == "extract-error" {
         eprintln!("Error running javascript/packagelockjson extractor: raw-secret-must-never-be-stored\nNo package sources found, --help for usage information.\n: could not extract");
         std::process::exit(128);

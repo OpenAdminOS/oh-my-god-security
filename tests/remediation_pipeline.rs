@@ -1619,65 +1619,164 @@ fn restricted_runs_stop_before_workspace_and_dispatch() {
 }
 
 #[test]
-fn osv_fix_requires_packages_in_original_input_through_remediation() {
-    use omgs::sensors::{SensorHit, SensorsReport};
-    struct EmptyRequirements;
-    impl FixProvider for EmptyRequirements {
+fn osv_fix_requires_original_package_through_remediation() {
+    use omgs::sensors::{PackageIdentity, SensorHit, SensorsReport};
+    struct Edit<'a>(&'a str, &'a str);
+    impl FixProvider for Edit<'_> {
         fn fix(&mut self, _: &FixBrief, workspace: &Path) -> Result<(), String> {
-            fs::write(workspace.join("requirements.txt"), "# no packages\n")
-                .map_err(|e| e.to_string())
+            fs::write(workspace.join(self.0), self.1).map_err(|e| e.to_string())
         }
     }
-    let file = "requirements.txt";
-    let x = Fixture::new(file, false);
-    fs::write(x.target.join(file), "example==1\n").unwrap();
-    let mut initial = omgs::sensors::read_report(&x.run).unwrap().unwrap();
-    initial.tools_run = vec!["osv-scanner".into()];
-    let hit = &mut initial.hits[0];
-    hit.tool = "osv-scanner".into();
-    hit.package = Some(omgs::sensors::PackageIdentity {
-        name: "example".into(),
-        version: "1".into(),
-        ecosystem: "PyPI".into(),
-    });
-    fs::write(
-        x.run.join("sensors.json"),
-        serde_json::to_vec(&initial).unwrap(),
-    )
-    .unwrap();
-    let mut after = initial.clone();
-    after.hits.clear();
-    after.osv_extracted.insert("other/yarn.lock".into());
-    assert!(matches!(
-        remediation::check_report(&[&initial.hits[0]], &after, false),
-        Outcome::Unavailable(_)
-    ));
-    let mut complete = after.clone();
-    complete.osv_extracted.insert(file.into());
-    assert_eq!(
-        remediation::check_report(&[&initial.hits[0]], &complete, false),
-        Outcome::Pass
-    );
-    let mut data = [initial, after].into_iter();
-    let source = move |_: &Path, _: &[&SensorHit]| -> Result<SensorsReport, String> {
-        Ok(data.next().unwrap())
-    };
-    let mut gate = remediation::ReportVerifier::new(source);
-    let result =
-        remediation::remediate_with_verifier(&x.req(), &mut EmptyRequirements, &mut gate).unwrap();
-    assert_eq!(
-        result.checks(),
-        ["baseline", "sensor"],
-        "{:?}",
-        result.diagnostics()
-    );
-    assert_eq!(result.status(), Status::NeedsManualReview);
-    assert!(
-        result
-            .diagnostics()
-            .join(" ")
-            .contains("no package extraction evidence"),
-        "{:?}",
-        result.diagnostics()
-    );
+
+    // Model the scanner inventory for each edit, including another valid
+    // package in the same file. Only a verified upgrade may reach the build.
+    let pip = "django==1.11.0\nrequests==2.32.5\n";
+    let npm = r#"{"lockfileVersion":3,"packages":{"node_modules/lodash":{"version":"4.17.15"},"node_modules/ms":{"version":"2.1.3"}}}"#;
+    let yarn = "# yarn lockfile v1\n\nlodash@^4.17.15:\n  version \"4.17.15\"\n\nms@^2.1.3:\n  version \"2.1.3\"\n";
+    for (file, before, edit, versions, pass) in [
+        (
+            "requirements.txt",
+            pip,
+            pip.replace("==1.11.0", ""),
+            vec![""],
+            false,
+        ),
+        (
+            "requirements.txt",
+            pip,
+            pip.replace("==1.11.0", "=1.11.0"),
+            vec![],
+            false,
+        ),
+        (
+            "requirements.txt",
+            pip,
+            pip.replace("django==1.11.0\n", ""),
+            vec![],
+            false,
+        ),
+        (
+            "requirements.txt",
+            pip,
+            pip.replace("1.11.0", "5.2.9\ndjango"),
+            vec!["5.2.9", ""],
+            false,
+        ),
+        (
+            "requirements.txt",
+            "django==1.11.0\ndjango==5.2.9\n",
+            "django==5.2.9\n".into(),
+            vec!["5.2.9"],
+            false,
+        ),
+        (
+            "requirements.txt",
+            pip,
+            pip.replace("1.11.0", "5.2.9"),
+            vec!["5.2.9"],
+            true,
+        ),
+        (
+            "package-lock.json",
+            npm,
+            npm.replacen("version", "versoin", 1),
+            vec![""],
+            false,
+        ),
+        (
+            "package-lock.json",
+            npm,
+            npm.replace("4.17.15", "4.17.21"),
+            vec!["4.17.21"],
+            true,
+        ),
+        (
+            "yarn.lock",
+            yarn,
+            yarn.replace("lodash", "lodahs"),
+            vec![],
+            false,
+        ),
+        (
+            "yarn.lock",
+            yarn,
+            yarn.replace("4.17.15", "4.17.21"),
+            vec!["4.17.21"],
+            true,
+        ),
+    ] {
+        let (ecosystem, name, version) = if file == "requirements.txt" {
+            ("PyPI", "django", "1.11.0")
+        } else {
+            ("npm", "lodash", "4.17.15")
+        };
+        let x = Fixture::new(file, false);
+        fs::write(x.target.join(file), before).unwrap();
+        let mut initial = omgs::sensors::read_report(&x.run).unwrap().unwrap();
+        initial.tools_run = vec!["osv-scanner".into()];
+        let hit = &mut initial.hits[0];
+        hit.tool = "osv-scanner".into();
+        hit.package = Some(PackageIdentity {
+            name: name.into(),
+            version: version.into(),
+            ecosystem: ecosystem.into(),
+        });
+        fs::write(
+            x.run.join("sensors.json"),
+            serde_json::to_vec(&initial).unwrap(),
+        )
+        .unwrap();
+        initial.osv_extracted.record(file, ecosystem, name, version);
+        if before.contains("5.2.9") {
+            initial.osv_extracted.record(file, ecosystem, name, "5.2.9");
+        }
+        let mut after = initial.clone();
+        after.hits.clear();
+        after.osv_extracted = Default::default();
+        after.osv_extracted.record(file, ecosystem, "ms", "2.1.3");
+        after
+            .osv_extracted
+            .record("other/lock", ecosystem, name, "2");
+        for v in versions {
+            after.osv_extracted.record(file, ecosystem, name, v);
+        }
+        let source = |workspace: &Path, _: &[&SensorHit]| -> Result<SensorsReport, String> {
+            let contents = fs::read_to_string(workspace.join(file)).unwrap();
+            if contents == before {
+                Ok(initial.clone())
+            } else {
+                assert_eq!(contents, edit);
+                Ok(after.clone())
+            }
+        };
+        let mut gate = remediation::ReportVerifier::new(source);
+        // Exercise the verifier directly too. Workspace policy independently
+        // rejects some dependency edits before the sensor can run.
+        let hits = [&initial.hits[0]];
+        let check = Check::Sensor(&hits);
+        assert_eq!(gate.check(&x.run, &x.target, check, true), Outcome::Pass);
+        fs::write(x.target.join(file), &edit).unwrap();
+        let outcome = gate.check(&x.run, &x.target, check, false);
+        if pass {
+            assert_eq!(outcome, Outcome::Pass, "{edit}");
+            continue;
+        }
+        assert!(
+            matches!(outcome, Outcome::Unavailable(_)),
+            "{edit}: {outcome:?}"
+        );
+        fs::write(x.target.join(file), before).unwrap();
+        let result =
+            remediation::remediate_with_verifier(&x.req(), &mut Edit(file, &edit), &mut gate)
+                .unwrap();
+        assert_eq!(result.status(), Status::NeedsManualReview);
+        assert!(
+            result.diagnostics().join(" ").contains("manual review"),
+            "{edit}: {:?}",
+            result.diagnostics()
+        );
+        if edit == "requests==2.32.5\n" || before.contains("5.2.9") {
+            assert_eq!(result.checks(), ["baseline", "sensor"]);
+        }
+    }
 }

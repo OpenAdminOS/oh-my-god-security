@@ -4,8 +4,10 @@
 
 - Keep OSV matches when another lockfile fails extraction. Report partial
   dependency coverage in the ledger and reports. Ignore advisory prose and
-  drop only entries with ambiguous identities. Verification requires a versioned
-  package from the original file and no OSV coverage gaps.
+  drop only entries with ambiguous identities. Audits flag filtered local or
+  unscannable packages for information. Verification requires a new version of
+  the original package in the same file. Removals, renames, unversioned copies
+  and version consolidation require manual review.
 
 - Keep Semgrep hits when strict mode reports only target parse warnings.
   This includes YAML templates and mixed-language failures. Ambiguous identifiers

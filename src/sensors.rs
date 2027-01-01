@@ -1,5 +1,6 @@
 mod registry;
 pub use registry::{Installation, Scanner, SCANNERS};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -38,11 +39,73 @@ pub struct PackageIdentity {
     pub ecosystem: String,
 }
 
+/// Live OSV inventory, keyed by source, ecosystem and package. An empty
+/// version records an unscannable occurrence even if another copy is pinned.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OsvInventory {
+    versions: BTreeMap<(String, String, String), BTreeSet<String>>,
+}
+
+impl OsvInventory {
+    fn key(file: &str, ecosystem: &str, name: &str) -> (String, String, String) {
+        (
+            file.into(),
+            ecosystem.into(),
+            Self::canonical_name(ecosystem, name).into_owned(),
+        )
+    }
+
+    fn canonical_name<'a>(ecosystem: &str, name: &'a str) -> std::borrow::Cow<'a, str> {
+        if ecosystem == "PyPI" {
+            // PEP 503 canonical project names.
+            let mut canonical = String::new();
+            for c in name.chars() {
+                if matches!(c, '-' | '_' | '.') {
+                    if !canonical.ends_with('-') {
+                        canonical.push('-');
+                    }
+                } else {
+                    canonical.push(c.to_ascii_lowercase());
+                }
+            }
+            canonical.into()
+        } else {
+            name.into()
+        }
+    }
+
+    pub fn record(&mut self, file: &str, ecosystem: &str, name: &str, version: &str) {
+        self.versions
+            .entry(Self::key(file, ecosystem, name))
+            .or_default()
+            .insert(if version.trim().is_empty() {
+                String::new()
+            } else {
+                version.into()
+            });
+    }
+
+    pub(crate) fn versions(
+        &self,
+        file: &str,
+        package: &PackageIdentity,
+    ) -> Option<&BTreeSet<String>> {
+        self.versions
+            .get(&Self::key(file, &package.ecosystem, &package.name))
+    }
+
+    pub(crate) fn same_package(a: &PackageIdentity, b: &PackageIdentity) -> bool {
+        a.ecosystem == b.ecosystem
+            && Self::canonical_name(&a.ecosystem, &a.name)
+                == Self::canonical_name(&b.ecosystem, &b.name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SensorsReport {
     /// Positive package evidence from a live verification scan only.
     #[serde(skip)]
-    pub osv_extracted: std::collections::BTreeSet<String>,
+    pub osv_extracted: OsvInventory,
     pub tools_run: Vec<String>,
     pub tools_unavailable: Vec<String>,
     pub hits: Vec<SensorHit>,
@@ -422,7 +485,7 @@ fn osv_hits(output: &str, target: &(impl HitTarget + ?Sized)) -> Result<Vec<Sens
 fn parse_osv(
     output: &str,
     target: &(impl HitTarget + ?Sized),
-    mut extracted: Option<&mut std::collections::BTreeSet<String>>,
+    mut extracted: Option<&mut OsvInventory>,
     dropped: &mut usize,
 ) -> Result<Vec<SensorHit>, ()> {
     let v = crate::shape::strict_json(output).map_err(|_| ())?;
@@ -447,24 +510,24 @@ fn parse_osv(
             // --all-packages also emits local/unscannable records without a
             // version. They cannot establish successful extraction.
             let inventory_only = extracted.is_some() && package.get("vulnerabilities").is_none();
-            if fields.iter().any(|v| v.trim().is_empty()) {
-                if inventory_only {
-                    continue;
-                }
-                return Err(());
-            }
-            if let Some(paths) = extracted.as_deref_mut() {
+            let [name, version, ecosystem] = fields.map(crate::platform::escape_controls);
+            if let Some(inventory) = extracted.as_deref_mut() {
                 let path = Path::new(file);
                 if crate::paths::safe_relative(path) {
-                    paths.insert(crate::platform::escape_controls(&crate::paths::display(
-                        path,
-                    )));
+                    inventory.record(
+                        &crate::platform::escape_controls(&crate::paths::display(path)),
+                        &ecosystem,
+                        &name,
+                        &version,
+                    );
                 }
             }
             if inventory_only {
                 continue;
             }
-            let [name, version, ecosystem] = fields.map(crate::platform::escape_controls);
+            if fields.iter().any(|v| v.trim().is_empty()) {
+                return Err(());
+            }
             let identity = PackageIdentity {
                 name,
                 version,
@@ -1656,8 +1719,8 @@ mod offline_tests {
     }
 
     #[test]
-    fn osv_extraction_requires_a_versioned_package() {
-        let mut extracted = std::collections::BTreeSet::new();
+    fn osv_inventory_keeps_unversioned_entries() {
+        let mut extracted = OsvInventory::default();
         let doc = json!({"results":[{"source":{"path":"yarn.lock"},"packages":[{"package":{"name":"local","ecosystem":"npm"}}]},{"source":{"path":"package-lock.json"},"packages":[{"package":{"name":"ok","version":"1","ecosystem":"npm"}}]}]});
         assert!(parse_osv(
             &doc.to_string(),
@@ -1667,10 +1730,10 @@ mod offline_tests {
         )
         .unwrap()
         .is_empty());
-        assert_eq!(
-            extracted,
-            std::collections::BTreeSet::from(["package-lock.json".into()])
-        );
+        let mut expected = OsvInventory::default();
+        expected.record("package-lock.json", "npm", "ok", "1");
+        expected.record("yarn.lock", "npm", "local", "");
+        assert_eq!(extracted, expected);
     }
 
     #[test]
