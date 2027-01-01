@@ -19,18 +19,41 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  rust:
-    name: rust (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        # MXC's macOS executor needs macOS 15 or later on Apple Silicon.
-        os: [macos-15, ubuntu-24.04, windows-2025]
-    runs-on: ${{ matrix.os }}
-    # The macOS suite alone uses almost 30 minutes. Allow runner variance
-    # without changing any test or individual deadline.
-    timeout-minutes: 45
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      docs: ${{ steps.classify.outputs.docs }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: classify
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 -I - <<'PYTHON'
+          import os, re, subprocess
+
+          # Compare the entire PR. Treat a rename as deletion plus addition.
+          span = os.environ["BASE"] + "..." + os.environ["HEAD_SHA"]
+          diff = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", span])
+          paths = diff.rstrip(b"\0").split(b"\0")
+          docs = rb"(?:CHANGELOG|DECISIONS|IMPROVEMENTS|README|RELEASE-NOTES|SECURITY)\.md|docs/[^/]+\.(?:md|svg)|docs/desktop/[^/]+\.png"
+          if all(re.fullmatch(docs, path) for path in paths):
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  print("docs=true", file=output)
+          PYTHON
+
+  # Individual job conditions preserve each required check on docs-only PRs.
+  rust:
+    name: rust (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps: &rust-steps
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -125,21 +148,37 @@ jobs:
             test "$status" -eq 0
           fi
 
+  # MXC needs macOS 15 or later on Apple Silicon. Allow runner variance.
+  rust-macos:
+    name: rust (macos-15)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs != 'true' }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps: *rust-steps
+
+  rust-windows:
+    name: rust (windows-2025)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs != 'true' }}
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps: *rust-steps
+
   # Temporary PR regression gate for survivor and fixture races. Keep both
   # thread counts and ten repetitions until four consecutive weeks of clean
   # runner results, then move repetitions to a scheduled workflow while keeping
   # the normal macOS PR suite. Do not reduce limits without clean runner evidence.
+  # All ten default-thread repetitions take more than 40 minutes.
   macos-isolation:
-    name: macos isolation (${{ matrix.threads }})
+    name: macos isolation (default)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs != 'true' }}
     runs-on: macos-15
-    # All ten default-thread repetitions take more than 40 minutes on this runner.
-    # Allow runner variance without changing repetitions or individual deadlines.
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        threads: [default, "32"]
-    steps:
+    env:
+      TEST_THREADS: default
+    steps: &isolation-steps
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -170,8 +209,6 @@ jobs:
       - name: Require usable launchd domain and coalition interfaces
         run: cargo test --locked --test supervise launchd_coalition_runtime_is_required_and_certifies_cleanup -- --exact
       - name: Repeat sandbox and supervisor isolation tests
-        env:
-          TEST_THREADS: ${{ matrix.threads }}
         run: |
           set -euo pipefail
           cargo test --locked --test sandbox --test supervise --no-run
@@ -187,6 +224,16 @@ jobs:
               echo "Passed $suite repetition $iteration, threads=$TEST_THREADS" >> "$GITHUB_STEP_SUMMARY"
             done
           done
+
+  macos-isolation-32:
+    name: macos isolation (32)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs != 'true' }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      TEST_THREADS: "32"
+    steps: *isolation-steps
 
   msrv:
     name: rust (1.89)
@@ -205,13 +252,10 @@ jobs:
         run: cargo test --locked
 
   desktop:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, ubuntu-24.04, windows-2025]
-    runs-on: ${{ matrix.os }}
+    name: desktop (ubuntu-24.04)
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
-    steps:
+    steps: &desktop-steps
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -286,6 +330,22 @@ jobs:
           if-no-files-found: error
           name: desktop-screenshots
           path: ${{ runner.temp }}/shots/*.png
+
+  desktop-macos:
+    name: desktop (macos-15)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs != 'true' }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps: *desktop-steps
+
+  desktop-windows:
+    name: desktop (windows-2025)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs != 'true' }}
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps: *desktop-steps
 
   actionlint:
     runs-on: ubuntu-24.04
