@@ -3,7 +3,8 @@
 ## Unreleased
 
 - Keep Semgrep hits when strict mode reports only target parse warnings.
-  Reports name affected files even when quoted source contains invalid bytes.
+  This includes YAML templates and mixed-language failures. Ambiguous identifiers
+  produce a counted gap without dropping other hits. Reports name affected files even when quoted source contains invalid bytes.
   Changed file sets require fresh review. Partial Semgrep scans block verification
   of Semgrep fixes only.
 

@@ -1784,3 +1784,50 @@ fn semgrep_parse_warning_preserves_other_hits_but_blocks_completion() {
     assert_eq!(refused["hits"], json!([]));
     assert!(refused["gaps"].to_string().contains("exit=3"));
 }
+
+#[test]
+fn semgrep_keeps_unambiguous_hits_and_blocks_incomplete_coverage() {
+    if !ready() {
+        return;
+    }
+    let f = Fixture::new();
+    let good = json!({"check_id":"rule","path":"src/main.rs","start":{"line":1}});
+    let yaml = json!({"code":2,"level":"warn","type":"Other syntax error","path":"helm.yaml","message":"discard"});
+    let js = json!({"code":3,"level":"warn","type":"Syntax error","path":"broken.js","message":"discard"});
+    for (name, code, errors, results) in [
+        ("yaml", 2, json!([yaml]), json!([good])),
+        ("mixed", 3, json!([yaml, js]), json!([good])),
+        (
+            "badname",
+            0,
+            json!([]),
+            json!([good,{"check_id":"rule","path":"bad�.js","start":{"line":1}}]),
+        ),
+    ] {
+        f.tool(
+            "semgrep",
+            &json!({"results":results,"errors":errors}).to_string(),
+            code,
+        );
+        let run = f.init(name);
+        let report = omgs::sensors::read_report(&run).unwrap().unwrap();
+        assert_eq!(report.hits.len(), 1);
+        assert!(report.semgrep_partial());
+        assert!(read(&run.join("coverage-ledger.json"))["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["status"] == "blocked"
+                && u["id"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("inventory:sensor-partial:semgrep:")));
+        let mut fresh = report.clone();
+        fresh.hits.clear();
+        fresh.gaps.retain(|g| g.starts_with("semgrep:"));
+        assert!(matches!(
+            omgs::remediation::check_report(&[&report.hits[0]], &fresh, false),
+            omgs::remediation::Outcome::Unavailable(_)
+        ));
+    }
+}

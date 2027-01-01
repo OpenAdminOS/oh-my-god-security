@@ -471,19 +471,14 @@ impl SensorsReport {
     }
 }
 
-fn semgrep_identifier(value: &serde_json::Value) -> Result<&str, ()> {
-    text(value).and_then(|s| {
-        if s.contains(char::REPLACEMENT_CHARACTER) {
-            Err(())
-        } else {
-            Ok(s)
-        }
-    })
-}
-
-// Semgrep 1.190 core_output.py maps only these three target errors to
-// TARGET_PARSE_FAILURE_EXIT_CODE. Match the wire tags from semgrep_output_v1.
-fn parse_warning_files(output: &str) -> Result<std::collections::BTreeSet<String>, ()> {
+// Semgrep 1.190 core_output.py gives OtherParseError and AstBuilderError
+// the generic fatal code. Never infer a parse warning from the code alone.
+fn parse_warning_files(
+    output: &str,
+    exit: i32,
+    dropped: &mut usize,
+) -> Result<std::collections::BTreeSet<String>, ()> {
+    let mut matched_exit = false;
     let v = crate::shape::strict_json(output).map_err(|_| ())?;
     array(field(&v, "results")?)?;
     for pointer in [
@@ -501,8 +496,15 @@ fn parse_warning_files(output: &str) -> Result<std::collections::BTreeSet<String
     }
     let mut files = std::collections::BTreeSet::new();
     for error in array(field(&v, "errors")?)? {
-        let path = semgrep_identifier(field(error, "path")?)?;
-        if error["code"].as_u64() != Some(3)
+        let path = text(field(error, "path")?)?;
+        let kind = field(error, "type")?;
+        let code = match kind.as_str() {
+            Some("Other syntax error" | "AST builder error") => 2,
+            Some("Syntax error" | "Lexical error") | None => 3,
+            _ => return Err(()),
+        };
+        matched_exit |= exit == code;
+        if error["code"].as_i64() != Some(code.into())
             || error["level"] != "warn"
             || !crate::paths::safe_relative(Path::new(path))
             || !error["rule_id"].is_null()
@@ -510,8 +512,7 @@ fn parse_warning_files(output: &str) -> Result<std::collections::BTreeSet<String
             return Err(());
         }
         text(field(error, "message")?)?;
-        let kind = field(error, "type")?;
-        if !matches!(kind.as_str(), Some("Syntax error" | "Lexical error")) {
+        if !kind.is_string() {
             let [tag, locations] = array(kind)?.as_slice() else {
                 return Err(());
             };
@@ -533,9 +534,13 @@ fn parse_warning_files(output: &str) -> Result<std::collections::BTreeSet<String
                 }
             }
         }
-        files.insert(path.to_owned());
+        if path.contains(char::REPLACEMENT_CHARACTER) {
+            *dropped += 1;
+        } else {
+            files.insert(path.to_owned());
+        }
     }
-    if files.is_empty() {
+    if !matched_exit {
         return Err(());
     }
     Ok(files)
@@ -735,8 +740,9 @@ fn run_offline(
     } else {
         ""
     };
-    let partial = if tool == "semgrep" && code == 3 {
-        parse_warning_files(&output).ok()
+    let mut dropped = 0;
+    let partial = if tool == "semgrep" && matches!(code, 2 | 3) {
+        parse_warning_files(&output, code, &mut dropped).ok()
     } else {
         None
     };
@@ -749,7 +755,9 @@ fn run_offline(
         match tool {
             "trufflehog" => trufflehog_hits_with_identity(&output, target, identities),
             "osv-scanner" => osv_hits(&output, target),
-            "semgrep" | "gitleaks" => simple_hits_with_identity(tool, &output, target, identities),
+            "semgrep" | "gitleaks" => {
+                simple_hits_with_identity(tool, &output, target, identities, &mut dropped)
+            }
             _ => unreachable!(),
         }
     };
@@ -781,7 +789,10 @@ fn run_offline(
     match hits {
         Ok(hits) => {
             report.tools_run.push(tool.into());
-            if let Some(files) = partial {
+            if dropped > 0 {
+                report.gaps.push(format!("{PARTIAL_SEMGREP}; {dropped} entry/entries omitted due to ambiguous identifiers"));
+            }
+            if let Some(files) = partial.filter(|f| !f.is_empty()) {
                 report.gaps.push(semgrep_gap(&files));
             }
             report.hits.extend(hits);
@@ -797,6 +808,7 @@ fn simple_hits_with_identity(
     output: &str,
     target: &(impl HitTarget + ?Sized),
     identities: &mut OccurrenceCoordinator,
+    dropped: &mut usize,
 ) -> Result<Vec<SensorHit>, ()> {
     let v = crate::shape::strict_json(output).map_err(|_| ())?;
     let items = if tool == "semgrep" {
@@ -807,9 +819,18 @@ fn simple_hits_with_identity(
     let mut hits = Vec::new();
     for item in items {
         let (rule, file, line) = if tool == "semgrep" {
+            let rule = text(field(item, "check_id")?)?;
+            let file = text(field(item, "path")?)?;
+            if [rule, file]
+                .iter()
+                .any(|v| v.contains(char::REPLACEMENT_CHARACTER))
+            {
+                *dropped += 1;
+                continue;
+            }
             (
-                semgrep_identifier(field(item, "check_id")?)?,
-                semgrep_identifier(field(item, "path")?)?,
+                rule,
+                file,
                 field(field(item, "start")?, "line")?.as_u64().ok_or(())?,
             )
         } else {
@@ -835,6 +856,7 @@ fn simple_hits(tool: &str, output: &str, target: &Path) -> Result<Vec<SensorHit>
         output,
         target,
         &mut OccurrenceCoordinator::new().map_err(|_| ())?,
+        &mut 0,
     )
 }
 
@@ -995,8 +1017,9 @@ mod offline_tests {
         let loc = json!({"path":"broken.swift","start":pos,"end":pos});
         let warning = json!({"code":3,"level":"warn","message":"omitted","path":"broken.swift","type":["PartialParsing",[loc]]});
         let mut v = json!({"results":[],"errors":[warning,warning]});
-        let count =
-            |v: &serde_json::Value| parse_warning_files(&v.to_string()).map(|files| files.len());
+        let count = |v: &serde_json::Value| {
+            parse_warning_files(&v.to_string(), 3, &mut 0).map(|files| files.len())
+        };
         v["errors"][0]["message"] = json!("�\n".repeat(100_000));
         assert_eq!(count(&v), Ok(1));
         v["errors"][0] = warning.clone();
@@ -1008,6 +1031,50 @@ mod offline_tests {
             v["errors"][1]["path"] = json!("other.swift");
             assert_eq!(count(&v), Ok(2));
         }
+        for kind in ["Other syntax error", "AST builder error"] {
+            let yaml =
+                json!({"code":2,"level":"warn","message":"omitted","path":"helm.yaml","type":kind});
+            let single = json!({"results":[],"errors":[yaml]});
+            assert!(parse_warning_files(&single.to_string(), 2, &mut 0).is_ok());
+            assert!(count(&single).is_err());
+            v["errors"][1] = yaml;
+            assert_eq!(count(&v), Ok(2));
+            assert!(parse_warning_files(&v.to_string(), 2, &mut 0).is_ok());
+        }
+        for kind in [
+            "Rule parse error",
+            "SemgrepWarning",
+            "SemgrepError",
+            "InvalidRuleSchemaError",
+            "UnknownLanguageError",
+            "Invalid YAML",
+            "Internal matching error",
+            "Semgrep match found",
+            "Too many matches",
+            "Fatal error",
+            "Timeout",
+            "Out of memory",
+            "Fixpoint timeout",
+            "Stack overflow",
+            "Timeout during interfile analysis",
+            "OOM during interfile analysis",
+            "Missing plugin",
+            "Pattern parse error",
+            "Incompatible rule",
+            "PatternParseError",
+            "IncompatibleRule",
+            "DependencyResolutionError",
+        ] {
+            for tag in [json!(kind), json!([kind, [loc]])] {
+                v["errors"][1]["type"] = tag;
+                assert!(
+                    parse_warning_files(&v.to_string(), 2, &mut 0).is_err(),
+                    "{kind}"
+                );
+                assert!(count(&v).is_err());
+            }
+        }
+        v["errors"][1]["code"] = json!(3);
         for kind in [
             json!("Timeout"),
             json!("Out of memory"),
@@ -1049,7 +1116,7 @@ mod offline_tests {
         ] {
             assert!(count(&invalid).is_err());
         }
-        assert!(parse_warning_files("{").is_err());
+        assert!(parse_warning_files("{", 3, &mut 0).is_err());
     }
 
     #[test]
@@ -1060,7 +1127,9 @@ mod offline_tests {
         for key in ["path", "check_id"] {
             let old = doc["results"][0][key].take();
             doc["results"][0][key] = json!("bad�");
-            assert!(simple_hits("semgrep", &doc.to_string(), target).is_err());
+            assert!(simple_hits("semgrep", &doc.to_string(), target)
+                .unwrap()
+                .is_empty());
             doc["results"][0][key] = old;
         }
     }
@@ -1318,6 +1387,7 @@ mod offline_tests {
                                 &batch.to_string(),
                                 target,
                                 &mut identities,
+                                &mut 0,
                             )
                             .unwrap(),
                         );
