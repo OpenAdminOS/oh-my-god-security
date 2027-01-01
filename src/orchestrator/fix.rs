@@ -179,11 +179,12 @@ impl<'a> Pipeline<'a> {
             Some(Action::Export(dir)) => r.export(dir)?,
             Some(Action::Apply) => r
                 .apply_local(Some(&|p| {
+                    let summary = format!(
+                        "Apply to {:?}\nFiles {:?}\nSHA-256 {}",
+                        p.target, p.files, p.sha256
+                    );
                     confirm(format!(
-                        "Apply to {:?}\nFiles {:?}\nSHA-256 {}\n{}",
-                        p.target,
-                        p.files,
-                        p.sha256,
+                        "{summary}\n{}\n{summary}",
                         p.patch
                             .split('\n')
                             .map(platform::escape_controls)
@@ -439,7 +440,14 @@ mod tests {
                 if case.starts_with("draft") {
                     assert!(text.contains("PRIVATE") && text.contains("owner/repo"));
                 } else {
-                    assert!(text.contains("SHA-256") && text.contains("+return checked;"));
+                    let (summary, _) = text.split_once("\n+return checked;").unwrap();
+                    let header = summary.lines().take(3).collect::<Vec<_>>().join("\n");
+                    assert!(
+                        header.starts_with("Apply to ")
+                            && header.contains("\nFiles ")
+                            && header.contains("\nSHA-256 ")
+                    );
+                    assert!(text.ends_with(&header));
                 }
                 if case.ends_with("stale") {
                     runmeta::write_atomic(&confirm_inputs, "{}").unwrap();

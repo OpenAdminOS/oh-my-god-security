@@ -5,7 +5,7 @@
 //! this file or drive a terminal; containment of the app under test comes
 //! from MXC alone.
 
-use std::io::BufRead;
+use std::fs::File;
 use std::path::Path;
 
 const FILE: &str = "tier2-approvals.json";
@@ -52,8 +52,8 @@ pub fn approve(data: &Path, target: &Path) -> Result<(), String> {
 /// Keep the preview, question and answer on the controlling terminal even
 /// when any or all of the standard streams have been redirected.
 pub struct Terminal {
-    input: std::io::BufReader<std::fs::File>,
-    output: std::fs::File,
+    input: File,
+    output: Output,
 }
 
 impl Terminal {
@@ -78,40 +78,71 @@ impl Terminal {
             return Err(unavailable.into());
         }
         Ok(Self {
-            input: std::io::BufReader::new(input),
+            input,
+            #[cfg(unix)]
             output,
+            #[cfg(windows)]
+            output: Output(output),
         })
     }
 
     pub fn ask<'a>(&mut self, lines: impl IntoIterator<Item = &'a str>) -> Result<String, String> {
         prompt(&mut self.output, lines, || {
-            let mut answer = String::new();
-            if self
-                .input
-                .read_line(&mut answer)
-                .map_err(|e| format!("read terminal: {e}"))?
-                == 0
-            {
-                return Err("terminal closed before consent".into());
-            }
-            Ok(answer)
+            read_fresh(&self.input).map_err(|e| format!("read terminal: {e}"))
         })
+    }
+
+    /// The approval is already durable. Losing the terminal cannot undo it.
+    pub fn notify_saved(&mut self, message: &str) {
+        let _ = display(&mut self.output, [message]);
     }
 }
 
+#[cfg(unix)]
+type Output = File;
+
+#[cfg(unix)]
+fn read_fresh(input: &File) -> std::io::Result<String> {
+    use std::io::{BufRead, BufReader};
+    use std::os::fd::AsRawFd;
+    // SAFETY: the borrowed descriptor stays open throughout tcflush.
+    if unsafe { libc::tcflush(input.as_raw_fd(), libc::TCIFLUSH) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // Never carry read-ahead from a paste into the next question.
+    let mut answer = String::new();
+    if BufReader::new(input).read_line(&mut answer)? == 0 {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(answer)
+}
+
+#[cfg(windows)]
+use console::{read_fresh, Output};
+
+#[cfg(windows)]
+mod console;
+
 fn prompt<'a>(
-    mut output: impl std::io::Write,
+    output: impl std::io::Write,
     lines: impl IntoIterator<Item = &'a str>,
     read: impl FnOnce() -> Result<String, String>,
 ) -> Result<String, String> {
+    display(output, lines)?;
+    read()
+}
+
+fn display<'a>(
+    mut output: impl std::io::Write,
+    lines: impl IntoIterator<Item = &'a str>,
+) -> Result<(), String> {
     for line in lines {
         writeln!(output, "{}", crate::platform::escape_controls(line))
             .map_err(|e| format!("cannot write approval prompt: {e}"))?;
     }
     output
         .flush()
-        .map_err(|e| format!("cannot flush approval prompt: {e}"))?;
-    read()
+        .map_err(|e| format!("cannot flush approval prompt: {e}"))
 }
 
 #[test]
@@ -140,6 +171,22 @@ fn approval_never_reads_after_output_failure() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_confirmation_tolerates_unwritable_output() {
+        let input = File::open("Cargo.toml").unwrap();
+        let output = input.try_clone().unwrap();
+        #[cfg(windows)]
+        let output = Output(output);
+        let mut terminal = Terminal { input, output };
+        terminal.notify_saved("saved");
+    }
+
+    #[test]
+    fn non_terminal_cannot_supply_a_queued_answer() {
+        let input = File::open("Cargo.toml").unwrap();
+        assert!(read_fresh(&input).is_err());
+    }
 
     #[test]
     fn oversized_approval_store_is_refused() {

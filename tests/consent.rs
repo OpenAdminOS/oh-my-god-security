@@ -21,6 +21,8 @@ def exercise(root, mode, setup):
         assert not store.exists()
         return
     master, slave = pty.openpty()
+    if setup:
+        os.write(master, b'\n')
     def attach():
         os.setsid()
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
@@ -32,10 +34,11 @@ def exercise(root, mode, setup):
     os.close(slave)
     try:
         shown = b''
-        prompt = b'Install skill' if setup else b"Type the folder name 'repo'"
+        prompt = (b'Install skill into detected agents? yes/no [yes]:' if setup else
+                  b"Type the folder name 'repo' to approve tier 2 for this repository:")
         def expect(question):
             nonlocal shown
-            while question not in shown:
+            while question + b"\r\n" not in shown:
                 assert select.select([master], [], [], 10)[0], shown
                 part = os.read(master, 4096)
                 assert part, shown
@@ -45,12 +48,17 @@ def exercise(root, mode, setup):
             b'Tier 2 builds and runs ' + os.fsencode(root.resolve()) in shown), shown
         assert not store.exists()
         if setup:
-            os.write(master, b'no\n')
-            expect(b'Verify MXC')
-            os.write(master, b'no\n')
-            expect(b'Repository for a new default policy')
+            # A pasted default must not advance any of the three questions.
+            assert b'Verify MXC' not in shown and not select.select([master], [], [], .15)[0], shown
+            os.write(master, b'no\n\n')
+            expect(b'Verify MXC with a live deny test? yes/no [yes]:')
+            assert b'Repository for' not in shown and not select.select([master], [], [], .15)[0], shown
+            os.write(master, b'no\n\n')
+            expect(b'Repository for a new default policy (blank skips) []:')
+            assert not select.select([master], [], [], .15)[0] and child.poll() is None, shown
             os.write(master, b'\n')
         else:
+            assert not select.select([master], [], [], .1)[0]
             os.write(master, b'repo\n')
         while select.select([master], [], [], 5)[0]:
             try:

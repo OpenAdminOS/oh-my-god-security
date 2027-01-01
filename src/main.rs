@@ -1931,12 +1931,13 @@ fn cmd_approve(args: &[String]) -> Result<(), String> {
     }
     let preview = format!("Tier 2 builds and runs {} as a local app inside MXC, on dummy data, with external network denied.", target.display());
     let prompt = format!("Type the folder name '{name}' to approve tier 2 for this repository:");
-    let typed = omgs::approval::Terminal::open()?.ask([preview.as_str(), &prompt])?;
+    let mut terminal = omgs::approval::Terminal::open()?;
+    let typed = terminal.ask([preview.as_str(), &prompt])?;
     if typed.trim() != name {
         return Err("not approved: the typed name did not match".into());
     }
     omgs::approval::approve(&data_dir(), &target)?;
-    omgs::out::line(&format!("approved tier 2 for {}", target.display()));
+    terminal.notify_saved(&format!("approved tier 2 for {}", target.display()));
     Ok(())
 }
 
