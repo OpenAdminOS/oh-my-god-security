@@ -26,6 +26,9 @@
 - Classify remediation provider errors, record refusals as unfinished work and
   retry rate limits and outages once after three seconds if time and budget allow.
 - Recognize offline databases downloaded by current and older OSV-Scanner releases.
+- Split large Semgrep inputs into bounded sequential batches. Preserve hits
+  from completed batches and disclose failed files and limits in audit and
+  remediation reports. Rules joining files can miss cross-batch matches.
 - Keep scans running when temporary files disappear during scratch usage checks.
 - Added a reminder to check for Gitleaks 8.23.0 or newer when scans fail
   or return malformed output. Removed duplicate storage migration hints.

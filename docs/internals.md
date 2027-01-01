@@ -361,6 +361,10 @@ supported OS. Offline flags do not substitute for this enforcement.
   Strict exit 2 or 3 retains validated hits only when every diagnostic is a per-file
   warning with code 3 and type `Syntax error`, `Lexical error` or structured
   `PartialParsing`, or code 2 and type `Other syntax error` or `AST builder error`.
+  Code 2 also accepts `Timeout`, `Out of memory`, `Stack overflow` and
+  `Internal matching error` at level `warn` for a file in that batch, with a
+  nonempty, unambiguous rule ID when supplied. Configuration, rule and
+  unknown errors invalidate the whole batch.
   At least one code must match the exit. The gap counts distinct paths and shows up to 128 escaped
   names within a 4096-byte path budget. A changed set requires fresh ledger
   review, including when names are omitted. Only Semgrep fixes are blocked by
@@ -456,6 +460,36 @@ memory cap is claimed on macOS or Windows. Semgrep additionally uses
 `--max-target-bytes=1000000 --max-memory=512 --jobs=1`; its reported skipped
 inputs and diagnostics become gaps. OMGS independently counts copied files above
 the 1,000,000 byte target limit, even when quiet output omits skipped paths.
+
+Semgrep audits and remediation checks use one unchanged invocation for up to
+512 eligible files totaling at most 8 MiB. Above either threshold,
+`src/sandbox/sensors.rs` sorts the staged snapshot by ASCII-lowercased
+extension and relative path, then fills batches up to both bounds. Small
+extension groups can share a batch. Files over the Semgrep target limit
+remain in the skip accounting. Each batch moves into the same read-only
+target path with its original directory structure. Only that batch is granted.
+The writable home is removed between launches. Rules that join matches from
+different files, including interfile data flow, can miss relationships across
+batch boundaries. OMGS discloses this limitation without inspecting local rules.
+
+`scan` installs a shared 600 second supervision deadline including discovery
+and staging. `run_in_scratch` allows 12 sequential scanner invocations
+(6,144 eligible files at most), with the per-process limits below from
+`sensor_limits` and `run_one`. Preflight and Python discovery are separate
+supervised helpers. Cleanup retains its own grace and can outlast the deadline.
+The combined scanner capture budget is at most 48 MiB across 12 batches.
+Each capture is parsed and discarded before the next launch. Unix limits
+are 120 CPU seconds, 16 MiB per output file and 256 open files.
+`scratch::UsageMonitor` cancels on observed writable usage above 1 GiB or
+100,000 entries per launch. Sampling can overshoot and is not a disk quota.
+The staged input byte and entry limits apply once across the scan.
+
+A failed, over-budget or unstarted batch contributes its paths to one
+bounded partial gap. Uncertain process cleanup stops further launches.
+User interruption stops scanning and discards the interrupted Semgrep run.
+Validated batches share one occurrence key and deduplication pass. Partial
+coverage blocks verification and requires ledger review even when no batch
+returned hits.
 
 Scanners have a 120 second MXC deadline, supervised teardown (up to 15 seconds
 extra on Unix) and a 4 MiB combined output cap. Unix adds CPU, file size and open

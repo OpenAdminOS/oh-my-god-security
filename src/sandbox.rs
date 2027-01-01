@@ -8,7 +8,7 @@ pub mod backend;
 mod preflight;
 mod sensors;
 pub use preflight::{windows_build_report, windows_policy, windows_probe};
-pub(crate) use sensors::run_scoped_sensor;
+pub(crate) use sensors::{run_scoped_sensor, scan_batches};
 pub use sensors::{run_sensor, SensorRequest};
 
 use crate::platform::mxc_path;

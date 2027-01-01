@@ -1690,6 +1690,9 @@ pub fn sensor_section(report: Option<&crate::sensors::SensorsReport>, html: bool
         return String::new();
     };
     let mut lines = vec!["Zero hits means no matching rule fired in scanned input, never clean or proof of safety. Sensors do not establish credential validity, exploitability or runtime authorization.".into()];
+    if report.semgrep_partial() && !report.tools_run.iter().any(|t| t == "semgrep") {
+        lines.push("semgrep coverage: partial, no usable batch results".into());
+    }
     for tool in &report.tools_run {
         let coverage = match tool.as_str() {
             "gitleaks" => "secret pattern matches in working-tree files; coverage depends on retained configuration (new runs add the OMGS Azure Functions URL rule); no history scan or live credential validation; unknown key shapes and encodings can be missed",
@@ -1702,6 +1705,9 @@ pub fn sensor_section(report: Option<&crate::sensors::SensorsReport>, html: bool
             _ => "coverage not recorded; no inference of safety is supported",
         };
         lines.push(format!("{tool} coverage: {coverage}"));
+        if tool == "semgrep" {
+            lines.push("Large inputs are scanned in batches. Rules that join files across batches can miss matches.".into());
+        }
     }
     for hit in &report.hits {
         if hit.tool == "osv-scanner" && hit.package.is_some() {

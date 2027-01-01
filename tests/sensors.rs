@@ -1954,3 +1954,194 @@ fn osv_diagnostics_are_separate_from_advisories_and_partial_results_are_blocked(
         }
     }
 }
+
+fn batch_fixture(count: usize, actions: &[(usize, &str)]) -> Fixture {
+    let f = Fixture::new();
+    f.tool("semgrep", "", 0);
+    std::fs::write(f.root.join("rules.yaml"), "batch fixture").unwrap();
+    std::fs::remove_dir_all(&f.target).unwrap();
+    std::fs::create_dir(&f.target).unwrap();
+    for index in 0..count {
+        let action = actions
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map_or("", |(_, a)| *a);
+        std::fs::write(f.target.join(format!("{index:04}.rs")), action).unwrap();
+    }
+    f
+}
+
+#[test]
+fn semgrep_batch_boundaries_and_ceiling() {
+    if !ready() {
+        return;
+    }
+    for count in [512, 513, 6145] {
+        let f = batch_fixture(count, &[]);
+        let report = omgs::sensors::read_report(&f.init("batch"))
+            .unwrap()
+            .unwrap();
+        let runs = count.div_ceil(512).min(12);
+        assert_eq!(report.tools_run, ["semgrep"], "{report:?}");
+        assert_eq!(report.hits.len(), runs + 1, "{report:?}");
+        let duplicate = report.hits.iter().find(|h| h.rule == "duplicate").unwrap();
+        assert_eq!(
+            duplicate.duplicate_sources.as_ref().map_or(0, |s| s.count),
+            runs as u64 - 1
+        );
+        for (i, h) in report
+            .hits
+            .iter()
+            .filter(|h| h.rule != "duplicate")
+            .enumerate()
+        {
+            assert_eq!(h.file, format!("{:04}.rs", i * 512));
+            assert_eq!(h.rule, format!("group-{}", (count - i * 512).min(512)));
+        }
+        assert_eq!(report.semgrep_partial(), count > 6144);
+        if count > 6144 {
+            assert!(report.gaps.iter().any(|g| g.contains("6144.rs")));
+        }
+    }
+}
+
+#[test]
+fn semgrep_batch_failures_keep_neighbors() {
+    if !ready() {
+        return;
+    }
+    let f = batch_fixture(
+        2049,
+        &[(512, "fail"), (1024, "garbage"), (1536, "overflow")],
+    );
+    let report = omgs::sensors::read_report(&f.init("batch"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.hits.len(), 3, "{report:?}");
+    assert_eq!(report.hits.last().unwrap().file, "2048.rs");
+    assert!(
+        report
+            .gaps
+            .iter()
+            .any(|g| g.contains("1536 file(s)") && g.contains("path set")),
+        "{:?}",
+        report.gaps
+    );
+    assert!(report.semgrep_partial());
+}
+
+#[test]
+fn semgrep_slow_batch_keeps_neighbors() {
+    if !ready() {
+        return;
+    }
+    let f = batch_fixture(1025, &[(512, "slow")]);
+    let report = omgs::sensors::read_report(&f.init("batch"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.hits.len(), 3, "{report:?}");
+    assert_eq!(report.hits.last().unwrap().file, "1024.rs");
+    assert!(report.semgrep_partial());
+    assert!(
+        report.gaps.iter().any(|g| g.contains("timeout=true")),
+        "{:?}",
+        report.gaps
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn semgrep_cancel_second_batch() {
+    if !ready() {
+        return;
+    }
+    let f = batch_fixture(1025, &[(512, "slow"), (1024, "slow")]);
+    let mut child = f
+        .command(&[
+            "audit",
+            "init",
+            "--target",
+            f.target.to_str().unwrap(),
+            "--out",
+            f.root.join("cancel").to_str().unwrap(),
+        ])
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    loop {
+        if std::fs::read_dir(f.root.join("home"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                std::fs::read_to_string(e.path().join("payload/scratch/batch-running"))
+                    .is_ok_and(|s| s == "0512.rs")
+            })
+        {
+            break;
+        }
+        if child.try_wait().unwrap().is_some() || start.elapsed().as_secs() > 60 {
+            let _ = child.kill();
+            panic!("second batch did not start");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGINT);
+    }
+    let start = std::time::Instant::now();
+    assert!(!child.wait().unwrap().success());
+    assert!(!f.root.join("cancel/sensors.json").exists());
+    assert!(start.elapsed().as_secs() < 30);
+    assert_no_scratch(&f.root.join("home"));
+}
+
+#[test]
+fn semgrep_matching_warnings_only_salvage_target_failures() {
+    if !ready() {
+        return;
+    }
+    let f = Fixture::new();
+    let hit = json!({"check_id":"kept","path":"src/main.rs","start":{"line":1}});
+    let mut errors:Vec<_>=["Timeout","Out of memory","Stack overflow","Internal matching error"].iter().map(|kind|json!({"code":2,"level":"warn","message":"discard","path":"tests/example.rs","type":kind,"rule_id":"fixture"})).collect();
+    errors[0].as_object_mut().unwrap().remove("rule_id");
+    errors.push(json!({"code":3,"level":"warn","message":"discard","path":"broken.swift","type":"Syntax error"}));
+    f.tool(
+        "semgrep",
+        &json!({"results":[hit],"errors":errors}).to_string(),
+        3,
+    );
+    let report = omgs::sensors::read_report(&f.init("matching"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.hits.len(), 1, "{report:?}");
+    assert!(report
+        .gaps
+        .iter()
+        .any(|g| g.starts_with("semgrep: partial results") && g.contains("tests/example.rs")));
+    for (i, kind) in [
+        "Rule parse error",
+        "Invalid YAML",
+        "Unknown",
+        "Timeout during interfile analysis",
+        "OOM during interfile analysis",
+        "Pattern parse error",
+    ]
+    .iter()
+    .enumerate()
+    {
+        errors[1]["type"] = json!(kind);
+        f.tool(
+            "semgrep",
+            &json!({"results":[hit],"errors":errors}).to_string(),
+            3,
+        );
+        let rejected = omgs::sensors::read_report(&f.init(&format!("rejected-{i}")))
+            .unwrap()
+            .unwrap();
+        assert!(
+            rejected.hits.is_empty() && rejected.tools_run.is_empty() && rejected.semgrep_partial(),
+            "{rejected:?}"
+        );
+    }
+}

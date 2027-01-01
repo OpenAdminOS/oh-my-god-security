@@ -1,6 +1,7 @@
 //! Installed scanners parse hostile source, so they use the proof executor too.
 use super::*;
 
+#[derive(Clone)]
 pub struct SensorRequest<'a> {
     pub executable: &'a Path,
     pub args: Vec<String>,
@@ -36,10 +37,58 @@ pub fn run_sensor(req: SensorRequest<'_>) -> Result<(String, i32, Vec<String>), 
     let scope = Scope::whole(req.target)?;
     run_scoped_sensor(&scope, req)
 }
+
+// Consume each bounded capture before starting the next scanner.
+type Output = Result<(String, i32), String>;
+type Consumer<'a> = dyn FnMut(&[PathBuf], Output) + 'a;
+
 pub(crate) fn run_scoped_sensor(
     scope: &Scope,
-    mut req: SensorRequest<'_>,
+    req: SensorRequest<'_>,
 ) -> Result<(String, i32, Vec<String>), String> {
+    let mut result = Err("sensor not run".into());
+    let gaps = scan(scope, req, Delivery::Single(&mut result))?;
+    match result {
+        Ok((output, code)) => Ok((output, code, gaps)),
+        Err(reason) if gaps.is_empty() => Err(reason),
+        Err(reason) => Err(format!(
+            "{reason}; retained input coverage: {}",
+            gaps.join("; ")
+        )),
+    }
+}
+
+enum Delivery<'a> {
+    Single(&'a mut Output),
+    Batches(&'a mut Consumer<'a>),
+}
+impl Delivery<'_> {
+    fn send(&mut self, paths: &[PathBuf], output: Output) {
+        match self {
+            Self::Single(slot) => **slot = output,
+            Self::Batches(consume) => consume(paths, output),
+        }
+    }
+}
+
+pub(crate) fn scan_batches<'a>(
+    scope: &Scope,
+    req: SensorRequest<'_>,
+    consume: &'a mut Consumer<'a>,
+) -> Result<Vec<String>, String> {
+    scan(scope, req, Delivery::Batches(consume))
+}
+
+fn scan(
+    scope: &Scope,
+    mut req: SensorRequest<'_>,
+    delivery: Delivery<'_>,
+) -> Result<Vec<String>, String> {
+    let _signals = supervise::interruption::Guard::install()
+        .map_err(|_| "cannot install sensor interruption guard")?;
+    let _deadline = req
+        .semgrep
+        .then(|| supervise::Deadline::after(std::time::Duration::from_secs(600)));
     if scope.contracted() && overlaps_system(scope.target()) {
         return Err("readable sandbox root overlaps contracted target".into());
     }
@@ -89,9 +138,7 @@ pub(crate) fn run_scoped_sensor(
         .filter(|p| p.is_absolute())
         .collect();
     validate_sensor_grants(&readonly, &homes, req.target, req.artifacts)?;
-    let _signals = supervise::interruption::Guard::install()
-        .map_err(|_| "cannot install sensor interruption guard".to_string())?;
-    let nonce = platform::random_nonce().map_err(|_| "cannot create sensor nonce")?;
+
     let mut scratch = crate::scratch::Scratch::create_checked("sensor", |root| {
         if overlapping_root(req.target, &[root.to_path_buf()]).is_some() {
             return Err("private sensor scratch overlaps target; sensor not run".into());
@@ -106,18 +153,61 @@ pub(crate) fn run_scoped_sensor(
     })?;
     let root = scratch.path();
     req.readonly = readonly;
-    let result = run_in_scratch(scope, req, &located, &root, list_parents, &nonce, &mut gaps);
+    let result = run_in_scratch(
+        scope,
+        req,
+        &located,
+        &root,
+        list_parents,
+        &mut gaps,
+        delivery,
+    );
     if scratch.cleanup().is_err() {
         return Err("private sensor scratch cleanup failed; raw scanner data may remain in the OMGS data directory".into());
     }
-    match result {
-        Ok((output, code)) => Ok((output, code, gaps)),
-        Err(reason) if gaps.is_empty() => Err(reason),
-        Err(reason) => Err(format!(
-            "{reason}; retained input coverage: {}",
-            gaps.join("; ")
-        )),
+    result?;
+    Ok(gaps)
+}
+
+const BATCH_FILES: usize = 512;
+const BATCH_BYTES: u64 = 8 << 20;
+const MAX_BATCHES: usize = 12;
+
+fn batches(mut files: Vec<(PathBuf, u64)>) -> Vec<Vec<PathBuf>> {
+    // Oversized files already have a skip manifest. Keep the original
+    // target intact for a single launch, but never spend batches on them.
+    files.retain(|(_, size)| *size <= crate::sensors::SEMGREP_MAX_TARGET_BYTES as u64);
+    files.sort_by_cached_key(|(path, _)| {
+        (
+            path.extension().unwrap_or_default().to_ascii_lowercase(),
+            path.clone(),
+        )
+    });
+    let mut result = Vec::new();
+    let mut current = Vec::new();
+    let mut bytes = 0;
+    for (path, size) in files {
+        if !current.is_empty() && (current.len() == BATCH_FILES || bytes + size > BATCH_BYTES) {
+            result.push(std::mem::take(&mut current));
+            bytes = 0;
+        }
+        bytes += size;
+        current.push(path);
     }
+    result.push(current);
+    result
+}
+
+fn stage_batch(pool: &Path, target: &Path, paths: &[PathBuf]) -> Result<(), String> {
+    platform::create_private_dir_new(target).map_err(|_| "cannot create batch target")?;
+    for path in paths {
+        supervise::check_interrupted().map_err(|_| "batch staging interrupted")?;
+        let dest = target.join(path);
+        std::fs::create_dir_all(dest.parent().unwrap())
+            .and_then(|_| std::fs::rename(pool.join(path), dest))
+            .map_err(|_| "cannot stage batch file")?;
+    }
+    Ok(())
 }
 
 fn run_in_scratch(
@@ -126,10 +216,9 @@ fn run_in_scratch(
     located: &Located,
     root: &Path,
     list_parents: bool,
-    nonce: &str,
     gaps: &mut Vec<String>,
-) -> Result<(String, i32), String> {
-    let os = std::env::consts::OS;
+    mut delivery: Delivery<'_>,
+) -> Result<(), String> {
     let root = std::fs::canonicalize(root).map_err(|_| "cannot resolve sensor scratch")?;
     let executor = root.join(located.executor.file);
     std::fs::copy(&located.path, &executor).map_err(|_| "cannot stage sensor executor")?;
@@ -138,10 +227,6 @@ fn run_in_scratch(
     {
         return Err("staged sensor executor does not match pin".into());
     }
-    let work = root.join("scratch");
-    platform::create_private_dir_new(&work).map_err(|_| "cannot create sensor home")?;
-    let executable = std::fs::canonicalize(req.executable).map_err(|_| "cannot resolve scanner")?;
-    let mut readonly = req.readonly;
     let target = root.join("target");
     platform::create_private_dir_new(&target).map_err(|_| "cannot create sensor workspace")?;
     let mut budget = InputBudget {
@@ -162,7 +247,101 @@ fn run_in_scratch(
         ));
     }
     remove_ignore_files(&target, req.ignore_files)?;
-    if overlapping_root(&root, &readonly).is_some() {
+    let plan = if matches!(delivery, Delivery::Batches(_)) {
+        // Ignore-file removal can also remove whole directories. Only the
+        // immutable, staged snapshot is consulted after inventory.
+        let mut files = Vec::new();
+        for (path, size) in budget.files {
+            if target
+                .join(&path)
+                .try_exists()
+                .map_err(|_| "cannot inspect staged input")?
+            {
+                files.push((path, size));
+            }
+        }
+        batches(files)
+    } else {
+        vec![Vec::new()]
+    };
+    let split = plan.len() > 1;
+    let pool = root.join("pool");
+    if split {
+        std::fs::rename(&target, &pool).map_err(|_| "cannot partition staged input")?;
+    }
+    // Never reuse a grant path after uncertain workload or ACL cleanup.
+    let mut safe = true;
+    for (index, paths) in plan.iter().enumerate() {
+        if supervise::interruption::pending() {
+            return Err("sensor interrupted".into());
+        }
+        if !safe || index >= MAX_BATCHES || supervise::Deadline::expired() {
+            let reason = if !safe {
+                "previous batch cleanup incomplete"
+            } else if index >= MAX_BATCHES {
+                "batch count limit"
+            } else {
+                "overall deadline"
+            };
+            delivery.send(paths, Err(reason.into()));
+            continue;
+        }
+        let mut batch_gaps = Vec::new();
+        let result = (|| {
+            if split {
+                stage_batch(&pool, &target, paths)?;
+            }
+            let nonce = platform::random_nonce().map_err(|_| "cannot create sensor nonce")?;
+            run_one(
+                req.clone(),
+                located,
+                &root,
+                list_parents,
+                &nonce,
+                &mut batch_gaps,
+                &mut safe,
+            )
+        })();
+        if supervise::interruption::pending() {
+            return Err("sensor interrupted".into());
+        }
+        for gap in batch_gaps {
+            if !gaps.contains(&gap) {
+                gaps.push(gap);
+            }
+        }
+        delivery.send(paths, result);
+        if split && safe && index + 1 < plan.len() {
+            for dir in [&target, &root.join("scratch")] {
+                if let Err(e) = std::fs::remove_dir_all(dir) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        safe = false;
+                        gaps.push("batch directory cleanup failed".into());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_one(
+    req: SensorRequest<'_>,
+    located: &Located,
+    root: &Path,
+    list_parents: bool,
+    nonce: &str,
+    gaps: &mut Vec<String>,
+    safe: &mut bool,
+) -> Output {
+    let executor = &root.join(located.executor.file);
+    let os = std::env::consts::OS;
+    let target = root.join("target");
+    let work = root.join("scratch");
+    platform::create_private_dir_new(&work).map_err(|_| "cannot create sensor home")?;
+    let executable = std::fs::canonicalize(req.executable).map_err(|_| "cannot resolve scanner")?;
+    let mut readonly = req.readonly;
+    if overlapping_root(root, &readonly).is_some() {
         // The private workspace is intentionally within root, but no granted
         // runtime/database/target may encompass the whole disposable directory.
         return Err("sensor scratch overlaps a readable runtime, database or target".into());
@@ -243,15 +422,16 @@ fn run_in_scratch(
         preflight::WindowsAclSnapshot::capture([&work].into_iter().chain(input.readonly.iter()))?;
     let usage = crate::scratch::UsageMonitor::start(work.clone());
     #[allow(unused_mut)]
-    let mut validation = preflight::dry_run(&executor, &path, &root);
+    let mut validation = preflight::dry_run(executor, &path, root);
     #[cfg(windows)]
     acl.verify(&mut validation);
-    if !validation.success || !validation.cleanup_complete || !validation.capture_complete {
+    *safe = validation.cleanup_complete && validation.survivors.is_empty();
+    if !*safe || !validation.success || !validation.capture_complete {
         return Err(
             "MXC sensor configuration rejected or preflight incomplete; sensor not run".into(),
         );
     }
-    let cmd = preflight::workload_command(&executor, &path, &root);
+    let cmd = preflight::workload_command(executor, &path, root);
     let mut limits = req.limits;
     limits.wall_ms = supervisor_timeout_ms(os, limits.wall_ms);
     limits.file_size_bytes = Some(
@@ -265,6 +445,7 @@ fn run_in_scratch(
         supervise::run_monitored(cmd, &limits, ownership.as_ref(), nonce, &usage.cancellation);
     #[cfg(windows)]
     acl.verify(&mut run);
+    *safe = run.cleanup_complete && run.survivors.is_empty();
     if let Err(reason) = usage.finish() {
         if !run.cleanup_complete || !run.survivors.is_empty() {
             return Err(format!("{reason}; workload cleanup could not be verified"));
@@ -465,6 +646,7 @@ struct InputBudget {
     entries: usize,
     staged: usize,
     skipped: usize,
+    files: Vec<(PathBuf, u64)>,
     semgrep_oversized: usize,
     semgrep: bool,
     manifest: Vec<String>,
@@ -530,6 +712,9 @@ fn copy_input(
                             "Semgrep target byte limit; file staged but not scanned",
                         );
                     }
+                }
+                if budget.semgrep {
+                    budget.files.push((path.clone(), bytes.len() as u64));
                 }
                 budget.bytes += bytes.len() as u64;
                 budget.staged += 1;
@@ -1342,6 +1527,28 @@ mod bounded_input_tests {
 #[cfg(test)]
 mod semgrep_input_tests {
     use super::*;
+    #[test]
+    fn deterministic_batches_at_byte_and_count_limits() {
+        let mut files: Vec<_> = (0..BATCH_FILES)
+            .map(|i| {
+                (
+                    PathBuf::from(format!("{i:04}.rs")),
+                    BATCH_BYTES / BATCH_FILES as u64,
+                )
+            })
+            .collect();
+        assert_eq!(batches(files.clone()).len(), 1);
+        files[0].1 += 1;
+        assert_eq!(batches(files.clone())[1], [PathBuf::from("0511.rs")]);
+        files[0].1 -= 1;
+        files.push((PathBuf::from("z.JS"), 0));
+        let plan = batches(files.clone());
+        assert_eq!(plan[0][0], PathBuf::from("z.JS"));
+        assert_eq!(plan[1], [PathBuf::from("0511.rs")]);
+        files.reverse();
+        assert_eq!(batches(files), plan);
+    }
+
     #[test]
     fn t47_semgrep_size_skips_retain_the_source_identity() {
         let root = crate::platform::temp_root().unwrap().join(format!(
