@@ -80,6 +80,10 @@ pub fn is_vendored_path(rel_path: &str) -> bool {
 
 /// Stacks OMGS can seed meaningful coverage for, from relative file paths.
 pub fn detect_stacks(rel_paths: &[String]) -> Vec<&'static str> {
+    detect_project_stacks(rel_paths, false)
+}
+
+fn detect_project_stacks(rel_paths: &[String], browser_extension: bool) -> Vec<&'static str> {
     let eligible: Vec<String> = rel_paths
         .iter()
         .map(|p| p.replace('\\', "/"))
@@ -98,6 +102,7 @@ pub fn detect_stacks(rel_paths: &[String]) -> Vec<&'static str> {
             .filter(|p| exts.iter().any(|e| p.to_lowercase().ends_with(e)))
             .count()
     };
+    let package = has(&|p| p.rsplit('/').next() == Some("package.json"));
     let mut stacks = Vec::new();
     if has(&|p| p.ends_with("/route.ts") || p.ends_with("/route.tsx")) {
         stacks.push("nextjs-app-router");
@@ -111,23 +116,35 @@ pub fn detect_stacks(rel_paths: &[String]) -> Vec<&'static str> {
     if has(&|p| p.ends_with("Package.swift")) || count_ext(&[".swift"]) > 0 {
         stacks.push("swift");
     }
-    if has(&|p| p.ends_with("index.html"))
-        && count_ext(&[".js"]) > 0
-        && !has(&|p| p.ends_with("package.json"))
-    {
+    if has(&|p| p.ends_with("index.html")) && count_ext(&[".js"]) > 0 && !package {
         stacks.push("static-web");
     }
     if count_ext(&[".py"]) > 0 {
         stacks.push("python");
-    }
-    if stacks.is_empty() && has(&|p| p.ends_with("package.json")) {
-        stacks.push("node");
     }
     if count_ext(&[".sh", ".bash", ".zsh", ".ksh", ".fish", ".cmd", ".bat"]) > 0 {
         stacks.push("shell");
     }
     if count_ext(&[".rs"]) > 0 || has(&|p| p.ends_with("Cargo.toml")) {
         stacks.push("rust");
+    }
+    if count_ext(&[".bicep", ".tf"]) > 0 {
+        stacks.push("iac");
+    }
+    if browser_extension {
+        stacks.push("browser-extension");
+    }
+    let js_source = |p: &str| {
+        let path = p.to_ascii_lowercase();
+        [".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"]
+            .iter()
+            .any(|suffix| path.ends_with(suffix))
+            && ![".d.ts", ".d.mts", ".d.cts"]
+                .iter()
+                .any(|suffix| path.ends_with(suffix))
+    };
+    if package && !stacks.contains(&"nextjs-app-router") && (stacks.is_empty() || has(&js_source)) {
+        stacks.push("node");
     }
     stacks
 }
@@ -169,6 +186,11 @@ pub fn stack_attack_classes(stack: &str) -> Vec<&'static str> {
             "unbounded_import_recursion",
         ],
         "shell" => vec!["shell_injection", "path_traversal", "download_integrity"],
+        "iac" => vec![
+            "identity_binding",
+            "secret_disclosure",
+            "fail_closed_semantics",
+        ],
         "browser-extension" => vec!["identity_binding", "missing_authz", "dom_injection"],
         "python" => vec!["command_injection", "deserialization", "path_traversal"],
         _ => vec!["missing_authz", "input_validation"],

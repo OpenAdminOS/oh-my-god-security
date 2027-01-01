@@ -140,7 +140,7 @@ fn monorepo_stacks_are_scoped_and_exclude_docs_tests_and_vendor() {
             "apps/addon/manifest.json",
             r#"{"manifest_version":3,"name":"fixture"}"#,
         ),
-        ("apps/addon/main.js", ""),
+        ("apps/addon/package.json", "{}"),
         ("scripts/package.json", "{}"),
         ("scripts/deploy.sh", ""),
         ("docs/sample.py", ""),
@@ -164,7 +164,7 @@ fn monorepo_stacks_are_scoped_and_exclude_docs_tests_and_vendor() {
         ("scripts", "shell"),
     ] {
         let p = projects.iter().find(|p| p["root"] == root).unwrap();
-        assert!(p["stacks"].as_array().unwrap().contains(&json!(stack)));
+        assert_eq!(p["stacks"], json!([stack]));
     }
     assert!(meta["detected_stacks"]
         .as_array()

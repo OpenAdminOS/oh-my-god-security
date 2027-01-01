@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Seed Node coverage alongside other stacks when a package contains JavaScript
+  or TypeScript source. Next.js App Router retains its own coverage. A package
+  manifest alone still seeds Node when no other stack is detected.
+- Seed one infrastructure as code (`iac`) checklist per subproject for Bicep
+  and Terraform (`.tf`), covering identity binding, secret disclosure and
+  policy failures.
+
 - Classify remediation provider errors, record refusals as unfinished work and
   retry rate limits and outages once after three seconds if time and budget allow.
 - Recognize offline databases downloaded by current and older OSV-Scanner releases.

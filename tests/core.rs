@@ -212,7 +212,53 @@ fn stack_detection_matches_field_ecosystems() {
     let statik = omgs::detect_stacks(&["index.html".into(), "script.js".into()]);
     assert!(statik.contains(&"static-web"));
     let next = omgs::detect_stacks(&["app/api/x/route.ts".into(), "package.json".into()]);
-    assert!(next.contains(&"nextjs-app-router"));
+    assert_eq!(next, ["nextjs-app-router"]);
+}
+
+#[test]
+fn node_requires_a_package_and_source_when_other_stacks_are_present() {
+    let detect = |paths: &[&str]| {
+        omgs::detect_stacks(&paths.iter().map(|p| p.to_string()).collect::<Vec<_>>())
+    };
+    assert_eq!(detect(&["package.json"]), ["node"]);
+    assert_eq!(detect(&["src/main.ts"]), Vec::<&str>::new());
+    assert_eq!(detect(&["App.csproj", "wwwroot/app.js"]), ["aspnet"]);
+    for source in ["app.js", "src/main.ts", "ui/index.tsx", "lib.mjs"] {
+        assert_eq!(
+            detect(&["package.json", "deploy.ps1", "main.py", source]),
+            ["powershell", "python", "node"]
+        );
+    }
+    assert_eq!(
+        detect(&[
+            "package.json",
+            "build.sh",
+            "Cargo.toml",
+            "tests/app.ts",
+            "node_modules/lib/index.js",
+            "globals.d.ts"
+        ]),
+        ["shell", "rust"]
+    );
+}
+
+#[test]
+fn infrastructure_templates_share_one_stack() {
+    for template in ["infra/main.bicep", "infra/main.tf"] {
+        assert_eq!(omgs::detect_stacks(&[template.into()]), ["iac"]);
+    }
+    assert_eq!(
+        omgs::detect_stacks(&["deploy.ps1".into(), "main.bicep".into(), "main.tf".into()]),
+        ["powershell", "iac"]
+    );
+    assert_eq!(
+        omgs::stack_attack_classes("iac"),
+        [
+            "identity_binding",
+            "secret_disclosure",
+            "fail_closed_semantics"
+        ]
+    );
 }
 
 #[test]
