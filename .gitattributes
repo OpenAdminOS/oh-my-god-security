@@ -6,3 +6,6 @@ skill/** text eol=lf
 
 # Keep the public schema copies byte identical to their bundled counterparts.
 schemas/** text eol=lf
+
+# Golden output is compared with LF-delimited renderer strings.
+tests/golden/** text eol=lf
