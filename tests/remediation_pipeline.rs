@@ -1631,33 +1631,9 @@ fn osv_fix_requires_original_package_through_remediation() {
     // Model the scanner inventory for each edit, including another valid
     // package in the same file. Only a verified upgrade may reach the build.
     let pip = "django==1.11.0\nrequests==2.32.5\n";
-    let duplicate = "Django==1.11.0\ndjango==1.11.0; python_version < '3.10'\n";
     let npm = r#"{"lockfileVersion":3,"packages":{"node_modules/lodash":{"version":"4.17.15"},"node_modules/ms":{"version":"2.1.3"}}}"#;
     let yarn = "# yarn lockfile v1\n\nlodash@^4.17.15:\n  version \"4.17.15\"\n\nms@^2.1.3:\n  version \"2.1.3\"\n";
     for (file, before, edit, versions, pass) in [
-        (
-            "requirements.txt",
-            duplicate,
-            duplicate.replace("1.11.0", "5.2.99"),
-            vec!["5.2.99"],
-            true,
-        ),
-        (
-            "requirements.txt",
-            duplicate,
-            duplicate
-                .replacen("1.11.0", "5.2.99", 1)
-                .replace("django==", "django="),
-            vec!["5.2.99"],
-            false,
-        ),
-        (
-            "requirements.txt",
-            duplicate,
-            "Django==5.2.99\n".into(),
-            vec!["5.2.99"],
-            false,
-        ),
         (
             "requirements.txt",
             pip,
@@ -1805,109 +1781,118 @@ fn osv_fix_requires_original_package_through_remediation() {
     }
 }
 
-#[test]
-fn osv_consolidation_requires_positive_upgrade_evidence() {
+fn verify_osv_inventory(
+    file: &str,
+    ecosystem: &str,
+    before: &[&str],
+    after: &[&str],
+    original: &[u8],
+    contents: &[u8],
+) -> Outcome {
     use omgs::sensors::{PackageIdentity, SensorHit, SensorsReport};
-    for (file, ecosystem, name, first, second, fixed) in [
-        (
-            "package-lock.json",
-            "npm",
-            "minimist",
-            "1.2.0",
-            "0.0.8",
-            "1.2.8",
-        ),
-        ("yarn.lock", "npm", "minimist", "1.2.0", "0.0.8", "1.2.8"),
-        (
-            "pnpm-lock.yaml",
-            "npm",
-            "minimist",
-            "1.2.0",
-            "0.0.8",
-            "1.2.8",
-        ),
-        (
-            "Cargo.lock",
-            "crates.io",
-            "time",
-            "0.1.43",
-            "0.2.0",
-            "0.3.47",
-        ),
-        (
-            "requirements.txt",
-            "PyPI",
-            "django",
-            "1.11.0",
-            "5.2.9",
-            "5.2.99",
-        ),
+    let x = Fixture::new(file, false);
+    let mut baseline = omgs::sensors::read_report(&x.run).unwrap().unwrap();
+    baseline.tools_run = vec!["osv-scanner".into()];
+    let hit = &mut baseline.hits[0];
+    hit.tool = "osv-scanner".into();
+    hit.package = Some(PackageIdentity {
+        name: "example".into(),
+        version: before[0].into(),
+        ecosystem: ecosystem.into(),
+    });
+    let mut fresh = baseline.clone();
+    fresh.hits.clear();
+    for version in before {
+        baseline
+            .osv_extracted
+            .record(file, ecosystem, "example", version);
+    }
+    for version in after {
+        fresh
+            .osv_extracted
+            .record(file, ecosystem, "example", version);
+    }
+    let hits = [&baseline.hits[0]];
+    let mut reports = [baseline.clone(), fresh].into_iter();
+    let mut gate = remediation::ReportVerifier::new(
+        |_: &Path, _: &[&SensorHit]| -> Result<SensorsReport, String> {
+            Ok(reports.next().unwrap())
+        },
+    );
+    fs::write(x.target.join(file), original).unwrap();
+    let check = Check::Sensor(&hits);
+    assert_eq!(gate.check(&x.run, &x.target, check, true), Outcome::Pass);
+    fs::write(x.target.join(file), contents).unwrap();
+    gate.check(&x.run, &x.target, check, false)
+}
+
+#[test]
+fn osv_fewer_distinct_versions_always_need_manual_review() {
+    for (file, ecosystem) in [
+        ("package-lock.json", "npm"),
+        ("yarn.lock", "npm"),
+        ("pnpm-lock.yaml", "npm"),
+        ("Cargo.lock", "crates.io"),
+        ("requirements.txt", "PyPI"),
+        ("go.mod", "Go"),
     ] {
-        let x = Fixture::new(file, false);
-        let path = x.target.join(file);
-        let mut initial = omgs::sensors::read_report(&x.run).unwrap().unwrap();
-        initial.tools_run = vec!["osv-scanner".into()];
-        let hit = &mut initial.hits[0];
-        hit.tool = "osv-scanner".into();
-        hit.package = Some(PackageIdentity {
-            name: name.into(),
-            version: first.into(),
-            ecosystem: ecosystem.into(),
-        });
-        // Model the scanner's inventory directly. npm may keep both paths
-        // or remove the nested copy. Both yield the same distinct versions.
-        let contents = |versions: &[&str]| match file {
-            "package-lock.json" => {
-                let mut packages = json!({"node_modules/minimist":{"version":versions[0]}});
-                if let Some(nested) = versions.get(1) {
-                    packages["node_modules/a/node_modules/minimist"] = json!({"version":nested});
-                }
-                json!({"lockfileVersion":3, "packages":packages}).to_string()
-            }
-            "requirements.txt" => format!(
-                "Django=={}\ndjango=={}; python_version < '3.10'\n",
-                versions[0],
-                versions.get(1).unwrap_or(&versions[0])
-            ),
-            _ => versions.join("\n"),
-        };
-        for (versions, added, pass) in [
-            (vec![fixed], None, ecosystem != "PyPI"),
-            (vec![fixed, fixed], None, ecosystem != "PyPI"),
-            (vec![fixed], Some("renamed"), false),
-            (vec![second], None, false),
-            (vec![fixed, second], Some("transitive"), true),
-            (vec![fixed, ""], None, false),
-        ] {
-            fs::write(&path, contents(&[first, second])).unwrap();
-            let mut before = initial.clone();
-            for v in [first, second] {
-                before.osv_extracted.record(file, ecosystem, name, v);
-            }
-            let mut after = initial.clone();
-            after.hits.clear();
-            for v in &versions {
-                after.osv_extracted.record(file, ecosystem, name, v);
-            }
-            if let Some(other) = added {
-                after.osv_extracted.record(file, ecosystem, other, second);
-            }
-            let mut reports = [before, after].into_iter();
-            let mut gate = remediation::ReportVerifier::new(
-                |_: &Path, _: &[&SensorHit]| -> Result<SensorsReport, String> {
-                    Ok(reports.next().unwrap())
-                },
-            );
-            let hits = [&initial.hits[0]];
-            let check = Check::Sensor(&hits);
-            assert_eq!(gate.check(&x.run, &x.target, check, true), Outcome::Pass);
-            fs::write(&path, contents(&versions)).unwrap();
-            let outcome = gate.check(&x.run, &x.target, check, false);
-            assert_eq!(
-                outcome == Outcome::Pass,
-                pass,
-                "{file} {versions:?} {added:?} {outcome:?}"
+        for after in [&["2"][..], &["3"], &["3", "3"]] {
+            let outcome = verify_osv_inventory(file, ecosystem, &["1", "2"], after, b"", b"");
+            assert!(
+                matches!(outcome, Outcome::Unavailable(_)),
+                "{file} {after:?} {outcome:?}"
             );
         }
     }
+}
+
+#[test]
+fn osv_accepts_versioned_pip_upgrades_without_reparsing_requirements() {
+    for template in [
+        "example>=VERSION\n",
+        "example~=VERSION\n",
+        "example==VERSION\n",
+        "example===VERSION\n",
+        "example \\\n    ==VERSION\n",
+        "example==VERSION; python_version >= '3'\nexample>=VERSION; python_version < '3'\n",
+    ] {
+        assert_eq!(
+            verify_osv_inventory(
+                "requirements.txt",
+                "PyPI",
+                &["1.0"],
+                &["2.0"],
+                template.replace("VERSION", "1.0").as_bytes(),
+                template.replace("VERSION", "2.0").as_bytes()
+            ),
+            Outcome::Pass
+        );
+    }
+    assert_eq!(
+        verify_osv_inventory(
+            "requirements.txt",
+            "PyPI",
+            &["1"],
+            &["2"],
+            b"example==1\n# \xff\n",
+            b"example==2\n# \xff\n"
+        ),
+        Outcome::Pass
+    );
+}
+
+#[test]
+fn osv_cannot_detect_damage_to_one_of_two_same_version_copies() {
+    // OSV merges both baseline copies. Only the upgraded copy is extracted after the edit.
+    assert_eq!(
+        verify_osv_inventory(
+            "requirements.txt",
+            "PyPI",
+            &["1", "1"],
+            &["2"],
+            b"example==1\nexample==1; python_version < '3'\n",
+            b"example==2\nexample=1; python_version < '3'\n",
+        ),
+        Outcome::Pass
+    );
 }

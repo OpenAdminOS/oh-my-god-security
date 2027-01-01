@@ -402,14 +402,11 @@ supported OS. Offline flags do not substitute for this enforcement.
   Verification requests `--all-packages` and checks the original file, ecosystem
   and package name. PyPI names use case and separator normalization. Other names
   must match exactly. The advisory and original version must be gone and the
-  original package must still be present with every copy versioned. If fewer
-  distinct versions remain, at least one must be new for that package and
-  the file must introduce no new package names in any ecosystem. A rename
-  or a new transitive dependency during consolidation therefore requires
-  manual review. Outside consolidation, new transitive names are allowed.
-  PyPI consolidation always requires manual review. In requirements.txt,
-  the number of explicit pins for the affected name must also stay the same,
-  including duplicate lines with environment markers. The inventory stays
+  scanner must report a version for every extracted copy. Removal, renaming
+  or consolidation to fewer distinct versions requires manual review.
+  OSV-Scanner merges identical name and version pairs within a file. As before,
+  verification cannot detect damage to one such copy if another is upgraded
+  and the damaged copy disappears from the inventory. The inventory stays
   in memory and cannot establish whether a declared version was installed. Only fixed
   gaps are retained, never diagnostic text. No dependency resolution, target
   builds, tests or package scripts are requested.

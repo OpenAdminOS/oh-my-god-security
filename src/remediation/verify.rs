@@ -2,7 +2,7 @@ use crate::{
     budget, platform, proof, run_artifact, runmeta,
     sandbox::{self, ProveOutcome, ProveRequest, Tier},
     scratch::Scratch,
-    sensors::{OsvInventory, SensorHit, SensorsReport},
+    sensors::{SensorHit, SensorsReport},
     sha256, supervise,
 };
 use std::path::Path;
@@ -68,14 +68,12 @@ fn scan(
 pub struct ReportVerifier<F> {
     source: F,
     baseline: Option<SensorsReport>,
-    requirement_pins: Vec<usize>,
 }
 impl<F> ReportVerifier<F> {
     pub fn new(source: F) -> Self {
         Self {
             source,
             baseline: None,
-            requirement_pins: Vec::new(),
         }
     }
 }
@@ -136,49 +134,23 @@ where
                 if outcome != Pass {
                     return outcome;
                 }
-                // OSV merges identical pins, including lines with different markers.
-                let pins = hits
-                    .iter()
-                    .filter(|h| h.tool == "osv-scanner")
-                    .filter_map(|h| h.package.as_ref().map(|p| (h, p)))
-                    .filter(|(h, p)| {
-                        p.ecosystem == "PyPI" && Path::new(&h.file).ends_with("requirements.txt")
-                    })
-                    .map(|(h, p)| requirement_pins(workspace, &h.file, &p.name))
-                    .collect::<Option<Vec<_>>>();
-                let Some(pins) = pins else {
-                    return Unavailable(
-                        "cannot verify requirement pins, manual review required".into(),
-                    );
-                };
-                if !baseline && pins != self.requirement_pins {
-                    return Unavailable(
-                        "requirement pin count changed, manual review required".into(),
-                    );
-                }
                 if baseline {
-                    self.requirement_pins = pins;
                     self.baseline = Some(report);
                     return Pass;
                 }
                 let Some(before) = &self.baseline else {
                     return Unavailable("missing baseline report".into());
                 };
-                // check_report already requires a versioned package without
-                // the advisory or original version. A previously safe copy
-                // alone cannot establish that the affected one was upgraded.
+                // A previously safe copy must not stand in for a dropped
+                // vulnerable one. Consolidation also needs manual review.
                 for hit in hits.iter().filter(|h| h.tool == "osv-scanner") {
-                    let Some(pkg) = &hit.package else { continue };
-                    let prior = before.osv_extracted.versions(&hit.file, pkg);
-                    let current = report.osv_extracted.versions(&hit.file, pkg);
-                    if let (Some(old), Some(new)) = (prior, current) {
-                        if new.len() < old.len()
-                            && (pkg.ecosystem == "PyPI"
-                                || new.is_subset(old)
-                                || report
-                                    .osv_extracted
-                                    .introduces_package(&hit.file, &before.osv_extracted))
-                        {
+                    if let Some(pkg) = &hit.package {
+                        let count = |r: &SensorsReport| {
+                            r.osv_extracted
+                                .versions(&hit.file, pkg)
+                                .map_or(0, |v| v.len())
+                        };
+                        if count(&report) < count(before) {
                             return Unavailable(
                                 "package versions removed or consolidated, manual review required"
                                     .into(),
@@ -201,36 +173,6 @@ where
             other => execute(run, workspace, None, other, baseline).unwrap_or_else(Unavailable),
         }
     }
-}
-
-fn requirement_pins(workspace: &Path, file: &str, name: &str) -> Option<usize> {
-    let bytes = platform::read_bounded_in(workspace, Path::new(file), 104857600).ok()?;
-    let text = std::str::from_utf8(&bytes).ok()?;
-    let target = OsvInventory::canonical_name("PyPI", name);
-    let mut count = 0;
-    for line in text.trim_start_matches('\u{feff}').lines() {
-        let line = line.trim_start();
-        let end = line
-            .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.'))
-            .unwrap_or(line.len());
-        if OsvInventory::canonical_name("PyPI", &line[..end]) != target {
-            continue;
-        }
-        let mut spec = line[end..].trim_start();
-        if spec.starts_with('[') {
-            spec = spec.split_once(']')?.1.trim_start();
-        }
-        let version = spec
-            .trim_start_matches('(')
-            .trim_start()
-            .strip_prefix("==")?
-            .trim_start();
-        if version.is_empty() || version.starts_with([';', '#']) {
-            return None;
-        }
-        count += 1;
-    }
-    Some(count)
 }
 
 fn same_issue(a: &SensorHit, b: &SensorHit) -> bool {

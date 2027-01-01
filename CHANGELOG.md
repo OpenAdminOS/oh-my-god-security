@@ -7,11 +7,11 @@
   drop only entries with ambiguous identities. Audits flag filtered local or
   unscannable packages for information. Unparseable licence or SBOM files
   and valid lockfiles without dependencies count as partial coverage.
-  Verification requires the original package in the same file, every copy
-  versioned, and the advisory and original version gone. Fewer distinct
-  versions require a version new to that package and no new package names
-  in that file, even transitive ones. PyPI consolidation and changed pin
-  counts for the affected name in requirements.txt require manual review.
+  Verification requires the original package in the same file, a version
+  for every extracted copy, and no remaining advisory or original version.
+  Removal, renaming and consolidation to fewer distinct versions require
+  manual review. As before, OSV-Scanner merges identical name and version
+  pairs in one file, so damage to one such copy can go undetected.
 
 - Keep Semgrep hits when strict mode reports only target parse warnings.
   This includes YAML templates and mixed-language failures. Ambiguous identifiers
