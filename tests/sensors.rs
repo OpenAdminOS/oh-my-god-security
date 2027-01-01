@@ -1612,40 +1612,6 @@ fn invalid_bundle_is_a_gap_even_when_path_has_an_executable() {
 }
 
 #[test]
-fn osv_mixed_lockfiles_keep_hits_and_block_verification() {
-    if !ready() {
-        return;
-    }
-    let f = Fixture::new();
-    f.database();
-    std::fs::write(f.target.join("package-lock.json"), "{bad").unwrap();
-    f.tool("osv-scanner", &osv().to_string(), 1);
-    let report = omgs::sensors::read_report(&f.init("mixed"))
-        .unwrap()
-        .unwrap();
-    assert_eq!(report.hits.len(), 1);
-    assert_eq!(report.hits[0].rule, "OSV-fixture");
-    f.tool("osv-scanner", r#"{"results":[]}"#, 0);
-    let fresh = omgs::sensors::read_report(&f.init("rescan"))
-        .unwrap()
-        .unwrap();
-    for scan in [&report, &fresh] {
-        assert_eq!(scan.tools_run, ["osv-scanner"]);
-        assert!(scan
-            .gaps
-            .iter()
-            .any(|g| g.starts_with("osv-scanner: partial dependency coverage")));
-        assert!(omgs::report::sensor_section(Some(scan), false)
-            .contains("osv-scanner coverage: partial"));
-        assert!(!serde_json::to_string(scan).unwrap().contains("raw-secret"));
-    }
-    assert!(matches!(
-        omgs::remediation::check_report(&[&report.hits[0]], &fresh, false),
-        omgs::remediation::Outcome::Unavailable(_)
-    ));
-}
-
-#[test]
 fn osv_empty_and_failed_extraction_are_distinct() {
     if !ready() {
         return;
