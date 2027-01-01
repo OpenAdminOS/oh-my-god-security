@@ -92,7 +92,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
 #[cfg(windows)]
 mod windows {
-    use omgs::approval::Terminal;
+    use omgs::{approval::Terminal, platform};
     use std::fs::OpenOptions;
     use std::os::windows::io::{AsRawHandle, RawHandle};
     use std::os::windows::process::CommandExt;
@@ -213,28 +213,42 @@ mod windows {
     fn real_console_discards_queued_input_and_reads_unicode() {
         const CHILD: &str = "OMGS_CONSENT_TEST_CHILD";
         const DETACHED_PROCESS: u32 = 8;
-        if std::env::var_os(CHILD).is_some() {
+        if let Some(marker) = std::env::var_os(CHILD) {
             exercise_console();
+            std::fs::File::create_new(marker).unwrap();
             return;
         }
+        let dir = platform::temp_root().unwrap().join(format!(
+            "omgs-consent-{}",
+            platform::random_nonce().unwrap()
+        ));
+        platform::create_private_dir_new(&dir).unwrap();
+        let marker = dir.join("completed");
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
-            .env(CHILD, "1")
+            .env(CHILD, &marker)
             .creation_flags(DETACHED_PROCESS)
             .spawn()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
+        let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "console child exited with {status}");
-                return;
+                break status;
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 child.wait().unwrap();
+                let _ = std::fs::remove_dir_all(&dir);
                 panic!("console child timed out");
             }
             thread::sleep(Duration::from_millis(20));
-        }
+        };
+        let completed = marker.is_file();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(status.success(), "console child exited with {status}");
+        assert!(
+            completed,
+            "console child exited successfully without completing the test; --exact may have matched no tests"
+        );
     }
 }
