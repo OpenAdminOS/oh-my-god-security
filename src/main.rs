@@ -1331,7 +1331,7 @@ fn cmd_prove(args: &[String]) -> Result<(), String> {
             admission.finish()?;
         }
     }
-    omgs::out::text(&record.output);
+    omgs::out::captured(&record.output);
     omgs::out::err(&format!(
         "sandbox: MXC {} ({}), executor {} sha256 {}",
         omgs::sandbox::MXC_VERSION,
@@ -1484,13 +1484,6 @@ fn doctor_probe_timeout_ms(os: &str, name: &str) -> u64 {
     } else {
         3_000
     }
-}
-
-fn doctor_tool_failure(name: &str, reason: &str) -> String {
-    format!(
-        "{name} on host PATH but failed to launch inside MXC\n  reason: {}",
-        omgs::platform::escape_controls(reason)
-    )
 }
 
 fn doctor_probe_result(run: &omgs::supervise::Supervised) -> Result<(), String> {
@@ -1779,7 +1772,7 @@ fn cmd_doctor_inner(args: &[String], remaining: &mut Vec<String>) -> Result<(), 
             || !outcome.run.survivors.is_empty()
         {
             omgs::out::line("live check FAILED: the probe did not run (it could not read its own workspace). Its output:");
-            omgs::out::line(&(omgs::proof::redact(&out)));
+            omgs::out::captured(&omgs::proof::redact(&out));
             for g in &outcome.gaps {
                 omgs::out::line(&format!("  note: {}", omgs::platform::escape_controls(g)));
             }
@@ -1847,7 +1840,10 @@ fn cmd_doctor_inner(args: &[String], remaining: &mut Vec<String>) -> Result<(), 
             match result {
                 Ok(()) => inside.push(name.as_str()),
                 Err(reason) => {
-                    omgs::out::line(&(doctor_tool_failure(name, &reason)));
+                    omgs::out::line(&format!(
+                        "{name} on host PATH but failed to launch inside MXC"
+                    ));
+                    omgs::out::captured(&format!("reason: {reason}"));
                 }
             }
         }
@@ -4546,13 +4542,7 @@ fn cmd_cleanup(args: &[String]) -> Result<(), String> {
         return match action {
             "begin" => omgs::cleanup::begin(&run),
             "finish" => omgs::cleanup::finish(&run),
-            _ => {
-                omgs::out::line(
-                    &serde_json::to_string_pretty(&omgs::cleanup::show(&run)?)
-                        .map_err(|e| e.to_string())?,
-                );
-                Ok(())
-            }
+            _ => omgs::out::pretty_json(&omgs::cleanup::show(&run)?),
         };
     }
     let path = flag(args, "--from").ok_or("cleanup resource action requires --from")?;
@@ -4596,8 +4586,7 @@ fn cmd_contract(args: &[String]) -> Result<(), String> {
         }
         let meta = omgs::runmeta::read(&run)?;
         let contract = omgs::contract::load(&meta)?.ok_or("no execution contract locked")?;
-        omgs::out::line(&serde_json::to_string_pretty(&contract).map_err(|e| e.to_string())?);
-        return Ok(());
+        return omgs::out::pretty_json(&contract);
     }
     let path = flag(args, "--from").ok_or("contract update requires --from <json>")?;
     let text = omgs::run_artifact::text_path(Path::new(&path), omgs::run_artifact::METADATA_BYTES)?;
@@ -4742,10 +4731,6 @@ mod cli_tests {
                 );
             }
         }
-        assert_eq!(
-            super::doctor_tool_failure("node", "timeout=true"),
-            "node on host PATH but failed to launch inside MXC\n  reason: timeout=true"
-        );
         let limits = omgs::supervise::Limits {
             wall_ms: 100,
             cpu_secs: None,

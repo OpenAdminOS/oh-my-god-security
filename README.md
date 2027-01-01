@@ -335,6 +335,8 @@ unavailable or failed attestation is reported as unverified, not as tampering.
 Linux has no native publisher check, so checksum verification alone is not proof
 of publisher identity. See [SECURITY.md](SECURITY.md#verifying-a-release).
 
+`omgs cleanup show` and `omgs contract show` print pretty JSON. In proof, replay and live doctor diagnostics, a leading `|` marks each line of captured output. The marker is for display only and does not change saved proof records.
+
 To run tier 1 or tier 2 proofs OMGS uses Microsoft MXC, the only sandbox it trusts with your code: `mxc-exec-mac` on Apple Silicon macOS 15 or later, `lxc-exec` on Linux, `wxc-exec.exe` on Windows 11 builds whose probe reports no DACL augmentation. Windows Server 2025's observed augmentation tier is refused. OMGS accepts only the executor whose SHA-256 matches the MXC release it is pinned to, found at `OMGS_MXC_EXEC`, then `<OMGS data dir>/mxc/<version>/`, then `PATH`. Run `omgs doctor` to see what is installed, what each proof run enforces on your machine and what it does not, and `omgs doctor --live` to watch a denial happen. Without a verified executor OMGS stops at the traced tier and tells you rather than running your code unsandboxed. Intel Macs have no MXC executor, so proofs there stay at the traced tier.
 
 The release contains the five executors listed in [skill/mxc-pins.txt](skill/mxc-pins.txt),
