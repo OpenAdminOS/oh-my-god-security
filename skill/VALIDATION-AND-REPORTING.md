@@ -184,8 +184,8 @@ After identity changes run `omgs fingerprint`, then validate final records with
 `omgs validate --findings <run-dir>/findings.json`. Exit 3 means verification is pending and
 validation has not passed. Exit 3 from `prove` means no proof ran.
 Run `omgs critic --run <run-dir>` to check the ledger, `candidates*.json` and `findings.json`.
-Exit 1 means unfinished work, such as planned, blocked, deferred or candidate units, missing evidence, unaccounted
-candidates, self-verification or findings without ledger citations.
+Exit 1 means unfinished work, such as planned, blocked, deferred or candidate units,
+missing evidence, unaccounted candidates, self-verification or findings without ledger citations.
 A valid `needs_validation` record fails both critic modes. Never change its verdict to pass.
 Keep dependency units and scanner `description` even for withdrawn advisories. Give a separate
 reason in `note` for `blocked`, `deferred` or `out_of_scope` units.
