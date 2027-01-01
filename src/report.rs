@@ -597,37 +597,14 @@ pub fn render_markdown_with_sensors(
         let total = unfinished.clone().count();
         if total > 0 {
             out.push_str("### Unfinished work\n\n");
-            // Older ledgers may lack descriptions. Recover those labels from sensor data.
-            let matches: std::collections::BTreeMap<_, _> = sensors
-                .into_iter()
-                .flat_map(|report| &report.hits)
-                .filter(|h| h.tool == "osv-scanner")
-                .filter_map(|h| Some((h.fingerprint.as_str(), (h.package.as_ref()?, &h.rule))))
-                .collect();
-            for unit in unfinished.take(LIMIT) {
+            for unit in crate::dependencies::with_labels(unfinished.take(LIMIT), sensors) {
                 let reason = unit.note.as_deref().unwrap_or("not stated");
-                let label = unit
-                    .id
-                    .strip_prefix("sensor:osv-scanner:")
-                    .filter(|_| unit.description.is_none())
-                    .and_then(|fingerprint| matches.get(fingerprint))
-                    .map(|(p, rule)| {
-                        use crate::platform::bounded_label as bounded;
-                        format!(
-                            " ({} {} · {})",
-                            bounded(&p.name, 192),
-                            bounded(&p.version, 96),
-                            bounded(rule, 128)
-                        )
-                    })
-                    .unwrap_or_default();
                 out.push_str(&format!(
-                    "- {}{}, note: {}\n",
+                    "- {}, note: {}\n",
                     markdown_inline(&crate::platform::bounded_label(
                         &unit.coverage_label(),
                         1024
                     )),
-                    markdown_inline(&label),
                     markdown_inline(&crate::platform::bounded_label(reason, 1024))
                 ));
             }

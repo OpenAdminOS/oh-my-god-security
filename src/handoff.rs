@@ -302,10 +302,8 @@ pub fn build_view(
             .meta
             .coverage
             .iter()
-            .filter(|u| {
-                matches!(u.status.as_str(), "blocked" | "deferred")
-                    || (u.status == "candidate" && u.description.is_some())
-            })
+            // Candidate gaps already appear in the critic's review reasons.
+            .filter(|u| matches!(u.status.as_str(), "blocked" | "deferred"))
             .map(crate::ledger::Unit::coverage_line)
             .chain(view.reasons.iter().cloned())
             .filter(|line| seen.insert(line.clone()))

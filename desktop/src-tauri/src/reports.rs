@@ -263,6 +263,15 @@ pub fn load(job: &Job, r: &Request) -> Result<Value> {
             Ok(None) => {}
         }
         job.check()?;
+        let dependency_units = omgs::dependencies::with_labels(
+            v.meta
+                .coverage
+                .iter()
+                .filter(|u| u.id.starts_with("sensor:osv-scanner:")),
+            sensors.as_ref(),
+        )
+        .map(|u| u.coverage_line())
+        .collect::<Vec<_>>();
         let mut data = json!({
             "state":v.state,"reasons":reasons,"counts":counts,"confirmed":v.confirmed,
             "needs":v.needs_validation,"rejected":v.rejected,"reviewed":reviewed,
@@ -271,7 +280,7 @@ pub fn load(job: &Job, r: &Request) -> Result<Value> {
             "tools_unavailable":sensors.as_ref().map(|s|s.tools_unavailable.as_slice()).unwrap_or_default(),
             "gaps":sensors.as_ref().map(|s|s.gaps.as_slice()).unwrap_or_default(),
             "dependencies":sensors.as_ref().map(omgs::dependencies::rows).unwrap_or_default(),
-            "dependencyUnits":v.meta.coverage.iter().filter(|u| u.description.is_some() && u.id.starts_with("sensor:osv-scanner:")).map(omgs::ledger::Unit::coverage_line).collect::<Vec<_>>(),
+            "dependencyUnits":dependency_units,
             "dependencyHeaders":omgs::dependencies::HEADERS,
             "dependencyWarning":omgs::dependencies::WARNING,
             "signals":sensors.map(|s|s.hits.into_iter().filter(|h| h.tool != "osv-scanner").collect::<Vec<_>>()).unwrap_or_default()
@@ -309,6 +318,29 @@ mod tests {
         assert_eq!(data["confirmed"], 0);
         assert_eq!(fs::read_dir(run).unwrap().count(), 1);
     }
+    #[test]
+    fn legacy_dependency_decisions_keep_their_reason_and_recover_labels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = Request {
+            run: tmp.path().canonicalize().unwrap(),
+            ..Default::default()
+        };
+        let report = json!({"tools_run":["osv-scanner"],"tools_unavailable":[],"hits":[{
+            "tool":"osv-scanner","rule":"TEST-1","file":"Cargo.lock","class":"code",
+            "vendored":false,"fingerprint":"","package":{"name":"demo","version":"1.0.0","ecosystem":"crates.io"}
+        }]}).to_string();
+        let fingerprint = &omgs::shape::sensors(&report).unwrap().hits[0].fingerprint;
+        fs::write(r.run.join("sensors.json"), report).unwrap();
+        let ledger = json!({"units":[{"id":format!("sensor:osv-scanner:{fingerprint}"),
+            "status":"deferred","attack_classes":["sensor_hit"],"surface":"Cargo.lock","note":"Needs review"}]});
+        fs::write(r.run.join("coverage-ledger.json"), ledger.to_string()).unwrap();
+        let data = load(&Job::default(), &r).unwrap();
+        assert!(data["dependencyUnits"][0]
+            .as_str()
+            .unwrap()
+            .ends_with("(demo 1.0.0 · TEST-1), note: Needs review"));
+    }
+
     #[test]
     fn report_states() {
         let tmp = tempfile::tempdir().unwrap();

@@ -441,6 +441,37 @@ fn detail(hit: &SensorHit) -> String {
     )
 }
 
+/// Recover missing descriptions for display without changing saved ledger units.
+pub fn with_labels<'a>(
+    units: impl Iterator<Item = &'a crate::ledger::Unit> + 'a,
+    sensors: Option<&'a SensorsReport>,
+) -> impl Iterator<Item = std::borrow::Cow<'a, crate::ledger::Unit>> {
+    use std::borrow::Cow;
+    let matches: BTreeMap<_, _> = sensors
+        .into_iter()
+        .flat_map(|report| &report.hits)
+        .filter(|h| h.tool == "osv-scanner")
+        .filter_map(|h| Some((h.fingerprint.as_str(), (h.package.as_ref()?, &h.rule))))
+        .collect();
+    units.map(move |unit| {
+        let mut unit = Cow::Borrowed(unit);
+        if let Some((p, rule)) = unit
+            .id
+            .strip_prefix("sensor:osv-scanner:")
+            .filter(|_| unit.description.is_none())
+            .and_then(|fingerprint| matches.get(fingerprint))
+        {
+            unit.to_mut().description = Some(format!(
+                "{} {} · {}",
+                bounded(&p.name, 192),
+                bounded(&p.version, 96),
+                bounded(rule, 128)
+            ));
+        }
+        unit
+    })
+}
+
 pub const HEADERS: [&str; 5] = [
     "File",
     "Package",
