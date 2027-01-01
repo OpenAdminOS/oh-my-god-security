@@ -4,7 +4,8 @@
 
 - Restore parseable JSON for cleanup and contract displays and mark each
   captured line in proof, replay and live doctor diagnostics.
-
+- Explain when a host tool or its symlink target is outside the sandbox’s
+  readable folders in both doctor modes.
 - Classify remediation provider errors, record refusals as unfinished work and
   retry rate limits and outages once after three seconds if time and budget allow.
 - Recognize offline databases downloaded by current and older OSV-Scanner releases.

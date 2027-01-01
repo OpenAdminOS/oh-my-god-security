@@ -1465,6 +1465,64 @@ fn cmd_prove(args: &[String]) -> Result<(), String> {
     }
 }
 
+// Diagnostic only. MXC supplies system tools in addition to the explicit
+// toolchain grants. A live name lookup may find a different installation.
+fn doctor_readable_roots(os: &str) -> Vec<PathBuf> {
+    let mut roots = omgs::sandbox::toolchain_roots(os, omgs::platform::home().as_deref());
+    if os == "windows" {
+        roots.push(
+            std::env::var_os("SYSTEMROOT")
+                .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from),
+        );
+    } else {
+        roots.extend(
+            [
+                "/bin",
+                "/sbin",
+                "/usr/bin",
+                "/usr/sbin",
+                "/usr/lib",
+                "/usr/lib64",
+            ]
+            .map(PathBuf::from),
+        );
+        if os == "macos" {
+            roots.push("/System".into());
+        }
+    }
+    roots
+        .into_iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .collect()
+}
+
+fn doctor_tool_warning(name: &str, path: &Path, roots: &[PathBuf], os: &str) -> Option<String> {
+    let folder = path.parent()?.canonicalize().ok()?;
+    let real = path.canonicalize().ok()?;
+    let target = real.parent()?;
+    let outside = |dir: &Path| !roots.iter().any(|root| dir.starts_with(root));
+    let blocked = match (outside(&folder), outside(target)) {
+        (true, true) if folder != target => format!(
+            "{} and symlink target folder {}",
+            folder.display(),
+            target.display()
+        ),
+        (true, _) => folder.display().to_string(),
+        (false, true) => format!("symlink target folder {}", target.display()),
+        _ => return None,
+    };
+    let hint = match os {
+        "macos" => {
+            "a Homebrew installation under /opt/homebrew with its command in /opt/homebrew/bin"
+        }
+        "windows" => "a supported toolchain directory under Program Files on the sandbox PATH",
+        _ => "a system installation in /usr/bin or /usr/local/bin",
+    };
+    Some(format!(
+        "{name} on host PATH but not readable in the sandbox: {blocked}. Use {hint}."
+    ))
+}
+
 fn doctor_probe_command(_os: &str, name: &str) -> String {
     // Use the same PATH lookup as proof commands, including Apple's compiler
     // shims. A working direct compiler does not establish shim readiness.
@@ -1659,18 +1717,17 @@ fn cmd_doctor_inner(args: &[String], remaining: &mut Vec<String>) -> Result<(), 
     if let Some(why) = omgs::sandbox::tier2_unavailable(os) {
         omgs::out::line(&why);
     }
-    let found = |names: &[&str]| -> Vec<String> {
-        names
-            .iter()
-            .filter(|n| which(n).is_some())
-            .map(|n| n.to_string())
-            .collect()
-    };
-    let tools = found(DOCTOR_TOOLS);
-    for name in DOCTOR_TOOLS {
-        if !tools.iter().any(|t| t == name) {
+    let roots = doctor_readable_roots(os);
+    let mut tools = Vec::new();
+    for &name in DOCTOR_TOOLS {
+        if let Some(path) = which(name) {
+            tools.push(name);
+            if let Some(warning) = doctor_tool_warning(name, &path, &roots, os) {
+                omgs::out::line(&warning);
+            }
+        } else {
             omgs::out::line(&format!("{name} not on host PATH"));
-            remaining.retain(|probe| probe != name);
+            remaining.retain(|probe| *probe != name);
         }
     }
     omgs::out::line(&format!(
@@ -1807,7 +1864,7 @@ fn cmd_doctor_inner(args: &[String], remaining: &mut Vec<String>) -> Result<(), 
             ));
         }
         let mut inside = Vec::new();
-        for name in &tools {
+        for name in tools {
             // Per-tool limits share the overall preparation and probe budget.
             if let Err(error) = omgs::supervise::check_interrupted() {
                 let _ = std::fs::remove_dir_all(&probe);
@@ -1836,9 +1893,9 @@ fn cmd_doctor_inner(args: &[String], remaining: &mut Vec<String>) -> Result<(), 
                 let _ = std::fs::remove_dir_all(&probe);
                 return Err("__EXIT1__".into());
             }
-            remaining.retain(|probe| probe != name);
+            remaining.retain(|probe| *probe != name);
             match result {
-                Ok(()) => inside.push(name.as_str()),
+                Ok(()) => inside.push(name),
                 Err(reason) => {
                     omgs::out::line(&format!(
                         "{name} on host PATH but failed to launch inside MXC"
@@ -4716,6 +4773,39 @@ mod cli_tests {
                 }
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_checks_path_and_resolved_tool_folders() {
+        let temp = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(omgs::platform::random_nonce().unwrap());
+        omgs::platform::create_private_dir_new(&temp).unwrap();
+        let bin = temp.join("bin");
+        let outside = temp.join("bin-other");
+        for dir in [&bin, &outside] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("node"), "").unwrap();
+        }
+        let roots = [bin.canonicalize().unwrap()];
+        let warning =
+            |path: &std::path::Path| super::doctor_tool_warning("node", path, &roots, "macos");
+        assert!(warning(&bin.join("node")).is_none());
+        let message = warning(&outside.join("node")).unwrap();
+        assert!(message.contains("bin-other") && message.contains("/opt/homebrew/bin"));
+        for (dir, target) in [(&bin, &outside), (&outside, &bin), (&bin, &bin)] {
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(target.join("node"), &link).unwrap();
+            if dir == target {
+                assert!(warning(&link).is_none());
+            } else {
+                assert!(warning(&link).unwrap().contains("bin-other"));
+            }
+            std::fs::remove_file(link).unwrap();
+        }
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]
