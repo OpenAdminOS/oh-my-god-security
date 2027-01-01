@@ -35,19 +35,6 @@ fn write_stdout(text: &str) -> Result<(), String> {
     writeln!(io::stdout().lock(), "{text}").map_err(|e| format!("cannot write stdout: {e}"))
 }
 
-/// Approval previews must be written before asking for a decision.
-pub(crate) fn err_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> io::Result<()> {
-    let mut stderr = io::stderr().lock();
-    for line in lines {
-        writeln!(stderr, "{}", crate::platform::escape_controls(line))?;
-    }
-    stderr.flush()
-}
-
-pub fn text(text: &str) {
-    print!("{}", crate::platform::escape_controls(text));
-}
-
 /// Mark every captured line, including an unterminated final line.
 pub fn captured(text: &str) {
     for line in captured_lines(text) {

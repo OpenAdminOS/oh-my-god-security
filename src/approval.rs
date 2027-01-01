@@ -49,18 +49,92 @@ pub fn approve(data: &Path, target: &Path) -> Result<(), String> {
     })
 }
 
-/// Read one line from the controlling terminal rather than stdin, so a
-/// piped or agent-driven invocation cannot answer the approval prompt.
-pub fn read_from_terminal() -> Result<String, String> {
-    let device = if cfg!(windows) { "CONIN$" } else { "/dev/tty" };
-    let tty = std::fs::File::open(device).map_err(|_| {
-        "approval needs an interactive terminal; a person has to run this command".to_string()
-    })?;
-    let mut line = String::new();
-    std::io::BufReader::new(tty)
-        .read_line(&mut line)
-        .map_err(|e| format!("read terminal: {e}"))?;
-    Ok(line)
+/// Keep the preview, question and answer on the controlling terminal even
+/// when any or all of the standard streams have been redirected.
+pub struct Terminal {
+    input: std::io::BufReader<std::fs::File>,
+    output: std::fs::File,
+}
+
+impl Terminal {
+    pub fn open() -> Result<Self, String> {
+        use std::io::IsTerminal;
+        let unavailable =
+            "approval needs an interactive terminal; a person has to run this command";
+        let input = std::fs::OpenOptions::new()
+            .read(true)
+            .write(cfg!(unix))
+            .open(if cfg!(windows) { "CONIN$" } else { "/dev/tty" })
+            .map_err(|_| unavailable)?;
+        #[cfg(unix)]
+        let output = input.try_clone();
+        #[cfg(windows)]
+        let output = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("CONOUT$");
+        let output = output.map_err(|_| unavailable)?;
+        if !input.is_terminal() || !output.is_terminal() {
+            return Err(unavailable.into());
+        }
+        Ok(Self {
+            input: std::io::BufReader::new(input),
+            output,
+        })
+    }
+
+    pub fn ask<'a>(&mut self, lines: impl IntoIterator<Item = &'a str>) -> Result<String, String> {
+        prompt(&mut self.output, lines, || {
+            let mut answer = String::new();
+            if self
+                .input
+                .read_line(&mut answer)
+                .map_err(|e| format!("read terminal: {e}"))?
+                == 0
+            {
+                return Err("terminal closed before consent".into());
+            }
+            Ok(answer)
+        })
+    }
+}
+
+fn prompt<'a>(
+    mut output: impl std::io::Write,
+    lines: impl IntoIterator<Item = &'a str>,
+    read: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    for line in lines {
+        writeln!(output, "{}", crate::platform::escape_controls(line))
+            .map_err(|e| format!("cannot write approval prompt: {e}"))?;
+    }
+    output
+        .flush()
+        .map_err(|e| format!("cannot flush approval prompt: {e}"))?;
+    read()
+}
+
+#[test]
+fn approval_never_reads_after_output_failure() {
+    struct FailAfter(usize);
+    impl std::io::Write for FailAfter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            self.0 -= bytes.iter().filter(|&&b| b == b'\n').count();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::Other.into())
+        }
+    }
+    for lines in 0..=2 {
+        assert!(prompt(FailAfter(lines), ["preview", "prompt"], || {
+            panic!("read before displaying consent")
+        })
+        .is_err());
+    }
 }
 
 #[cfg(test)]

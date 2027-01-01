@@ -33,6 +33,8 @@
   unsafe terminal controls.
 - Preserve proof and replay verdicts when output readers close. Refuse tier 2
   approval if the consent preview or prompt cannot be written.
+- Keep setup, tier 2, patch and draft pull request consent on the controlling
+  terminal even when standard output or error is redirected.
 - Restore parseable JSON for cleanup and contract displays and mark each
   captured line in proof, replay and live doctor diagnostics.
 - Explain when a host tool or its symlink target is outside the sandbox’s

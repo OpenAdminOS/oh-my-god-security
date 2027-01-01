@@ -18,10 +18,10 @@ impl Default for Services {
             generator: None,
             verifier: Box::new(SandboxVerifier::default()),
             confirm: Box::new(|preview| {
-                if crate::out::err_lines(preview.lines().chain(["Type yes to approve:"])).is_err() {
-                    return false;
-                }
-                crate::approval::read_from_terminal()
+                crate::approval::Terminal::open()
+                    .and_then(|mut terminal| {
+                        terminal.ask(preview.lines().chain(["Type yes to approve:"]))
+                    })
                     .is_ok_and(|s| s.trim_end_matches(['\r', '\n']) == "yes")
             }),
             publisher: None,
