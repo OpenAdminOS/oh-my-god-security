@@ -72,8 +72,9 @@ describes sandbox settings. `budget_profile` records the effective budget select
 Before every dispatch, charge exactly once using a dispatch receipt below or the legacy
 `omgs budget --run OUTPUT_DIR --charge-calls 1` command. Never use both for the same turn.
 Proofs charge themselves. Report `--agent-calls` sets the cumulative local count and cannot
-reduce recorded usage. When dispatch receipts exist, the CLI warns if the supplied total differs
-from recorded local usage, including manually charged calls. The receipt count stays visible.
+reduce recorded usage. The first total is quiet on an uncharged run. Once calls are recorded,
+the CLI warns if the supplied total differs from local usage, including manual charges.
+The receipt count stays visible.
 Reports, indexes and handoffs show calls plus proofs and remaining family allowance.
 
 `omgs route --run OUTPUT_DIR --role verifier --refused MODEL --reason "provider block: reason"`

@@ -5078,10 +5078,20 @@ mod cli_tests {
                 .filter(|line| line.starts_with(&prefix))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let shown = lines
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-                .filter(|s| s.starts_with("--") && *s != "--help")
-                .collect::<BTreeSet<_>>();
+            let mut shown = BTreeSet::new();
+            let mut words = lines
+                .split_whitespace()
+                .map(|word| word.trim_matches(['[', ']', '(', ')']))
+                .peekable();
+            while let Some(option) = words.next() {
+                if option.starts_with("--") && option != "--help" {
+                    let takes_value = words
+                        .peek()
+                        .is_some_and(|word| !word.starts_with("--") && *word != "|");
+                    assert_eq!(takes_value, !boolean_option(option), "{cmd} {sub} {option}");
+                    shown.insert(option);
+                }
+            }
             assert_eq!(shown, options.split_whitespace().collect(), "{cmd} {sub}");
         }
     }

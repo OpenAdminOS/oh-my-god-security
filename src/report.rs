@@ -1777,7 +1777,7 @@ pub fn publish_prepared(
                 .get("agent_calls_used")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            if receipts > 0 && u64::from(n) != old {
+            if (old > 0 || receipts > 0) && u64::from(n) != old {
                 crate::out::err(&format!("warning: --agent-calls {n} differs from recorded usage for this run ({old} calls, {receipts} dispatch receipts)"));
             }
             if u64::from(n) < old {

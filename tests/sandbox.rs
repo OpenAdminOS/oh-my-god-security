@@ -211,6 +211,15 @@ fn replay_refuses_an_oversized_target_test_before_hashing_it() {
 }
 
 #[test]
+fn help_command_shows_full_usage() {
+    let d = scratch("help-command");
+    let output = omgs(&d, &["help", "--help"]);
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(text(&output), text(&omgs(&d, &["--help"])));
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
 fn prove_help_describes_blocked_original_and_replay_exits() {
     let d = scratch("prove-help-blocked");
     let output = omgs(&d, &["prove", "--help"]);

@@ -62,11 +62,13 @@
           "counterevidence": { "type": "string", "description": "Shared guards, backend policy, middleware, wrappers, and legitimate intent already checked." },
           "missing_fact": {
             "type": ["string", "null"],
-            "description": "Exact undecided fact; null when none."
+            "pattern": "\\S",
+            "description": "Exact undecided fact; null when none, never blank."
           },
           "intent_question": {
             "type": ["string", "null"],
-            "description": "Plain-language question when intent matters; null when none."
+            "pattern": "\\S",
+            "description": "Plain-language question when intent matters; null when none, never blank."
           },
           "proof_plan": { "type": "string", "description": "Minimum synthetic fixture, safe invariant assertion, expected vulnerable failure and control success, local prerequisites, and stop condition." },
           "fingerprint": {

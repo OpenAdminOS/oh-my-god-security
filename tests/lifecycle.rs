@@ -2955,8 +2955,9 @@ fn link_fix_run(run: &Run, parent_calls: u64) -> PathBuf {
 }
 
 #[test]
-fn report_compares_receipted_usage_with_all_local_charges() {
+fn report_compares_totals_with_all_local_charges() {
     for (receipted, manual, linked) in [
+        (false, 0, false),
         (true, 0, false),
         (true, 2, false),
         (false, 2, false),
@@ -2980,7 +2981,7 @@ fn report_compares_receipted_usage_with_all_local_charges() {
             assert!(result.status.success(), "{result:?}");
             assert_eq!(
                 String::from_utf8_lossy(&result.stderr).contains("warning: --agent-calls"),
-                receipted && total != local,
+                local > 0 && total != local,
                 "{result:?}"
             );
         }

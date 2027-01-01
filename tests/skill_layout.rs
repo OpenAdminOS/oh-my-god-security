@@ -613,11 +613,12 @@ fn shell_credentials_and_hunter_fields_match_the_bundle() {
     let hunter = include_str!("../skill/agents/red-hunter.md");
     for field in ["intent_question", "missing_fact"] {
         assert!(hunter.contains(&format!("`{field}`")));
-        assert!(candidate["properties"].get(field).is_some());
+        assert_eq!(candidate["properties"][field]["pattern"], r"\S");
     }
     assert!(candidate["properties"].get("intent_id").is_none());
     let evaluation: serde_json::Value =
         serde_json::from_str(include_str!("../skill/schemas/evaluation.schema.json")).unwrap();
+    assert_eq!(evaluation["properties"]["attempt"]["pattern"], r"\S");
     assert!(evaluation["required"]
         .as_array()
         .unwrap()

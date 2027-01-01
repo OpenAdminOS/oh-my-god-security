@@ -171,6 +171,7 @@
     "attempt": {
       "type": "string",
       "minLength": 1,
+      "pattern": "\\S",
       "description": "Completed independent evaluation attempt. Missing on legacy drafts, which cannot pass reconciliation."
     }
   },
