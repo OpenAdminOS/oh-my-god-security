@@ -364,7 +364,8 @@ supported OS. Offline flags do not substitute for this enforcement.
   Code 2 also accepts `Timeout`, `Out of memory`, `Stack overflow` and
   `Internal matching error` at level `warn` for a file in that batch, with a
   nonempty, unambiguous rule ID when supplied. Configuration, rule and
-  unknown errors invalidate the whole batch.
+  unknown errors invalidate the whole batch on exits 2 and 3. On exits 0 and 1,
+  diagnostic and skipped-rule lists retain valid hits but block coverage.
   At least one code must match the exit. The gap counts distinct paths and shows up to 128 escaped
   names within a 4096-byte path budget. A changed set requires fresh ledger
   review, including when names are omitted. Only Semgrep fixes are blocked by
@@ -463,8 +464,9 @@ the 1,000,000 byte target limit, even when quiet output omits skipped paths.
 
 Semgrep audits and remediation checks use one unchanged invocation for up to
 512 eligible files totaling at most 8 MiB. Above either threshold,
-`src/sandbox/sensors.rs` sorts the staged snapshot by ASCII-lowercased
-extension and relative path, then fills batches up to both bounds. Small
+`src/sandbox/sensors.rs` prioritizes first-party code and then
+recognized source, as during staging. It sorts each priority group by
+ASCII-lowercased extension and relative path, then fills batches up to both bounds. Small
 extension groups can share a batch. Files over the Semgrep target limit
 remain in the skip accounting. Each batch moves into the same read-only
 target path with its original directory structure. Only that batch is granted.
@@ -485,7 +487,12 @@ are 120 CPU seconds, 16 MiB per output file and 256 open files.
 The staged input byte and entry limits apply once across the scan.
 
 A failed, over-budget or unstarted batch contributes its paths to one
-bounded partial gap. Uncertain process cleanup stops further launches.
+bounded partial gap. A failure before the first batch marks the entire input
+unchecked. Skip manifests survive staging and cleanup failures, including
+directories removed with scanner ignore files. Uncertain process cleanup
+stops further launches. On macOS, processes found and killed by the
+coalition sweep invalidate that batch. Later batches can run only after
+cleanup is certified.
 User interruption stops scanning and discards the interrupted Semgrep run.
 Validated batches share one occurrence key and deduplication pass. Partial
 coverage blocks verification and requires ledger review even when no batch

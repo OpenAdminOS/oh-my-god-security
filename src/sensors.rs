@@ -704,11 +704,11 @@ fn warning_files(
             if !targets.iter().any(|p| p == Path::new(path)) {
                 return Err(());
             }
-            incomplete.insert(path.to_owned());
+            incomplete.insert(crate::paths::display(Path::new(path)));
         } else if path.contains(char::REPLACEMENT_CHARACTER) {
             *dropped += 1;
         } else {
-            files.insert(path.to_owned());
+            files.insert(crate::paths::display(Path::new(path)));
         }
     }
     if !matched_exit {
@@ -753,11 +753,11 @@ fn coverage_gap(files: &BTreeSet<String>, action: &str) -> String {
 struct SemgrepResults {
     parsed: BTreeSet<String>,
     incomplete: BTreeSet<String>,
-    reasons: BTreeSet<String>,
+    diagnostics: BTreeSet<String>,
     dropped: usize,
     hits: Vec<SensorHit>,
     ran: bool,
-    failed: bool,
+    failures: BTreeSet<String>,
 }
 
 impl SemgrepResults {
@@ -779,24 +779,34 @@ impl SemgrepResults {
                 .map_err(|_| format!("scan failed (exit={code})"))?;
         } else if !matches!(code, 0 | 1) {
             return Err(format!("scan failed (exit={code})"));
-        } else if ["/errors", "/warnings", "/skipped_rules"]
-            .iter()
-            .any(|key| {
-                doc.pointer(key)
-                    .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
-            })
-        {
-            return Err("unexpected scanner diagnostics".into());
         }
         if doc.get("paths").is_some_and(|paths| !paths.is_object()) {
             return Err(malformed());
         }
-        let hits = simple_hits_from_value("semgrep", &doc, target, identities, &mut dropped)
-            .map_err(|_| malformed())?;
-        for key in ["/skipped", "/skipped_files", "/paths/skipped"] {
+        // Validate the entire document before publishing any reasons or hits.
+        // On successful exits the scanner can still report incomplete coverage.
+        let mut reasons = BTreeSet::new();
+        for key in [
+            "/errors",
+            "/warnings",
+            "/skipped_rules",
+            "/skipped",
+            "/skipped_files",
+            "/paths/skipped",
+        ] {
+            if key == "/errors" && matches!(code, 2 | 3) {
+                continue;
+            }
             if let Some(value) = doc.pointer(key) {
-                if !value.as_array().ok_or_else(malformed)?.is_empty() {
-                    self.reasons.insert(format!(
+                let entries = value.as_array().ok_or_else(malformed)?;
+                if entries
+                    .iter()
+                    .any(|entry| !entry.is_object() && text(entry).is_err())
+                {
+                    return Err(malformed());
+                }
+                if !entries.is_empty() {
+                    reasons.insert(format!(
                         "tool reported skipped input or diagnostics ({})",
                         key[1..].replace('/', ".")
                     ));
@@ -804,6 +814,9 @@ impl SemgrepResults {
                 }
             }
         }
+        let hits = simple_hits_from_value("semgrep", &doc, target, identities, &mut dropped)
+            .map_err(|_| malformed())?;
+        self.diagnostics.extend(reasons);
         self.ran = true;
         self.dropped += dropped;
         self.parsed.extend(parsed);
@@ -812,14 +825,32 @@ impl SemgrepResults {
         Ok(())
     }
 
+    fn fail(&mut self, paths: &[std::path::PathBuf], reason: String) {
+        self.failures.insert(reason);
+        self.incomplete
+            .extend(paths.iter().map(|p| crate::paths::display(p)));
+    }
+
     fn finish(self, report: &mut SensorsReport) {
+        if !self.failures.is_empty() && !self.ran && self.incomplete.is_empty() {
+            report
+                .gaps
+                .push(format!("{PARTIAL_SEMGREP}; whole input was not checked"));
+        }
+        report.gaps.extend(
+            self.failures
+                .into_iter()
+                .map(|reason| format!("semgrep: {reason}")),
+        );
         if self.ran {
             report.tools_run.push("semgrep".into());
         }
         report.hits.extend(self.hits);
-        report
-            .gaps
-            .extend(self.reasons.into_iter().map(|g| format!("semgrep: {g}")));
+        report.gaps.extend(
+            self.diagnostics
+                .into_iter()
+                .map(|reason| format!("{PARTIAL_SEMGREP}; {reason}")),
+        );
         if self.dropped > 0 {
             report.gaps.push(format!(
                 "{PARTIAL_SEMGREP}; {} entry/entries omitted due to ambiguous identifiers",
@@ -831,10 +862,6 @@ impl SemgrepResults {
         }
         if !self.incomplete.is_empty() {
             report.gaps.push(coverage_gap(&self.incomplete, "scanned"));
-        } else if self.failed {
-            report
-                .gaps
-                .push(format!("{PARTIAL_SEMGREP}; no usable batch output"));
         }
     }
 }
@@ -994,31 +1021,29 @@ fn run_offline(
     };
     if tool == "semgrep" {
         let mut merged = SemgrepResults::default();
-        let result = crate::sandbox::scan_batches(target, request, &mut |paths, result| {
-            if let Err(reason) = result
-                .and_then(|(output, code)| merged.accept(paths, &output, code, target, identities))
-            {
-                merged.reasons.insert(reason);
-                merged
-                    .incomplete
-                    .extend(paths.iter().map(|p| crate::paths::display(p)));
-            }
-        });
-        match result {
-            Ok(gaps) => report
-                .gaps
-                .extend(gaps.into_iter().map(|g| format!("semgrep: {g}"))),
-            Err(reason) => {
+        let mut gaps = Vec::new();
+        let result =
+            crate::sandbox::scan_batches(target, request, &mut gaps, &mut |paths, result| {
+                if let Err(reason) = result.and_then(|(output, code)| {
+                    merged.accept(paths, &output, code, target, identities)
+                }) {
+                    merged.fail(paths, reason);
+                }
+            });
+        report
+            .gaps
+            .extend(gaps.into_iter().map(|g| format!("semgrep: {g}")));
+        if let Err(reason) = result {
+            if crate::supervise::interruption::pending() {
                 report.gaps.push(format!("semgrep: {reason}"));
-                if crate::supervise::interruption::pending() {
-                    return;
-                }
-                if merged.ran {
-                    report
-                        .gaps
-                        .push(format!("{PARTIAL_SEMGREP}; supervision incomplete"));
-                }
+                return;
             }
+            if merged.ran {
+                report
+                    .gaps
+                    .push(format!("{PARTIAL_SEMGREP}; supervision incomplete"));
+            }
+            merged.fail(&[], reason);
         }
         merged.finish(report);
         return;
@@ -1346,6 +1371,41 @@ mod offline_tests {
             exit,
             dropped,
         )
+    }
+
+    #[test]
+    fn rejected_documents_leave_no_diagnostics_or_hits() {
+        let mut merged = SemgrepResults::default();
+        let mut ids = OccurrenceCoordinator::new().unwrap();
+        let target = std::path::PathBuf::from("fixture");
+        let files = ["a%.rs".into()];
+        let hit = json!({"check_id":"rule","path":"a%.rs","start":{"line":1}});
+        for bad in [
+            json!({"warnings":["private"],"skipped_files":false,"results":[hit]}),
+            json!({"warnings":[false],"results":[hit]}),
+            json!({"errors":[{}],"results":[hit,{}]}),
+        ] {
+            assert!(merged
+                .accept(&files, &bad.to_string(), 0, &target, &mut ids)
+                .is_err());
+            assert!(
+                merged.diagnostics.is_empty()
+                    && merged.hits.is_empty()
+                    && merged.incomplete.is_empty()
+                    && !merged.ran
+            );
+        }
+        let doc = json!({"results":[hit],"errors":[{"type":"Timeout","code":2,"level":"warn","message":"discard","path":"a%.rs"}]});
+        merged
+            .accept(&files, &doc.to_string(), 2, &target, &mut ids)
+            .unwrap();
+        merged.fail(&files, "failure".into());
+        assert_eq!(merged.incomplete, BTreeSet::from(["a%25.rs".into()]));
+        assert_eq!(
+            merged.hits,
+            simple_hits_with_identity("semgrep", &doc.to_string(), &target, &mut ids, &mut 0)
+                .unwrap()
+        );
     }
 
     #[test]

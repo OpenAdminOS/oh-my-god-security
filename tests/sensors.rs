@@ -2145,3 +2145,72 @@ fn semgrep_matching_warnings_only_salvage_target_failures() {
         );
     }
 }
+
+#[test]
+fn semgrep_preflight_failure_blocks_whole_input() {
+    let f = Fixture::new();
+    f.tool("semgrep", "", 0);
+    let out = f.root.join("unavailable");
+    let result = f
+        .command(&[
+            "audit",
+            "init",
+            "--target",
+            f.target.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ])
+        .env("OMGS_MXC_EXEC", f.root.join("missing"))
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = omgs::sensors::read_report(&out).unwrap().unwrap();
+    assert!(
+        report.semgrep_partial()
+            && report
+                .gaps
+                .iter()
+                .any(|g| g.contains("whole input was not checked")),
+        "{report:?}"
+    );
+    assert!(read(&out.join("coverage-ledger.json"))["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|u| u["status"] == "blocked"
+            && u["id"]
+                .as_str()
+                .unwrap()
+                .starts_with("inventory:sensor-partial:semgrep:")));
+}
+
+#[test]
+fn semgrep_success_diagnostics_retain_hits_and_block_completion() {
+    if !ready() {
+        return;
+    }
+    let f = Fixture::new();
+    for code in [0, 1] {
+        let doc = json!({"results":[{"check_id":"fixture","path":"src/main.rs","start":{"line":1}}],"errors":[{"type":"Rule parse error","level":"error","code":2,"message":"discard"}],"warnings":["discard"],"skipped_rules":[{"rule_id":"discard"}]});
+        f.tool("semgrep", &doc.to_string(), code);
+        let report = omgs::sensors::read_report(&f.init(&format!("diagnostics-{code}")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.hits.len(), 1, "{report:?}");
+        for key in ["errors", "warnings", "skipped_rules"] {
+            assert!(report
+                .gaps
+                .iter()
+                .any(|g| g.starts_with("semgrep: partial results") && g.contains(key)));
+        }
+        assert!(!report.gaps.join(" ").contains("Rule parse error"));
+        assert!(matches!(
+            omgs::remediation::check_report(&[&report.hits[0]], &report, false),
+            omgs::remediation::Outcome::Unavailable(_)
+        ));
+    }
+}

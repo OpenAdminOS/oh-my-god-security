@@ -122,6 +122,10 @@ where
                         return Fail("original sensor input is missing or replaced".into());
                     }
                 }
+                // Keep the signal visible after nested scanner guards drop.
+                let Ok(_signals) = supervise::interruption::Guard::install() else {
+                    return Unavailable("cannot install sensor interruption guard".into());
+                };
                 let fresh = (self.source)(workspace, hits);
                 if supervise::check_interrupted().is_err() {
                     return Interrupted;
@@ -484,4 +488,34 @@ fn osv_requires_versioned_evidence_for_the_original_package() {
             Unavailable(_)
         ));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_sensor_report_cannot_pass_verification() {
+    let dir = platform::temp_root()
+        .unwrap()
+        .join(platform::random_nonce().unwrap());
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("a.rs"), "fixture").unwrap();
+    let hit:SensorHit=serde_json::from_value(serde_json::json!({
+        "tool":"semgrep","file":"a.rs","rule":"test","vendored":false,"class":"code","fingerprint":"test"
+    })).unwrap();
+    let mut verifier = ReportVerifier::new(|_: &Path, _: &[&SensorHit]| {
+        let _nested = supervise::interruption::Guard::install().unwrap();
+        // SAFETY: the installed guard handles the signal on this test thread.
+        unsafe {
+            libc::raise(libc::SIGINT);
+        }
+        Ok(SensorsReport {
+            osv_extracted: Default::default(),
+            tools_run: vec!["semgrep".into()],
+            tools_unavailable: vec![],
+            hits: vec![hit.clone()],
+            gaps: vec![],
+        })
+    });
+    let outcome = verifier.check(&dir, &dir, Check::Sensor(&[&hit]), true);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(outcome, Interrupted);
 }

@@ -47,7 +47,10 @@ pub(crate) fn run_scoped_sensor(
     req: SensorRequest<'_>,
 ) -> Result<(String, i32, Vec<String>), String> {
     let mut result = Err("sensor not run".into());
-    let gaps = scan(scope, req, Delivery::Single(&mut result))?;
+    let mut gaps = Vec::new();
+    if let Err(reason) = scan(scope, req, Delivery::Single(&mut result), &mut gaps) {
+        result = Err(reason);
+    }
     match result {
         Ok((output, code)) => Ok((output, code, gaps)),
         Err(reason) if gaps.is_empty() => Err(reason),
@@ -74,16 +77,18 @@ impl Delivery<'_> {
 pub(crate) fn scan_batches<'a>(
     scope: &Scope,
     req: SensorRequest<'_>,
+    gaps: &mut Vec<String>,
     consume: &'a mut Consumer<'a>,
-) -> Result<Vec<String>, String> {
-    scan(scope, req, Delivery::Batches(consume))
+) -> Result<(), String> {
+    scan(scope, req, Delivery::Batches(consume), gaps)
 }
 
 fn scan(
     scope: &Scope,
     mut req: SensorRequest<'_>,
     delivery: Delivery<'_>,
-) -> Result<Vec<String>, String> {
+    gaps: &mut Vec<String>,
+) -> Result<(), String> {
     let _signals = supervise::interruption::Guard::install()
         .map_err(|_| "cannot install sensor interruption guard")?;
     let _deadline = req
@@ -96,12 +101,13 @@ fn scan(
     let backend::Ready {
         located,
         list_parents,
-        mut gaps,
+        gaps: backend_gaps,
         ..
     } = backend::status().availability.map_err(|e| match e.code {
         backend::Code::PolicyRefused | backend::Code::Misconfigured => e.reason,
         _ => "pinned MXC unavailable; sensor not run".to_string(),
     })?;
+    gaps.extend(backend_gaps);
     let executable = std::fs::canonicalize(req.executable).map_err(|_| "cannot resolve scanner")?;
     let runtime = scanner_runtime_roots(&executable, req.semgrep)?;
     let mut readonly = runtime.roots;
@@ -153,40 +159,68 @@ fn scan(
     })?;
     let root = scratch.path();
     req.readonly = readonly;
-    let result = run_in_scratch(
-        scope,
-        req,
-        &located,
-        &root,
-        list_parents,
-        &mut gaps,
-        delivery,
-    );
-    if scratch.cleanup().is_err() {
+    let result = run_in_scratch(scope, req, &located, &root, list_parents, gaps, delivery);
+    finish_scan(result, scratch.cleanup(), gaps)
+}
+
+// The caller owns coverage even if preparation and cleanup both fail.
+fn finish_scan(
+    result: Result<(), String>,
+    cleanup: Result<(), String>,
+    gaps: &mut Vec<String>,
+) -> Result<(), String> {
+    if cleanup.is_err() {
+        if let Err(reason) = result {
+            gaps.push(reason);
+        }
         return Err("private sensor scratch cleanup failed; raw scanner data may remain in the OMGS data directory".into());
     }
-    result?;
-    Ok(gaps)
+    result
 }
 
 const BATCH_FILES: usize = 512;
 const BATCH_BYTES: u64 = 8 << 20;
 const MAX_BATCHES: usize = 12;
 
-fn batches(mut files: Vec<(PathBuf, u64)>) -> Vec<Vec<PathBuf>> {
+#[derive(Clone)]
+struct InputFile {
+    path: PathBuf,
+    size: u64,
+    priority: (bool, bool),
+}
+
+impl InputFile {
+    fn new(scope: &Scope, path: PathBuf, size: u64) -> Self {
+        let priority = (
+            scope.classify(&path) != crate::paths::Class::Code,
+            !crate::paths::is_source(&crate::paths::display(&path)),
+        );
+        Self {
+            path,
+            size,
+            priority,
+        }
+    }
+}
+
+fn batches(mut files: Vec<InputFile>) -> Vec<Vec<PathBuf>> {
     // Oversized files already have a skip manifest. Keep the original
     // target intact for a single launch, but never spend batches on them.
-    files.retain(|(_, size)| *size <= crate::sensors::SEMGREP_MAX_TARGET_BYTES as u64);
-    files.sort_by_cached_key(|(path, _)| {
+    files.retain(|file| file.size <= crate::sensors::SEMGREP_MAX_TARGET_BYTES as u64);
+    files.sort_by_cached_key(|file| {
         (
-            path.extension().unwrap_or_default().to_ascii_lowercase(),
-            path.clone(),
+            file.priority,
+            file.path
+                .extension()
+                .unwrap_or_default()
+                .to_ascii_lowercase(),
+            file.path.clone(),
         )
     });
     let mut result = Vec::new();
     let mut current = Vec::new();
     let mut bytes = 0;
-    for (path, size) in files {
+    for InputFile { path, size, .. } in files {
         if !current.is_empty() && (current.len() == BATCH_FILES || bytes + size > BATCH_BYTES) {
             result.push(std::mem::take(&mut current));
             bytes = 0;
@@ -210,6 +244,55 @@ fn stage_batch(pool: &Path, target: &Path, paths: &[PathBuf]) -> Result<(), Stri
     Ok(())
 }
 
+fn prepare_input(
+    scope: &Scope,
+    target: &Path,
+    semgrep: bool,
+    ignore_files: &[&str],
+    split: bool,
+    gaps: &mut Vec<String>,
+) -> Result<Vec<Vec<PathBuf>>, String> {
+    let mut budget = InputBudget {
+        semgrep,
+        ..Default::default()
+    };
+    let result = copy_input(scope, Path::new(""), target, &mut budget).and_then(|()| {
+        remove_ignore_files(target, ignore_files, &mut |path| {
+            budget.skip(
+                path.strip_prefix(target).unwrap_or(path),
+                "directory removed with scanner ignore files",
+            );
+        })
+    });
+    if budget.skipped > 0 {
+        gaps.push(format!("{} input entries/subtrees skipped; {} manifest records omitted (16 MiB/file, 64 MiB total, 10000 staged files, 100000 enumerated entries, 64 directory levels)", budget.skipped, budget.skipped.saturating_sub(budget.manifest.len())));
+        for record in &budget.manifest {
+            gaps.push(format!("input skip: {record}"));
+        }
+    }
+    if semgrep && budget.semgrep_oversized > 0 {
+        gaps.push(format!(
+            "{} input files exceed Semgrep's 1000000 byte target limit; not scanned by Semgrep",
+            budget.semgrep_oversized
+        ));
+    }
+    result?;
+    if !split {
+        return Ok(vec![Vec::new()]);
+    }
+    let mut files = Vec::new();
+    for file in budget.files {
+        if target
+            .join(&file.path)
+            .try_exists()
+            .map_err(|_| "cannot inspect staged input")?
+        {
+            files.push(file);
+        }
+    }
+    Ok(batches(files))
+}
+
 fn run_in_scratch(
     scope: &Scope,
     req: SensorRequest<'_>,
@@ -229,41 +312,14 @@ fn run_in_scratch(
     }
     let target = root.join("target");
     platform::create_private_dir_new(&target).map_err(|_| "cannot create sensor workspace")?;
-    let mut budget = InputBudget {
-        semgrep: req.semgrep,
-        ..Default::default()
-    };
-    copy_input(scope, Path::new(""), &target, &mut budget)?;
-    if budget.skipped > 0 {
-        gaps.push(format!("{} input entries/subtrees skipped; {} manifest records omitted (16 MiB/file, 64 MiB total, 10000 staged files, 100000 enumerated entries, 64 directory levels)", budget.skipped, budget.skipped.saturating_sub(budget.manifest.len())));
-        for record in &budget.manifest {
-            gaps.push(format!("input skip: {record}"));
-        }
-    }
-    if req.semgrep && budget.semgrep_oversized > 0 {
-        gaps.push(format!(
-            "{} input files exceed Semgrep's 1000000 byte target limit; not scanned by Semgrep",
-            budget.semgrep_oversized
-        ));
-    }
-    remove_ignore_files(&target, req.ignore_files)?;
-    let plan = if matches!(delivery, Delivery::Batches(_)) {
-        // Ignore-file removal can also remove whole directories. Only the
-        // immutable, staged snapshot is consulted after inventory.
-        let mut files = Vec::new();
-        for (path, size) in budget.files {
-            if target
-                .join(&path)
-                .try_exists()
-                .map_err(|_| "cannot inspect staged input")?
-            {
-                files.push((path, size));
-            }
-        }
-        batches(files)
-    } else {
-        vec![Vec::new()]
-    };
+    let plan = prepare_input(
+        scope,
+        &target,
+        req.semgrep,
+        req.ignore_files,
+        matches!(delivery, Delivery::Batches(_)),
+        gaps,
+    )?;
     let split = plan.len() > 1;
     let pool = root.join("pool");
     if split {
@@ -323,6 +379,13 @@ fn run_in_scratch(
         }
     }
     Ok(())
+}
+
+// Only macOS populates survivors. Its coalition sweep records processes
+// before killing them, then certifies the anchor alone and finishes the job.
+// A survivor still invalidates the batch, even after certified cleanup.
+fn can_continue(run: &supervise::Supervised) -> bool {
+    run.cleanup_complete && (cfg!(target_os = "macos") || run.survivors.is_empty())
 }
 
 fn run_one(
@@ -425,7 +488,7 @@ fn run_one(
     let mut validation = preflight::dry_run(executor, &path, root);
     #[cfg(windows)]
     acl.verify(&mut validation);
-    *safe = validation.cleanup_complete && validation.survivors.is_empty();
+    *safe = can_continue(&validation);
     if !*safe || !validation.success || !validation.capture_complete {
         return Err(
             "MXC sensor configuration rejected or preflight incomplete; sensor not run".into(),
@@ -445,9 +508,9 @@ fn run_one(
         supervise::run_monitored(cmd, &limits, ownership.as_ref(), nonce, &usage.cancellation);
     #[cfg(windows)]
     acl.verify(&mut run);
-    *safe = run.cleanup_complete && run.survivors.is_empty();
+    *safe = can_continue(&run);
     if let Err(reason) = usage.finish() {
-        if !run.cleanup_complete || !run.survivors.is_empty() {
+        if !*safe {
             return Err(format!("{reason}; workload cleanup could not be verified"));
         }
         gaps.push(reason);
@@ -566,12 +629,17 @@ fn run_one(
 /// every name directly, so whatever a case- or normalization-insensitive
 /// scratch volume resolves (such as `.SEMGREPIGNORE` or a Unicode fold) is
 /// removed too. Links are removed, never followed.
-fn remove_ignore_files(dir: &Path, names: &[&str]) -> Result<(), String> {
+fn remove_ignore_files(
+    dir: &Path,
+    names: &[&str],
+    skipped: &mut impl FnMut(&Path),
+) -> Result<(), String> {
     if names.is_empty() {
         return Ok(());
     }
-    let remove = |path: &Path, meta: &std::fs::Metadata| {
+    let remove = |path: &Path, meta: &std::fs::Metadata, skipped: &mut dyn FnMut(&Path)| {
         if meta.is_dir() && !platform::is_link(meta) {
+            skipped(path);
             std::fs::remove_dir_all(path)
         } else {
             std::fs::remove_file(path)
@@ -587,15 +655,15 @@ fn remove_ignore_files(dir: &Path, names: &[&str]) -> Result<(), String> {
             .to_str()
             .is_some_and(|n| names.iter().any(|i| i.eq_ignore_ascii_case(n)));
         if ignored {
-            remove(&entry.path(), &meta)?;
+            remove(&entry.path(), &meta, skipped)?;
         } else if meta.is_dir() && !platform::is_link(&meta) {
-            remove_ignore_files(&entry.path(), names)?;
+            remove_ignore_files(&entry.path(), names, skipped)?;
         }
     }
     for name in names {
         let path = dir.join(name);
         match std::fs::symlink_metadata(&path) {
-            Ok(meta) => remove(&path, &meta)?,
+            Ok(meta) => remove(&path, &meta, skipped)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Err("cannot inspect copied ignore metadata".into()),
         }
@@ -646,7 +714,7 @@ struct InputBudget {
     entries: usize,
     staged: usize,
     skipped: usize,
-    files: Vec<(PathBuf, u64)>,
+    files: Vec<InputFile>,
     semgrep_oversized: usize,
     semgrep: bool,
     manifest: Vec<String>,
@@ -679,15 +747,17 @@ fn copy_input(
 ) -> Result<(), String> {
     let mut files = Vec::new();
     inventory_input(scope, rel, budget, &mut files)?;
-    files.sort_by_key(|(path, _)| {
-        let class = scope.classify(path);
-        (
-            class != crate::paths::Class::Code,
-            !crate::paths::is_source(&crate::paths::display(path)),
-            path.clone(),
-        )
-    });
-    for (path, size) in files {
+    let mut files: Vec<_> = files
+        .into_iter()
+        .map(|(path, size)| InputFile::new(scope, path, size))
+        .collect();
+    files.sort_by(|a, b| (a.priority, &a.path).cmp(&(b.priority, &b.path)));
+    for InputFile {
+        path,
+        size,
+        priority,
+    } in files
+    {
         supervise::check_interrupted().map_err(|_| "sensor input copy interrupted")?;
         let reason = if size > 16 << 20 {
             Some("file byte limit")
@@ -714,7 +784,11 @@ fn copy_input(
                     }
                 }
                 if budget.semgrep {
-                    budget.files.push((path.clone(), bytes.len() as u64));
+                    budget.files.push(InputFile {
+                        path: path.clone(),
+                        size: bytes.len() as u64,
+                        priority,
+                    });
                 }
                 budget.bytes += bytes.len() as u64;
                 budget.staged += 1;
@@ -1527,26 +1601,111 @@ mod bounded_input_tests {
 #[cfg(test)]
 mod semgrep_input_tests {
     use super::*;
+    fn fixture() -> PathBuf {
+        let root = crate::platform::temp_root()
+            .unwrap()
+            .join(platform::random_nonce().unwrap());
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+    #[test]
+    fn batch_ceiling_preserves_first_party_sources() {
+        let root = fixture();
+        let scope = Scope::whole(&root).unwrap();
+        let mut files: Vec<_> = (0..6200)
+            .map(|i| InputFile::new(&scope, format!("{i}.json").into(), 0))
+            .collect();
+        files.push(InputFile::new(&scope, "vendor/a.js".into(), 0));
+        files.push(InputFile::new(&scope, "src/z.ts".into(), 0));
+        let plan = batches(files);
+        assert!(plan.len() > MAX_BATCHES);
+        assert_eq!(plan[0][0], PathBuf::from("src/z.ts"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deadline_aborts_staging() {
+        let root = fixture();
+        let scope = Scope::whole(&root).unwrap();
+        std::fs::write(root.join("a.ts"), "fixture").unwrap();
+        let _deadline = supervise::Deadline::after(std::time::Duration::ZERO);
+        let reason = prepare_input(&scope, &root.join("dest"), true, &[], true, &mut Vec::new())
+            .unwrap_err();
+        assert!(reason.contains("interrupted"), "{reason}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_gaps_survive_run_and_cleanup_errors() {
+        let root = fixture();
+        let input = root.join("input");
+        std::fs::create_dir_all(input.join(".semgrepignore")).unwrap();
+        std::fs::write(input.join(".semgrepignore/a.ts"), "fixture").unwrap();
+        std::fs::write(input.join("large.ts"), vec![0; 1_000_001]).unwrap();
+        std::os::unix::fs::symlink("missing", input.join("link")).unwrap();
+        let scope = Scope::whole(&input).unwrap();
+        for (i, (run, cleanup)) in [
+            (Err("run error".into()), Ok(())),
+            (Ok(()), Err("cleanup".into())),
+            (Err("run error".into()), Err("cleanup".into())),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dest = root.join(i.to_string());
+            std::fs::create_dir(&dest).unwrap();
+            let mut gaps = Vec::new();
+            prepare_input(&scope, &dest, true, &[".semgrepignore"], true, &mut gaps).unwrap();
+            let error = finish_scan(run, cleanup, &mut gaps).unwrap_err();
+            if i == 2 {
+                assert!(gaps.iter().any(|g| g == "run error"));
+            }
+            assert!(error.contains(if i == 0 {
+                "run error"
+            } else {
+                "cleanup failed"
+            }));
+            for reason in [
+                "link; not followed",
+                "large.ts",
+                "exceed Semgrep",
+                ".semgrepignore",
+            ] {
+                assert_eq!(
+                    gaps.iter().filter(|g| g.contains(reason)).count(),
+                    1,
+                    "{gaps:?}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn deterministic_batches_at_byte_and_count_limits() {
+        let root = fixture();
+        let scope = Scope::whole(&root).unwrap();
         let mut files: Vec<_> = (0..BATCH_FILES)
             .map(|i| {
-                (
-                    PathBuf::from(format!("{i:04}.rs")),
+                InputFile::new(
+                    &scope,
+                    format!("{i:04}.rs").into(),
                     BATCH_BYTES / BATCH_FILES as u64,
                 )
             })
             .collect();
         assert_eq!(batches(files.clone()).len(), 1);
-        files[0].1 += 1;
+        files[0].size += 1;
         assert_eq!(batches(files.clone())[1], [PathBuf::from("0511.rs")]);
-        files[0].1 -= 1;
-        files.push((PathBuf::from("z.JS"), 0));
+        files[0].size -= 1;
+        files.push(InputFile::new(&scope, "z.JS".into(), 0));
         let plan = batches(files.clone());
         assert_eq!(plan[0][0], PathBuf::from("z.JS"));
         assert_eq!(plan[1], [PathBuf::from("0511.rs")]);
         files.reverse();
         assert_eq!(batches(files), plan);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
