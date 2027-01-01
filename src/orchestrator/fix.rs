@@ -195,13 +195,16 @@ impl<'a> Pipeline<'a> {
                 .map_err(reason)?,
             Some(Action::Draft(repo, base)) => {
                 let approve = |p: &DraftPreview| {
-                    confirm(format!(
-                        "Draft for {} ({})\nBranch {} into {}\n{}\n{}",
+                    let summary = format!(
+                        "Draft for {} ({})\nBranch {} into {}\n{}",
                         platform::escape_controls(p.repository),
                         platform::escape_controls(p.visibility),
                         platform::escape_controls(p.branch),
                         platform::escape_controls(p.base),
-                        platform::escape_controls(p.title),
+                        platform::escape_controls(p.title)
+                    );
+                    confirm(format!(
+                        "{summary}\n{}\n{summary}",
                         platform::escape_controls(p.body)
                     ))
                 };
@@ -438,7 +441,10 @@ mod tests {
             confirm: Box::new(move |text| {
                 assert!(published.exists() && !sent.get());
                 if case.starts_with("draft") {
-                    assert!(text.contains("PRIVATE") && text.contains("owner/repo"));
+                    let header = text.lines().take(3).collect::<Vec<_>>().join("\n");
+                    assert!(header.starts_with("Draft for owner/repo (PRIVATE)\nBranch omgs/fix-"));
+                    assert!(header.ends_with(" into main\nfix: enforce expected behavior"));
+                    assert!(text.strip_prefix(&header).unwrap().ends_with(&header));
                 } else {
                     let (summary, _) = text.split_once("\n+return checked;").unwrap();
                     let header = summary.lines().take(3).collect::<Vec<_>>().join("\n");
