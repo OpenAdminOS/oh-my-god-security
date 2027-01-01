@@ -361,6 +361,14 @@ supported OS. Offline flags do not substitute for this enforcement.
   Semgrep can read its whole site-packages directory, including unrelated
   packages and anything stored there; install it in a dedicated virtual
   environment.
+  On macOS, use a self-contained interpreter such as uv-managed CPython 3.13.
+  MXC discovery runs with `-I -S`. For a canonical `bin/python3.X` under a
+  dedicated versioned CPython or framework prefix, discovery can read that
+  prefix after grant validation and checks for its own standard library.
+  The reported base must resolve to the same prefix. Other layouts keep
+  file-only discovery. Semgrep can use the installed certifi bundle offline.
+  External libraries such as Homebrew OpenSSL and system keychains receive
+  no extra access. Missing Python dependencies leave a coverage gap.
 - TruffleHog uses `--no-verification --no-update --json --no-ignore-tag`.
   It cannot verify a secret online, update itself or honor inline ignore tags.
 - OSV-Scanner uses `--offline-vulnerabilities --offline --no-call-analysis
@@ -368,7 +376,11 @@ supported OS. Offline flags do not substitute for this enforcement.
   `osv-scanner.toml` overrides and `.gitignore` cannot suppress results. Set
   `OMGS_OSV_DB` to an existing cache root with
   `osv-scalibr/<ecosystem>/all.zip` or `osv-scanner/<ecosystem>/all.zip`; the default is `<OMGS data dir>/osv-db`.
-  Missing or corrupt databases remain gaps. No dependency resolution, target
+  Missing or corrupt databases remain gaps. Exit 128 records OSV-Scanner in
+  `tools_run` with a coverage gap because no packages were extracted and no
+  dependencies were checked. Dependency files may be absent, empty, unsupported
+  or unreadable. Extraction errors on this exit are failures instead. Only a
+  fixed gap is retained, never the diagnostic text. No dependency resolution, target
   builds, tests or package scripts are requested.
 
 OSV database downloads remain a separate explicit network opt-in. The download

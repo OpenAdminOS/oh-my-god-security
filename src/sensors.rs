@@ -463,6 +463,29 @@ fn sensor_limits() -> crate::supervise::Limits {
 
 pub(crate) const SEMGREP_MAX_TARGET_BYTES: usize = 1_000_000;
 
+fn scanner_has_results(
+    tool: &str,
+    code: i32,
+    report: &mut SensorsReport,
+    version_hint: &str,
+) -> bool {
+    // OSV-Scanner's documented ErrNoPackagesFound has no results to parse.
+    if tool == "osv-scanner" && code == 128 {
+        report.tools_run.push(tool.into());
+        report.gaps.push(
+            "osv-scanner: no packages extracted; dependency files may be absent, empty, unsupported or unreadable; no dependencies checked".into(),
+        );
+        return false;
+    }
+    if code != 0 && !(matches!(tool, "osv-scanner" | "semgrep" | "gitleaks") && code == 1) {
+        report.gaps.push(format!(
+            "{tool}: scan failed, timed out, or output incomplete (exit={code}){version_hint}"
+        ));
+        return false;
+    }
+    true
+}
+
 fn run_offline(
     scanner: Scanner,
     target: &crate::policy::Scope,
@@ -606,10 +629,7 @@ fn run_offline(
     } else {
         ""
     };
-    if code != 0 && !(matches!(tool, "osv-scanner" | "semgrep" | "gitleaks") && code == 1) {
-        report.gaps.push(format!(
-            "{tool}: scan failed, timed out, or output incomplete (exit={code}){version_hint}"
-        ));
+    if !scanner_has_results(tool, code, report, version_hint) {
         return;
     }
     let hits = if output.contains('\u{fffd}') {
@@ -845,6 +865,36 @@ keywords = ["azurewebsites.net"]
 mod offline_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_osv_exit_128_records_a_run_without_dependency_coverage() {
+        let mut report = SensorsReport {
+            tools_run: vec![],
+            tools_unavailable: vec![],
+            hits: vec![],
+            gaps: vec![],
+        };
+        for code in [0, 1] {
+            assert!(scanner_has_results("osv-scanner", code, &mut report, ""));
+        }
+        assert!(!scanner_has_results("osv-scanner", 128, &mut report, ""));
+        assert_eq!(report.tools_run, ["osv-scanner"]);
+        assert_eq!(
+            report.gaps,
+            ["osv-scanner: no packages extracted; dependency files may be absent, empty, unsupported or unreadable; no dependencies checked"]
+        );
+        for (tool, code) in [
+            ("osv-scanner", 2),
+            ("osv-scanner", 127),
+            ("osv-scanner", 129),
+            ("osv-scanner", 130),
+            ("semgrep", 128),
+        ] {
+            assert!(!scanner_has_results(tool, code, &mut report, ""));
+            assert!(report.gaps.last().unwrap().contains("scan failed"));
+            assert_eq!(report.tools_run.len(), 1);
+        }
+    }
 
     #[test]
     fn osv_requires_a_nonempty_archive_in_either_layout() {
