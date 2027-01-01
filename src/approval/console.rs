@@ -109,17 +109,23 @@ pub(super) fn read_fresh(input: &File) -> io::Result<String> {
     })
 }
 
+const LINE_UNITS: usize = 1024;
+
 fn read_line(mut read: impl FnMut(&mut [u16]) -> io::Result<usize>) -> io::Result<String> {
     let mut units = Vec::new();
-    let mut buf = [0; 1024];
+    let mut buf = [0; LINE_UNITS];
     loop {
         let n = read(&mut buf)?;
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         let part = &buf[..n];
-        if let Some(end) = part.iter().position(|&c| c == 10 || c == 13) {
+        if let Some(end) = part.iter().position(|&c| c == 10) {
             units.extend_from_slice(&part[..end]);
+            // In line mode CR and LF may arrive in separate reads.
+            if units.last() == Some(&13) {
+                units.pop();
+            }
             return String::from_utf16(&units).map_err(io::Error::other);
         }
         units.extend_from_slice(part);
@@ -137,8 +143,25 @@ fn unicode_answer_can_span_reads_but_never_questions() {
     assert_eq!(answer, "資料🦀é路径");
     assert!(read_line(|_| Ok(0)).is_err());
     assert!(read_line(|buf| {
-        buf[..2].copy_from_slice(&[0xd800, 13]);
+        buf[..2].copy_from_slice(&[0xd800, 10]);
         Ok(2)
     })
     .is_err());
+}
+
+#[test]
+fn line_ending_is_consumed_across_buffer_boundaries() {
+    for size in [LINE_UNITS - 1, LINE_UNITS, LINE_UNITS + 1] {
+        let answer = "é".repeat(size);
+        let line: Vec<_> = format!("{answer}\r\n").encode_utf16().collect();
+        let mut chunks = line.chunks(LINE_UNITS);
+        let actual = read_line(|buf| {
+            let chunk = chunks.next().unwrap();
+            buf[..chunk.len()].copy_from_slice(chunk);
+            Ok(chunk.len())
+        })
+        .unwrap();
+        assert_eq!(actual, answer);
+        assert!(chunks.next().is_none());
+    }
 }

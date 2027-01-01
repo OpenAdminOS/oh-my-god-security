@@ -1,5 +1,4 @@
-#![cfg(unix)]
-
+#[cfg(unix)]
 #[test]
 fn consent_follows_the_controlling_terminal() {
     let status = std::process::Command::new("python3")
@@ -89,4 +88,153 @@ with tempfile.TemporaryDirectory() as tmp:
         .status()
         .unwrap();
     assert!(status.success());
+}
+
+#[cfg(windows)]
+mod windows {
+    use omgs::approval::Terminal;
+    use std::fs::OpenOptions;
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    // INPUT_RECORD with the KEY_EVENT_RECORD member of its union.
+    #[repr(C)]
+    struct Key {
+        event_type: u16,
+        down: i32,
+        repeat: u16,
+        virtual_key: u16,
+        scan: u16,
+        character: u16,
+        modifiers: u32,
+    }
+
+    #[repr(C)]
+    struct Coord {
+        x: i16,
+        y: i16,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AllocConsole() -> i32;
+        fn WriteConsoleInputW(
+            input: RawHandle,
+            keys: *const Key,
+            len: u32,
+            written: *mut u32,
+        ) -> i32;
+        fn GetNumberOfConsoleInputEvents(input: RawHandle, count: *mut u32) -> i32;
+        fn ReadConsoleOutputCharacterW(
+            output: RawHandle,
+            buf: *mut u16,
+            len: u32,
+            start: Coord,
+            read: *mut u32,
+        ) -> i32;
+    }
+
+    fn check(ok: i32) {
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    fn enter(input: RawHandle, text: &str) {
+        let keys: Vec<_> = text
+            .encode_utf16()
+            .chain([13])
+            .map(|character| Key {
+                event_type: 1, // KEY_EVENT
+                down: 1,
+                repeat: 1,
+                virtual_key: if character == 13 { 13 } else { 0xe7 }, // VK_RETURN or VK_PACKET
+                scan: 0,
+                character,
+                modifiers: 0,
+            })
+            .collect();
+        let mut written = 0;
+        // SAFETY: keys and the count remain live throughout this call.
+        check(unsafe { WriteConsoleInputW(input, keys.as_ptr(), keys.len() as u32, &mut written) });
+        assert_eq!(written as usize, keys.len());
+    }
+
+    fn exercise_console() {
+        // DETACHED_PROCESS ensures we never inject keys into the caller's console.
+        assert!(Terminal::open().is_err());
+        // SAFETY: allocates a console only for this child, released on exit.
+        check(unsafe { AllocConsole() });
+        let mut terminal = Terminal::open().unwrap();
+        // Independent handles keep the test driver separate from the reader's access rights.
+        let input = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("CONIN$")
+            .unwrap();
+        let output = OpenOptions::new().read(true).open("CONOUT$").unwrap();
+        enter(input.as_raw_handle(), "stale");
+        let answer = thread::spawn(move || terminal.ask(["Preview café", "Approve?"]));
+        // Wait for the queued events to disappear instead of racing the flush.
+        loop {
+            let mut pending = 0;
+            // SAFETY: input is open and pending is writable.
+            check(unsafe { GetNumberOfConsoleInputEvents(input.as_raw_handle(), &mut pending) });
+            if pending == 0 || answer.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut buf = [0; 4096];
+        let mut read = 0;
+        // SAFETY: the screen buffer handle is live and buf holds len UTF-16 units.
+        check(unsafe {
+            ReadConsoleOutputCharacterW(
+                output.as_raw_handle(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                Coord { x: 0, y: 0 },
+                &mut read,
+            )
+        });
+        let screen = String::from_utf16_lossy(&buf[..read as usize]);
+        assert!(
+            screen
+                .split_once("Preview café")
+                .is_some_and(|(_, rest)| rest.contains("Approve?")),
+            "{screen:?}"
+        );
+        enter(input.as_raw_handle(), "français");
+        assert_eq!(answer.join().unwrap().unwrap(), "français");
+    }
+
+    #[test]
+    fn real_console_discards_queued_input_and_reads_unicode() {
+        const CHILD: &str = "OMGS_CONSENT_TEST_CHILD";
+        const DETACHED_PROCESS: u32 = 8;
+        if std::env::var_os(CHILD).is_some() {
+            exercise_console();
+            return;
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
+            .env(CHILD, "1")
+            .creation_flags(DETACHED_PROCESS)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "console child exited with {status}");
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("console child timed out");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
 }

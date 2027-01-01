@@ -61,9 +61,12 @@ impl Terminal {
         use std::io::IsTerminal;
         let unavailable =
             "approval needs an interactive terminal; a person has to run this command";
+        // GetConsoleMode needs read access to both handles. Flushing input
+        // and writing output require write access. OpenOptions shares both
+        // reads and writes by default, including on an inherited console.
         let input = std::fs::OpenOptions::new()
             .read(true)
-            .write(cfg!(unix))
+            .write(true)
             .open(if cfg!(windows) { "CONIN$" } else { "/dev/tty" })
             .map_err(|_| unavailable)?;
         #[cfg(unix)]
