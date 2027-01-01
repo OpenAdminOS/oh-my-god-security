@@ -190,7 +190,8 @@ impl View {
             unreadable.push("artifact unreadable: pipeline-status.json: expected object".into());
         }
         let strict_errors = crate::model::validate(&raw);
-        let draft_errors = crate::model::validate_drafts(&raw);
+        let mut draft_errors = crate::model::validate_drafts(&raw);
+        draft_errors.extend(crate::model::description_errors(&raw));
         let attempts = crate::attempts::states(&crate::attempts::history(&saved)?)?;
         let mut awaiting_completion = false;
         let mut invalid = !draft_errors.is_empty();

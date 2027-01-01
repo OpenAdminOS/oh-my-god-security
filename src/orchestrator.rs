@@ -22,6 +22,7 @@ enum SecretPath {
 
 #[derive(Default)]
 struct Snapshot {
+    review_limits: Vec<String>,
     records: Vec<Finding>,
     totals: Value,
     secret_paths: BTreeSet<SecretPath>,
@@ -135,7 +136,7 @@ fn load(
         };
         let data = inputs(run)?;
         let digests = digests(&data);
-        let file = crate::shape::findings(&data.0)?;
+        let mut file = crate::shape::findings(&data.0)?;
         let locked_revision = crate::contract::load(&saved)?.map(|c| c.source_ref);
         // Proof validation can reopen the checkout to verify input manifests.
         // Screen every location before allowing even that read.
@@ -163,6 +164,19 @@ fn load(
                     }
                 }
             }
+        }
+        // Omit incomplete descriptions from remediation summaries. Check the
+        // full file for conflicts before filtering, and keep fixes strict.
+        let review_limits = crate::model::description_errors(&file);
+        if fix.is_none() && !review_limits.is_empty() {
+            if let Some(e) = crate::model::validate_drafts(&file).first() {
+                return Err(format!("invalid findings: {e}"));
+            }
+            file.findings.retain(|f| {
+                f.description_fields()
+                    .iter()
+                    .all(|(_, v)| !v.trim().is_empty())
+            });
         }
         let view = crate::review::View::for_publication_locked(run, &file, &saved)?;
         if let Some(e) = view.validation_errors().first() {
@@ -194,6 +208,7 @@ fn load(
                 json!({"totals":counts,"unavailable":report.tools_unavailable,"gaps":report.gaps});
         }
         Ok(Snapshot {
+            review_limits,
             records,
             totals,
             secret_paths,
@@ -597,6 +612,7 @@ fn stage(
         }
         md.push('\n');
     };
+    block("Incomplete review · omitted findings", &v["review_limits"]);
     if let Some(entries) = v["confirmed"].as_array() {
         if entries.is_empty() {
             block("Confirmed findings", &json!("None recorded."))
@@ -734,6 +750,12 @@ fn run_with(args: &[(&str, Option<&str>)], services: fix::Services) -> Result<()
         proposal_name.as_deref(),
         pipeline.is_some(),
     )?;
+    if provider.is_some() && !snapshot.review_limits.is_empty() {
+        return Err(format!(
+            "invalid findings: {}",
+            snapshot.review_limits.join("; ")
+        ));
+    }
     let records = &snapshot.records;
     platform::create_private_tree(out).map_err(|e| e.to_string())?;
     let state = crate::providers::Outcome::default();
@@ -759,6 +781,9 @@ fn run_with(args: &[(&str, Option<&str>)], services: fix::Services) -> Result<()
             "unreviewed_sensors": snapshot.totals
         });
 
+        if !snapshot.review_limits.is_empty() {
+            report["review_limits"] = json!(snapshot.review_limits);
+        }
         let mut tx = runmeta::Transaction::default();
         let mut failure = None;
         match result {

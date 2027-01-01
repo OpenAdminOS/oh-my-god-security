@@ -631,8 +631,14 @@ fn cmd_validate_locked(args: &[String]) -> Result<(), String> {
                     omgs::adjudication::dispositions(&text)?;
                 }
                 _ => {
-                    if omgs::adjudication::parse(&text)?.attempt.is_none() {
+                    let evaluation = omgs::adjudication::parse(&text)?;
+                    if evaluation.attempt.is_none() {
                         return Err("evaluation.attempt is required for new reviews; name the independent evaluator attempt".into());
+                    }
+                    for (i, decision) in evaluation.decisions.iter().enumerate() {
+                        if decision.decision == "uphold" && decision.upheld.is_none() {
+                            return Err(format!("evaluation.decisions[{i}].upheld is required for an uphold decision"));
+                        }
                     }
                 }
             }

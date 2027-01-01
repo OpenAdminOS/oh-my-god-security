@@ -153,10 +153,7 @@ pub fn critique(
     candidates: &[SourcedCandidate],
     findings: &FindingsFile,
 ) -> CriticReport {
-    let mut gaps = Vec::new();
-    for e in validate(findings) {
-        gaps.push(format!("findings {e}"));
-    }
+    let mut gaps = validate(findings);
     for e in validate_ledger(ledger) {
         gaps.push(format!("ledger {e}"));
     }

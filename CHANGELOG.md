@@ -47,7 +47,10 @@
 - Include credential handling in shell reviews. Clarify repeat handoffs, sensor follow-up,
   proof limits and who records intent and partial coverage.
 - Require explicit intent and missing-fact fields on new candidates and an attempt on new
-  evaluations. Findings awaiting verifier completion return exit 3. Warn when a report total
+  evaluations, including the adjudicated fields for each uphold decision.
+- Validation and the critic reject blank required finding fields. Reports and handoffs
+  disclose them as review limits. Scripts should handle exit 2 instead of 1 for missing
+  or blank required fields. Findings awaiting verifier completion return exit 3. Warn when a report total
   differs from recorded local calls, even if all charges were manual. Keep the dispatch count
   separate and clarify contract routing and ledger help.
 - Recognize offline databases downloaded by current and older OSV-Scanner releases.

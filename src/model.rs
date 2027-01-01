@@ -172,7 +172,7 @@ impl FindingsFile {
 }
 
 impl Finding {
-    fn description_fields(&self) -> [(&'static str, &str); 4] {
+    pub(crate) fn description_fields(&self) -> [(&'static str, &str); 4] {
         [
             ("title", &self.title),
             ("entry_point", &self.entry_point),
@@ -201,7 +201,22 @@ pub fn is_fingerprint(value: &str) -> bool {
 
 /// Enforce the locked evidence rules. Returns every violation found.
 pub fn validate(file: &FindingsFile) -> Vec<String> {
-    validate_inner(file, true)
+    let mut errors = description_errors(file);
+    errors.extend(validate_inner(file, true));
+    errors
+}
+
+/// Incomplete descriptions limit archived reports but cannot authorize action.
+pub(crate) fn description_errors(file: &FindingsFile) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (i, f) in file.findings.iter().enumerate() {
+        for (key, value) in f.description_fields() {
+            if value.trim().is_empty() {
+                errors.push(format!("findings[{i}]: {key} must be nonblank"));
+            }
+        }
+    }
+    errors
 }
 
 /// Publication accepts incomplete verification, while preserving all evidence rules.
@@ -220,11 +235,6 @@ fn validate_inner(file: &FindingsFile, finalized: bool) -> Vec<String> {
     let mut absorbed: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (i, f) in file.findings.iter().enumerate() {
         let at = format!("findings[{i}] '{}'", f.title);
-        for (key, value) in f.description_fields() {
-            if value.trim().is_empty() {
-                errors.push(format!("{at}: {key} must be nonblank"));
-            }
-        }
         if f.verification.as_ref().is_some_and(|v| {
             !["draft", "final"].contains(&v.state.as_str()) || v.attempt.trim().is_empty()
         }) {

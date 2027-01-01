@@ -988,7 +988,7 @@ fn critic_includes_findings_validation() {
     let (ledger, cands, mut findings) = complete_run();
     findings.findings[0].verified_by = None;
     let gaps = critique(&ledger, 1, &cands, &findings).gaps;
-    assert!(has(&gaps, "findings findings[0]"));
+    assert!(has(&gaps, "findings[0]"));
     assert!(has(&gaps, "verified_by is required"));
 }
 
