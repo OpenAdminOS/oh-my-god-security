@@ -15,10 +15,10 @@ permissions:
   contents: read
 
 concurrency:
-  # Even with cancel-in-progress disabled, a retry would evict a pending
-  # push. Isolate attempts by run ID. recover-ci cancels obsolete retries.
-  group: ci-${{ github.ref }}-${{ github.run_attempt == '1' && 'fresh' || github.run_id }}
-  cancel-in-progress: true
+  # A retry can replace a newer pending run in this group, leaving a
+  # missing check on the newer commit, never a false pass.
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.run_attempt == 1 }}
 
 jobs:
   changes:
@@ -388,7 +388,8 @@ jobs:
           ruby -ryaml -e '
             jobs = YAML.load_file(".github/workflows/ci.yml", aliases: true).fetch("jobs")
             jobs.each do |id, job|
-              next if (Array(job["needs"]) - ["changes"]).empty?
-              abort "#{id} depends on a job that recover-ci.yml may retry"
+              targets = Array(job["needs"]) - ["changes"]
+              next if targets.empty?
+              abort "#{id} depends on #{targets.join(", ")}. Only changes may have dependents because recovery retries other jobs."
             end
           '

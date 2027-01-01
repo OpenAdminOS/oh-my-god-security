@@ -3,7 +3,7 @@ name: Recover unassigned CI jobs
 on:
   workflow_run:
     workflows: [ci]
-    types: [in_progress, completed]
+    types: [completed]
 
 permissions:
   actions: write
@@ -11,57 +11,11 @@ permissions:
   pull-requests: read
 
 jobs:
-  # A retry cannot share the fresh run group, even when the latter is pending.
-  # Cancel only earlier retries for the same PR or main push stream.
-  cancel-obsolete:
-    if: >-
-      github.event.action == 'in_progress' &&
-      github.repository == 'OpenAdminOS/oh-my-god-security' &&
-      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
-      github.event.workflow_run.head_repository.id == github.event.repository.id &&
-      ((github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.pull_requests[0].number) ||
-       (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main')) &&
-      github.event.workflow_run.run_attempt == 1
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Cancel older retries
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
-          EVENT: ${{ github.event.workflow_run.event }}
-          RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
-          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
-        run: |
-          python3 -I - <<'PYTHON'
-          import json, os, subprocess
-
-          root = "repos/OpenAdminOS/oh-my-god-security/actions"
-          workflow = int(os.environ["WORKFLOW_ID"])
-          event = os.environ["EVENT"]
-          number = int(os.environ["RUN_NUMBER"])
-
-          def same_target(run):
-              if event == "push":
-                  return run["head_branch"] == "main"
-              return any(p["number"] == int(os.environ["PR_NUMBER"]) for p in run["pull_requests"])
-
-          for status in ("queued", "in_progress"):
-              path = f"{root}/workflows/{workflow}/runs?event={event}&status={status}&per_page=100"
-              pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp", path]))
-              for page in pages:
-                  for run in page["workflow_runs"]:
-                      if run["run_attempt"] > 1 and run["run_number"] < number and same_target(run):
-                          subprocess.run(["gh", "api", "--method", "POST",
-                                          f"{root}/runs/{run['id']}/cancel"], check=True)
-          PYTHON
-
   recover:
     # Eligible failures get one automatic retry, at most two. Token-triggered
     # reruns may not produce another workflow_run event.
     # Never use a privileged rerun to cross the fork approval boundary.
     if: >-
-      github.event.action == 'completed' &&
       github.repository == 'OpenAdminOS/oh-my-god-security' &&
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.path == '.github/workflows/ci.yml' &&
@@ -136,7 +90,9 @@ jobs:
               raise SystemExit(0)
           subprocess.run(["gh", "api", "--method", "POST", f"{root}/{target}"], check=True)
 
-          # A push could have started and checked for retries before our POST.
+          # A push may have landed during the POST. Leave later attempts alone.
           if get(f"pulls/{int(os.environ['PR_NUMBER'])}")["head"]["sha"] != sha:
-              subprocess.run(["gh", "api", "--method", "POST", f"{root}/{run}/cancel"], check=True)
+              restarted = get(run)
+              if restarted["run_attempt"] == attempt + 1 and restarted["status"] != "completed":
+                  subprocess.run(["gh", "api", "--method", "POST", f"{root}/{run}/cancel"], check=True)
           PYTHON
