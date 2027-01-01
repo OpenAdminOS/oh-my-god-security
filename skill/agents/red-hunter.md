@@ -40,7 +40,8 @@ this shape: {"hunter": string, "units":
 [{"unit_id": string, "disposition": "candidate"|"covered"|"blocked"|"deferred"|"out_of_scope",
 "evidence": [string], "note": string}]}. Every assigned unit needs a disposition. Covered requires a
 traced effective control and evidence; blocked and deferred name the exact missing fact or budget
-limit. Stop on a complete candidate, decisive control, precise blocker or exhausted budget.
+limit. For a partly covered unit, list the remaining operations in the disposition `note`.
+Stop on a complete candidate, decisive control, precise blocker or exhausted budget.
 
 ## Write defensive records
 

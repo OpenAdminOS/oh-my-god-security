@@ -1869,23 +1869,7 @@ fn standalone_handoff_cli_reads_findings_after_competing_stop() {
 fn standalone_handoff_holds_family_and_run_locks_through_both_writes() {
     use std::sync::mpsc;
     let run = finished_review();
-    let root = run.1.join("original");
-    omgs::platform::create_private_dir(&root).unwrap();
-    omgs::runmeta::write_atomic(
-        &root.join(omgs::runmeta::FILE),
-        &json!({
-            "run_id":"original", "fix_runs":[{"path":run.0,"run_id":"child"}]
-        })
-        .to_string(),
-    )
-    .unwrap();
-    omgs::runmeta::update(&run.0, |m| {
-        m.insert("run_id".into(), json!("child"));
-        m.insert("budget_parent".into(), json!(root));
-        m.insert("budget_parent_id".into(), json!("original"));
-        Ok(())
-    })
-    .unwrap();
+    let root = link_fix_run(&run, 0);
     run.put("stop.json", stop("blue", "policy"));
     let mut worker = None;
     omgs::handoff::publish(&run.0, None, |h| {
@@ -2886,10 +2870,9 @@ fn validation_distinguishes_unfinished_decisions_from_invalid_evidence() {
         run.put("findings.json", value.clone());
         let result = validate_artifact(&run, "--findings", "findings.json");
         assert_eq!(result.status.code(), Some(code), "{result:?}");
-        assert_eq!(
-            String::from_utf8_lossy(&result.stderr).contains("awaiting completion"),
-            code == 3
-        );
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(stderr.contains("awaiting completion"), code == 3);
+        stderr
     };
     file["findings"][0]["verification"] = json!({"state":"draft","attempt":"blue"});
     check(&file, 3);
@@ -2903,6 +2886,8 @@ fn validation_distinguishes_unfinished_decisions_from_invalid_evidence() {
     check(&bad, 1);
     run.event(complete("blue")).unwrap();
     check(&file, 0);
+    file["findings"][0]["verification"]["state"] = json!("draft");
+    assert!(check(&file, 1).contains("requires final state"));
 }
 
 #[test]
@@ -2934,7 +2919,7 @@ fn cumulative_call_override_keeps_dispatch_receipts_visible() {
     run.event(complete("red")).unwrap();
     let result = publish_report(&run, &["--agent-calls", "3"], &run.0);
     assert!(result.status.success(), "{result:?}");
-    assert!(String::from_utf8_lossy(&result.stderr).contains("differs from 1 recorded dispatch"));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("differs from recorded usage"));
     for name in ["REPORT.md", "REPORT.html", "HANDOFF.md"] {
         let text = std::fs::read_to_string(run.0.join(name)).unwrap();
         assert!(
@@ -2946,4 +2931,58 @@ fn cumulative_call_override_keeps_dispatch_receipts_visible() {
     assert!(!publish_report(&run, &["--agent-calls", "1"], &run.0)
         .status
         .success());
+}
+
+fn link_fix_run(run: &Run, parent_calls: u64) -> PathBuf {
+    let root = run.1.join("original");
+    omgs::platform::create_private_dir(&root).unwrap();
+    omgs::runmeta::write_atomic(
+        &root.join(omgs::runmeta::FILE),
+        &json!({
+            "run_id":"original", "agent_calls_used":parent_calls, "fix_runs":[{"path":run.0,"run_id":"child"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    omgs::runmeta::update(&run.0, |m| {
+        m.insert("run_id".into(), json!("child"));
+        m.insert("budget_parent".into(), json!(root));
+        m.insert("budget_parent_id".into(), json!("original"));
+        Ok(())
+    })
+    .unwrap();
+    root
+}
+
+#[test]
+fn report_compares_receipted_usage_with_all_local_charges() {
+    for (receipted, manual, linked) in [
+        (true, 0, false),
+        (true, 2, false),
+        (false, 2, false),
+        (true, 2, true),
+    ] {
+        let run = finished_review();
+        if linked {
+            link_fix_run(&run, 5);
+        }
+        if receipted {
+            run.event(start("red", "hunter")).unwrap();
+            run.event(json!({"event":"dispatch","id":"red","turn":"review","actor":"host","reason":"Review sources"})).unwrap();
+            run.event(complete("red")).unwrap();
+        }
+        if manual > 0 {
+            omgs::budget::charge_calls(&run.0, manual).unwrap();
+        }
+        let local = manual + u64::from(receipted);
+        for total in [local, local + 1] {
+            let result = publish_report(&run, &["--agent-calls", &total.to_string()], &run.0);
+            assert!(result.status.success(), "{result:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&result.stderr).contains("warning: --agent-calls"),
+                receipted && total != local,
+                "{result:?}"
+            );
+        }
+    }
 }

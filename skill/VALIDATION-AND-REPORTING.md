@@ -181,7 +181,9 @@ reference; do not auto-apply a fix.
 ## Validate, render, and hand off
 
 Use `omgs fingerprint` after any identity correction, then `omgs validate --findings
-<run-dir>/findings.json` over the final records. Then run `omgs critic --run <run-dir>`: it
+<run-dir>/findings.json` over the final records. Exit 3 from `validate` means verification is still
+pending and validation has not passed, while exit 3 from `prove` means no proof ran.
+Then run `omgs critic --run <run-dir>`: it
 reconciles the ledger, every `candidates*.json`, and `findings.json`, and exits 1 on any gap (a unit
 still `planned` or `candidate`, a `covered` unit without evidence, a candidate no finding accounts
 for, a finding whose verifier hunted one of its candidates, a finding no unit cites as evidence).

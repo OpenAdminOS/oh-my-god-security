@@ -1082,6 +1082,14 @@ fn candidates_require_every_schema_field() {
             .as_array()
             .unwrap()
             .contains(&serde_json::json!(key)));
+        for blank in ["", "  \t"] {
+            let mut candidate = full.clone();
+            candidate[key] = serde_json::json!(blank);
+            let text = serde_json::json!({"candidates":[candidate]}).to_string();
+            assert!(omgs::shape::candidates(&text).is_ok());
+            let error = omgs::adjudication::candidates(&text).unwrap_err();
+            assert!(error.contains(key) && error.contains("use null"), "{error}");
+        }
         let mut legacy = full.clone();
         legacy.as_object_mut().unwrap().remove(key);
         let text = serde_json::json!({"candidates":[legacy]}).to_string();

@@ -201,6 +201,12 @@ pub(crate) fn candidate_file(
         for (i, c) in objects(list, "candidates")?.into_iter().enumerate() {
             if current {
                 for key in ["missing_fact", "intent_question"] {
+                    if c.get(key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.trim().is_empty())
+                    {
+                        return Err(format!("candidates[{i}].{key} must be nonblank for new reviews; use null when none"));
+                    }
                     if c.get(key).is_none() {
                         return Err(format!(
                             "candidates[{i}].{key} is required for new reviews; use null when none"

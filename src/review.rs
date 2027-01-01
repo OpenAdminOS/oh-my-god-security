@@ -203,7 +203,7 @@ impl View {
             let mut errors = crate::attempts::finding_gaps_for(&saved, &one)?;
             // Only a matching live verifier may still finish this decision.
             match &finding.verification {
-                Some(v) if errors.is_empty() => awaiting_completion |= v.state == "draft",
+                Some(v) if errors.is_empty() => invalid |= v.state == "draft",
                 Some(v)
                     if attempts.get(&v.attempt).is_some_and(|a| {
                         a.state == "active"
