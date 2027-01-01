@@ -419,6 +419,11 @@ fn malformed_output_is_a_gap_without_persisting_partial_hits_or_secrets() {
     let f = Fixture::new();
     f.database();
     f.tool(
+        "gitleaks",
+        r#"[{"RuleID":"ok","File":"src/main.rs","StartLine":1,"Secret":"�"}]"#,
+        0,
+    );
+    f.tool(
         "trufflehog",
         &format!(
             "{}\n{{\"Raw\":\"raw-secret-must-never-be-stored\"}}",
@@ -435,7 +440,7 @@ fn malformed_output_is_a_gap_without_persisting_partial_hits_or_secrets() {
     let report = read(&run.join("sensors.json"));
     assert!(report["hits"].as_array().unwrap().is_empty());
     assert!(report["tools_run"].as_array().unwrap().is_empty());
-    for tool in ["trufflehog", "osv-scanner"] {
+    for tool in ["trufflehog", "osv-scanner", "gitleaks"] {
         assert!(report["gaps"].as_array().unwrap().iter().any(|g| g
             .as_str()
             .unwrap()
@@ -1694,7 +1699,7 @@ fn semgrep_parse_warning_preserves_other_hits_but_blocks_completion() {
     std::fs::write(f.target.join("broken.swift"), "func {").unwrap();
     let mut output = json!({
         "results":[{"check_id":"other-rule","path":"src/main.rs","start":{"line":1}}],
-        "errors":[{"code":3,"level":"warn","type":"Syntax error","path":"broken.swift","message":"raw-secret-must-never-be-stored"}]
+        "errors":[{"code":3,"level":"warn","type":"Syntax error","path":"broken.swift","message":"raw-secret-must-never-be-stored�\n\u{001b}"}]
     });
     f.tool("semgrep", &output.to_string(), 3);
     let run = f.init("partial");
@@ -1706,10 +1711,8 @@ fn semgrep_parse_warning_preserves_other_hits_but_blocks_completion() {
         (&*hit.file, &*hit.rule, hit.line),
         ("src/main.rs", "other-rule", Some(1))
     );
-    assert!(report
-        .gaps
-        .iter()
-        .any(|g| g == "semgrep: partial results; 1 file(s) could not be fully parsed"));
+    assert!(report.gaps.iter().any(|g| g
+        == "semgrep: partial results; 1 file(s) could not be fully parsed: [\"broken.swift\"]"));
     let ledger = read(&run.join("coverage-ledger.json"));
     let units = ledger["units"].as_array().unwrap();
     assert!(units
@@ -1725,6 +1728,9 @@ fn semgrep_parse_warning_preserves_other_hits_but_blocks_completion() {
         })
         .unwrap();
     assert_eq!(gap["status"], "blocked");
+    assert!(
+        omgs::report::sensor_section(Some(&report), false).contains("semgrep coverage: partial")
+    );
     assert!(omgs::critic::critique_run(&run)
         .unwrap()
         .gaps
@@ -1744,7 +1750,7 @@ fn semgrep_parse_warning_preserves_other_hits_but_blocks_completion() {
     fresh.tools_run.push(other.tool.clone());
     assert!(matches!(
         omgs::remediation::check_report(&[&other], &fresh, false),
-        omgs::remediation::Outcome::Unavailable(_)
+        omgs::remediation::Outcome::Pass
     ));
     let out = f.cli(&[
         "report",

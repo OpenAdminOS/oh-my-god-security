@@ -471,9 +471,19 @@ impl SensorsReport {
     }
 }
 
+fn semgrep_identifier(value: &serde_json::Value) -> Result<&str, ()> {
+    text(value).and_then(|s| {
+        if s.contains(char::REPLACEMENT_CHARACTER) {
+            Err(())
+        } else {
+            Ok(s)
+        }
+    })
+}
+
 // Semgrep 1.190 core_output.py maps only these three target errors to
 // TARGET_PARSE_FAILURE_EXIT_CODE. Match the wire tags from semgrep_output_v1.
-fn parse_warning_files(output: &str) -> Result<usize, ()> {
+fn parse_warning_files(output: &str) -> Result<std::collections::BTreeSet<String>, ()> {
     let v = crate::shape::strict_json(output).map_err(|_| ())?;
     array(field(&v, "results")?)?;
     for pointer in [
@@ -491,7 +501,7 @@ fn parse_warning_files(output: &str) -> Result<usize, ()> {
     }
     let mut files = std::collections::BTreeSet::new();
     for error in array(field(&v, "errors")?)? {
-        let path = text(field(error, "path")?)?;
+        let path = semgrep_identifier(field(error, "path")?)?;
         if error["code"].as_u64() != Some(3)
             || error["level"] != "warn"
             || !crate::paths::safe_relative(Path::new(path))
@@ -523,12 +533,40 @@ fn parse_warning_files(output: &str) -> Result<usize, ()> {
                 }
             }
         }
-        files.insert(path);
+        files.insert(path.to_owned());
     }
     if files.is_empty() {
         return Err(());
     }
-    Ok(files.len())
+    Ok(files)
+}
+
+fn semgrep_gap(files: &std::collections::BTreeSet<String>) -> String {
+    // Keep complete JSON strings only. Include the full set in the identity
+    // even when a path or the list is too long to display.
+    let mut shown = Vec::new();
+    let mut remaining = 4096;
+    for path in files.iter().take(128) {
+        let quoted = crate::platform::escape_controls(&serde_json::to_string(path).unwrap());
+        if quoted.len() > remaining {
+            break;
+        }
+        remaining -= quoted.len();
+        shown.push(quoted);
+    }
+    let mut gap = format!(
+        "{PARTIAL_SEMGREP}; {} file(s) could not be fully parsed: [{}]",
+        files.len(),
+        shown.join(", ")
+    );
+    if shown.len() < files.len() {
+        gap.push_str(&format!(
+            "; {} omitted; path set {}",
+            files.len() - shown.len(),
+            crate::sha256::digest(&serde_json::to_vec(files).unwrap())
+        ));
+    }
+    gap
 }
 
 fn scanner_has_results(
@@ -705,7 +743,7 @@ fn run_offline(
     if partial.is_none() && !scanner_has_results(tool, code, report, version_hint) {
         return;
     }
-    let hits = if output.contains('\u{fffd}') {
+    let hits = if tool != "semgrep" && output.contains('\u{fffd}') {
         Err(())
     } else {
         match tool {
@@ -743,10 +781,8 @@ fn run_offline(
     match hits {
         Ok(hits) => {
             report.tools_run.push(tool.into());
-            if let Some(count) = partial {
-                report.gaps.push(format!(
-                    "{PARTIAL_SEMGREP}; {count} file(s) could not be fully parsed"
-                ));
+            if let Some(files) = partial {
+                report.gaps.push(semgrep_gap(&files));
             }
             report.hits.extend(hits);
         }
@@ -772,8 +808,8 @@ fn simple_hits_with_identity(
     for item in items {
         let (rule, file, line) = if tool == "semgrep" {
             (
-                text(field(item, "check_id")?)?,
-                text(field(item, "path")?)?,
+                semgrep_identifier(field(item, "check_id")?)?,
+                semgrep_identifier(field(item, "path")?)?,
                 field(field(item, "start")?, "line")?.as_u64().ok_or(())?,
             )
         } else {
@@ -817,7 +853,14 @@ pub fn seed_units(report: &SensorsReport, ledger: &mut crate::ledger::Ledger) {
     for (i, gap) in report.gaps.iter().enumerate().filter(|(_, gap)| {
         gap.contains("input entries/subtrees skipped") || gap.starts_with(PARTIAL_SEMGREP)
     }) {
-        let id = format!("inventory:sensor-input:{i}");
+        let id = if gap.starts_with(PARTIAL_SEMGREP) {
+            format!(
+                "inventory:sensor-partial:semgrep:{}",
+                crate::sha256::digest(gap.as_bytes())
+            )
+        } else {
+            format!("inventory:sensor-input:{i}")
+        };
         if !ledger.units.iter().any(|u| u.id == id) {
             let mut unit = crate::ledger::Unit::new(&id, "bounded sensor input", &[], "blocked");
             unit.note = Some(gap.clone());
@@ -952,7 +995,8 @@ mod offline_tests {
         let loc = json!({"path":"broken.swift","start":pos,"end":pos});
         let warning = json!({"code":3,"level":"warn","message":"omitted","path":"broken.swift","type":["PartialParsing",[loc]]});
         let mut v = json!({"results":[],"errors":[warning,warning]});
-        let count = |v: &serde_json::Value| parse_warning_files(&v.to_string());
+        let count =
+            |v: &serde_json::Value| parse_warning_files(&v.to_string()).map(|files| files.len());
         assert_eq!(count(&v), Ok(1));
         for kind in ["Lexical error", "Syntax error"] {
             v["errors"][1]["type"] = json!(kind);
@@ -979,6 +1023,7 @@ mod offline_tests {
             ("code", json!(2)),
             ("rule_id", json!("rule")),
             ("path", json!("../escape")),
+            ("path", json!("broken�.swift")),
             ("message", json!("")),
         ] {
             v["errors"][1] = warning.clone();
@@ -1000,6 +1045,46 @@ mod offline_tests {
             assert!(count(&invalid).is_err());
         }
         assert!(parse_warning_files("{").is_err());
+    }
+
+    #[test]
+    fn semgrep_only_rejects_replacement_in_identifiers() {
+        let target = Path::new(".");
+        let mut doc = json!({"results":[{"check_id":"rule","path":"good.py","start":{"line":1},"extra":{"lines":"�"}}]});
+        assert!(simple_hits("semgrep", &doc.to_string(), target).is_ok());
+        for key in ["path", "check_id"] {
+            let old = doc["results"][0][key].take();
+            doc["results"][0][key] = json!("bad�");
+            assert!(simple_hits("semgrep", &doc.to_string(), target).is_err());
+            doc["results"][0][key] = old;
+        }
+    }
+
+    #[test]
+    fn partial_unit_tracks_paths_even_beyond_the_display_limit() {
+        let mut files =
+            std::collections::BTreeSet::from(["a\\\"\n.js".to_string(), "z".repeat(5000)]);
+        let gap = semgrep_gap(&files);
+        assert!(gap.contains("1 omitted") && !gap.contains('\n') && gap.len() < 500);
+        let mut report = SensorsReport {
+            tools_run: vec![],
+            tools_unavailable: vec![],
+            hits: vec![],
+            gaps: vec![gap],
+        };
+        let mut ledger = crate::ledger::Ledger::default();
+        seed_units(&report, &mut ledger);
+        ledger.units[0].status = "covered".into();
+        report.gaps.insert(0, "other: unrelated".into());
+        seed_units(&report, &mut ledger);
+        assert_eq!(ledger.units.len(), 1);
+        files.replace("y".repeat(5000));
+        files.remove(&"z".repeat(5000));
+        report.gaps[1] = semgrep_gap(&files);
+        assert!(!reconcile(&report, &ledger).is_empty());
+        seed_units(&report, &mut ledger);
+        assert_eq!(ledger.units.len(), 2);
+        assert_eq!(ledger.units[1].status, "blocked");
     }
 
     #[test]

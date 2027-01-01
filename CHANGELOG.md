@@ -3,8 +3,9 @@
 ## Unreleased
 
 - Keep Semgrep hits when strict mode reports only target parse warnings.
-  Reports flag partial results and count affected files. Partial scans cannot
-  verify a fix.
+  Reports name affected files even when quoted source contains invalid bytes.
+  Changed file sets require fresh review. Partial Semgrep scans block verification
+  of Semgrep fixes only.
 
 - Support sandboxed Semgrep discovery on macOS with dedicated versioned CPython
   installations and report missing runtime dependencies as coverage gaps.

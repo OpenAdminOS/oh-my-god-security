@@ -170,7 +170,7 @@ pub fn check_report(original: &[&SensorHit], fresh: &SensorsReport, baseline: bo
         }
         _ => true,
     };
-    if original.is_empty() || fresh.semgrep_partial() || fresh.gaps.iter().any(relevant) {
+    if original.is_empty() || fresh.gaps.iter().any(relevant) {
         return Unavailable("sensor unavailable or coverage incomplete".into());
     }
     for old in original {
