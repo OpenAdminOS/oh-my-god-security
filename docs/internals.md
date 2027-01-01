@@ -361,6 +361,14 @@ supported OS. Offline flags do not substitute for this enforcement.
   Semgrep can read its whole site-packages directory, including unrelated
   packages and anything stored there; install it in a dedicated virtual
   environment.
+  On macOS, use a self-contained interpreter such as uv-managed CPython 3.13.
+  MXC discovery runs with `-I -S`. For a canonical `bin/python3.X` under a
+  dedicated versioned CPython or framework prefix, discovery can read that
+  prefix after grant validation and checks for its own standard library.
+  The reported base must resolve to the same prefix. Other layouts keep
+  file-only discovery. Semgrep can use the installed certifi bundle offline.
+  External libraries such as Homebrew OpenSSL and system keychains receive
+  no extra access. Missing Python dependencies leave a coverage gap.
 - TruffleHog uses `--no-verification --no-update --json --no-ignore-tag`.
   It cannot verify a secret online, update itself or honor inline ignore tags.
 - OSV-Scanner uses `--offline-vulnerabilities --offline --no-call-analysis

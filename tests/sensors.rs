@@ -1096,7 +1096,12 @@ fn python_user_install_cannot_expose_shared_private_data() {
         report["tools_run"].as_array().unwrap().is_empty(),
         "{report}"
     );
-    assert!(report["gaps"].to_string().contains("semgrep: Python runtime not proven: file-only MXC introspection failed; sensor not run"), "{report}");
+    let reason = if cfg!(target_os = "macos") {
+        "semgrep: Python runtime not proven: MXC introspection failed; use a dedicated versioned CPython or Python framework installation; sensor not run"
+    } else {
+        "semgrep: Python runtime not proven: file-only MXC introspection failed; sensor not run"
+    };
+    assert!(report["gaps"].to_string().contains(reason), "{report}");
     assert!(!report.to_string().contains("private application data"));
 
     // A supported fake interpreter proves its prefix inside MXC. The installed
