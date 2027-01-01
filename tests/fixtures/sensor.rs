@@ -160,6 +160,9 @@ fn main() {
         _ => {}
     }
     let mode = fs::read_to_string(fixture("mode")).unwrap();
+    if tool == "osv-scanner" && target.join("package-lock.json").exists() {
+        eprintln!("Error running javascript/packagelockjson extractor: raw-secret-must-never-be-stored");
+    }
     if mode == "extract-error" {
         eprintln!("Error running javascript/packagelockjson extractor: raw-secret-must-never-be-stored\nNo package sources found, --help for usage information.\n: could not extract");
         std::process::exit(128);

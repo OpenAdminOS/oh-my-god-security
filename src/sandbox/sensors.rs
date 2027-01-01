@@ -302,13 +302,16 @@ fn run_in_scratch(
     // ErrNoPackagesFound can follow extraction failures. Search the entire
     // bounded capture, regardless of line boundaries or a later success
     // message. A deceptive filename can only make classification stricter.
-    if osv && run.exit_code == Some(128) {
+    if osv && matches!(run.exit_code, Some(0 | 1 | 128)) {
         let diagnostic = run.output.to_ascii_lowercase();
         if diagnostic.contains("error running")
             || diagnostic.contains("could not extract")
             || diagnostic.contains(char::REPLACEMENT_CHARACTER)
         {
-            return Err("package extraction failed; no dependencies checked".into());
+            if run.exit_code == Some(128) {
+                return Err("package extraction failed; no dependencies checked".into());
+            }
+            gaps.push("partial dependency coverage; possible package extraction failure".into());
         }
     }
     if run.output.lines().any(|line| {

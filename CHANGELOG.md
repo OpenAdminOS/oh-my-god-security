@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Keep OSV matches when another lockfile fails extraction. Report partial
+  dependency coverage and block verification of OSV fixes on those scans.
+
 - Keep Semgrep hits when strict mode reports only target parse warnings.
   Reports name affected files even when quoted source contains invalid bytes.
   Changed file sets require fresh review. Partial Semgrep scans block verification

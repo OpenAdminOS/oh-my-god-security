@@ -387,7 +387,10 @@ supported OS. Offline flags do not substitute for this enforcement.
   Missing or corrupt databases remain gaps. Exit 128 records OSV-Scanner in
   `tools_run` with a coverage gap because no packages were extracted and no
   dependencies were checked. Dependency files may be absent, empty, unsupported
-  or unreadable. Extraction errors on this exit are failures instead. Only a
+  or unreadable. Extraction errors on this exit are failures instead. On
+  exits 0 and 1, extraction diagnostics preserve validated hits but mark
+  dependency coverage partial and block OSV fix verification. Names in the
+  captured output can also trigger this conservative warning. Only a
   fixed gap is retained, never the diagnostic text. No dependency resolution, target
   builds, tests or package scripts are requested.
 
