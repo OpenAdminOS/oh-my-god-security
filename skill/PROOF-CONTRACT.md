@@ -212,7 +212,10 @@ into the last range, which can also cover intervening unchanged text. `captured_
 that coordinate space's length. If lossy UTF-8 conversion expanded
 the retained raw prefixes beyond the text cap, the additional omitted text range is
 `[captured_text_bytes, decoded_capture_bytes)` in the decoded-prefix coordinate space.
-Reading records written by this version requires this version or newer. Older binaries reject the new field.
+
+Records written by this version require this version or newer. Older binaries reject the new
+field described below.
+
 New records include `output_audit.redacted_lines`, the number of captured lines changed or
 suppressed before ranges are merged. Each line in a private key block counts. A missing count in
 older records means unknown. For a nonzero count, `prove` and `--replay` report it once on
