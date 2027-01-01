@@ -17,8 +17,8 @@ reroute is recorded in the run metadata and the report. A
 reroute never merges roles: a hunter rerouted to the verifier's model still runs as a separate agent
 from the verifier. When `omgs route` exits 1 the role has no usable model (every fallback refused,
 or none is configured for it); the blocker is recorded in the run metadata, so stop that role
-instead of stalling. Exit 2 means the command itself failed, for example a missing or malformed
-`models.json`.
+instead of stalling. Exit 2 means the command itself failed, for example due to malformed
+`models.json`. Without a configuration file, the default route remains available until refusal.
 
 ### Batch reviews
 

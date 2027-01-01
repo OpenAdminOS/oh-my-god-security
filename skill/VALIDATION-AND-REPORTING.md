@@ -187,8 +187,10 @@ Then run `omgs critic --run <run-dir>`: it
 reconciles the ledger, every `candidates*.json`, and `findings.json`, and exits 1 on any gap (a unit
 still `planned` or `candidate`, a `covered` unit without evidence, a candidate no finding accounts
 for, a finding whose verifier hunted one of its candidates, a finding no unit cites as evidence).
-Close each gap in the ledger with `omgs ledger set` (evidence or a note) or by verifying the missing
-candidate; never present open gaps as a completed review. A budget or provider block may require
+A valid `needs_validation` record keeps the review incomplete. The host runs `omgs report`
+with that gap visible. Never change the verdict to pass the critic.
+Resolve coverage gaps with `omgs ledger set` (evidence or a note) or by verifying the missing
+candidate. Never present open gaps as a completed review. A budget or provider block may require
 a partial handoff with every gap visible, as described in [PIPELINE.md](PIPELINE.md). `omgs report`
 also runs the critic and prints its result in
 the report. Resolve schema errors, duplicate identity conflicts, missing evidence, invalid

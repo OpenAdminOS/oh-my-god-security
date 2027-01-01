@@ -420,8 +420,8 @@ fn scaffold_cli_cannot_validate_or_pass_critic_and_publishes_as_incomplete() {
         .arg(run.0.join("findings.json"))
         .output()
         .unwrap();
-    assert_eq!(validate.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&validate.stderr).contains("verification requires"));
+    assert_eq!(validate.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&validate.stderr).contains("verification is required"));
     let critic = cli(&run, &["critic"]);
     assert_eq!(critic.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&critic.stderr).contains("verification requires"));
@@ -2859,6 +2859,69 @@ fn validate_artifact(run: &Run, kind: &str, name: &str) -> std::process::Output 
         .arg(run.0.join(name))
         .output()
         .unwrap()
+}
+
+#[test]
+fn required_finding_fields_follow_the_schema_before_attempt_checks() {
+    let schema: Value =
+        serde_json::from_str(include_str!("../skill/schemas/findings.schema.json")).unwrap();
+    let item = &schema["properties"]["findings"]["items"];
+    let props = &item["properties"];
+    let trace = &props["trace"]["items"];
+    let run = Run::new();
+    run.event(start("blue", "verifier")).unwrap();
+    let mut file = serde_json::to_value(finding()).unwrap();
+    let f = &mut file["findings"][0];
+    f["verification"] = json!({"state":"final","attempt":"blue"});
+    f["locations"] = json!([{"path":"other.rs"}]);
+    f["trace"] = json!([{"location":{"path":"source.rs"},"note":"Read input"}]);
+    for completed in [false, true] {
+        if completed {
+            run.event(complete("blue")).unwrap();
+        }
+        run.put("findings.json", file.clone());
+        assert_eq!(
+            validate_artifact(&run, "--findings", "findings.json")
+                .status
+                .code(),
+            Some(if completed { 0 } else { 3 })
+        );
+        for (path, shape) in [
+            ("", &schema),
+            ("/findings/0", item),
+            ("/findings/0/location", &props["location"]),
+            ("/findings/0/verification", &props["verification"]),
+            ("/findings/0/locations/0", &props["locations"]["items"]),
+            ("/findings/0/trace/0", trace),
+            (
+                "/findings/0/trace/0/location",
+                &trace["properties"]["location"],
+            ),
+        ] {
+            for key in shape["required"].as_array().unwrap() {
+                let key = key.as_str().unwrap();
+                let property = &shape["properties"][key];
+                if property["type"] == "string" && key != "fingerprint" {
+                    assert_eq!(property["pattern"], r"\S", "{path}/{key}");
+                }
+                for missing in [false, true] {
+                    let mut bad = file.clone();
+                    let object = bad.pointer_mut(path).unwrap().as_object_mut().unwrap();
+                    assert!(object.remove(key).is_some());
+                    if !missing {
+                        object.insert(key.into(), json!(" \t"));
+                    }
+                    run.put("findings.json", bad);
+                    let out = validate_artifact(&run, "--findings", "findings.json");
+                    assert_eq!(
+                        out.status.code(),
+                        Some(2),
+                        "{path}/{key} missing={missing} completed={completed}: {out:?}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]

@@ -726,14 +726,16 @@ selecting a fallback. Known identities can be supplied using repeatable report `
 Validate candidates, dispositions and evaluator handoffs through the corresponding `omgs validate`
 flags. New candidates include `missing_fact` and `intent_question` (null when absent). New
 evaluations name their `attempt`. Older artifacts remain readable. Missing or blank required
-fields are malformed input (exit 2). Findings validation exits 3 only for otherwise valid
-records whose verifier attempt is still active. Only exit 0 passes.
+fields are malformed input (exit 2). Candidates, dispositions and evaluations return only
+0 or 2, including 2 for rule violations such as a mismatched candidate fingerprint.
+Only findings return 1 for evidence violations or 3 for otherwise valid records whose
+verifier attempt is still active. Only exit 0 passes.
 `omgs ledger ingest --ledger RUN/coverage-ledger.json --dispositions FILE` applies a complete
 validated hunter handoff atomically. The critic checks independent evaluator verdicts for finalized
 records and attested reproduced replays for upheld proofs. Reports disclose evaluator decisions,
 gaps, blockers, architecture omissions and sensor limits. See the
 [proof contract](../skill/PROOF-CONTRACT.md) for outer exit 0 (clean success), 1 (supported assertion),
-2 (harness/execution error), 3 (unavailable tier 2), and replay's separate 0 (reproduced) convention.
+2 (harness/execution error), 3 (blocked before execution), and replay's separate 0 (reproduced) convention.
 A proof tier measures behavior, not confirmation; pending records can have proven behavior while
 intent remains unresolved. Zero sensor hits never establish safety. Gitleaks includes an Azure
 Functions URL-key rule; unknown formats can still be missed and no live credential is tested.

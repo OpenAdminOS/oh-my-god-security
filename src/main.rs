@@ -173,8 +173,10 @@ fn option_spec(cmd: &str, args: &[String]) -> Result<(&'static str, bool), Strin
         ),
         "scope" if args.first().is_some_and(|s|matches!(s.as_str(),"list"|"read"|"hash")) => ("--run --path",true),
         "contract" | "cleanup" if args == ["--help"] || args == ["-h"] => ("", false),
-        "contract" | "cleanup" if args.first().is_some_and(|s| matches!(s.as_str(), "show" | "begin" | "finish")) => ("--run", true),
-        "contract" | "cleanup" => ("--run --from", true),
+        "contract" if args.first().is_some_and(|s| s == "show") => ("--run", true),
+        "contract" if args.first().is_some_and(|s| matches!(s.as_str(), "lock" | "readiness" | "bind" | "pilot")) => ("--run --from", true),
+        "cleanup" if args.first().is_some_and(|s| matches!(s.as_str(), "show" | "begin" | "finish")) => ("--run", true),
+        "cleanup" if args.first().is_some_and(|s| matches!(s.as_str(), "register" | "release" | "resolve-proof")) => ("--run --from", true),
         "attempt" => ("--run --event --resolve-blocker --actor --reason --replacement", false),
         "watch" => ("--run --max-ms", false),
         "route" => ("--run --role --refused --reason --models --model", false),
@@ -639,6 +641,7 @@ fn cmd_validate_locked(args: &[String]) -> Result<(), String> {
     }
     let path = flag(args, "--findings").unwrap();
     let file = read_findings(&path)?;
+    file.check_required_fields()?;
     let dir = Path::new(&path)
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -5308,10 +5311,10 @@ mod cli_tests {
 mod inventory_regressions {
     #[test]
     fn size_limit_is_persisted_as_a_coverage_gap() {
-        let dir = omgs::platform::temp_root()
-            .unwrap()
-            .join(format!("omgs-inventory-limit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = omgs::platform::temp_root().unwrap().join(format!(
+            "omgs-inventory-limit-{}",
+            omgs::platform::random_nonce().unwrap()
+        ));
         let target = dir.join("repo");
         let run = dir.join("run");
         omgs::platform::create_private_dir(&dir).unwrap();
@@ -5374,10 +5377,10 @@ mod inventory_regressions {
 
     #[test]
     fn linked_javascript_and_deep_python_remain_explicit_report_gaps() {
-        let dir = omgs::platform::temp_root()
-            .unwrap()
-            .join(format!("omgs-inventory-omissions-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = omgs::platform::temp_root().unwrap().join(format!(
+            "omgs-inventory-omissions-{}",
+            omgs::platform::random_nonce().unwrap()
+        ));
         omgs::platform::create_private_dir(&dir).unwrap();
         let target = dir.join("repo");
         let external = dir.join("external");

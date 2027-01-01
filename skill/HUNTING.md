@@ -62,8 +62,9 @@ not change accountability or exclusion rules. An intent filter accepts every reg
 and explicitly reports when it has no questions.
 
 For partial coverage, tell the host which operations remain. Before closure the host creates
-separate ledger units for them and uses `omgs ledger set` with
-`--mapping '{"partial":true,"residual_units":["remaining-unit"]}'` on the original unit.
+separate ledger units for them and runs
+`omgs ledger set --ledger OUTPUT_DIR/coverage-ledger.json --unit <id> --status planned
+--mapping '{"partial":true,"residual_units":["remaining-unit"]}'` on the original unit.
 Keep these fields out of dispositions. Stack and operation checklists use explicit
 `child_units`; never assign their broad scope as duplicate candidate ownership. Read the source to
 complete operation enumeration; unknown syntax remains blocked. Declare ownership using

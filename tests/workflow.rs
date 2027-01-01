@@ -900,6 +900,64 @@ fn cli_ledger_and_critic_end_to_end() {
 }
 
 #[test]
+fn critic_names_pending_records_and_rejects_blank_final_fields() {
+    let dir = scratch("pending-critic");
+    let (ledger, candidates, mut findings) = complete_run();
+    let f = &mut findings.findings[0];
+    f.verdict = Verdict::NeedsValidation;
+    f.proof_tier = ProofTier::Traced;
+    f.severity = None;
+    f.evidence = "Missing owner decision".into();
+    let fp = f.fingerprint.clone();
+    let write = |name: &str, body: String| write_private_fixture(dir.join(name), body).unwrap();
+    write(
+        "coverage-ledger.json",
+        serde_json::to_string(&ledger).unwrap(),
+    );
+    write(
+        "candidates-red.json",
+        serde_json::json!({"candidates":[candidate_json(&candidates[0].candidate)]}).to_string(),
+    );
+    write("findings.json", serde_json::to_string(&findings).unwrap());
+    adjudicate_fixture(&dir, &findings);
+    let path = dir.join("findings.json");
+    let run = dir.to_str().unwrap();
+    assert!(omgs(&["validate", "--findings", path.to_str().unwrap()])
+        .status
+        .success());
+    let critic = omgs(&["critic", "--run", run]);
+    assert_eq!(critic.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&critic.stderr)
+            .contains(&format!("{fp} needs_validation: Title a")),
+        "{critic:?}"
+    );
+    let report = omgs(&["report", "--findings", path.to_str().unwrap(), "--out", run]);
+    assert!(report.status.success(), "{report:?}");
+    assert_eq!(omgs::runmeta::read(&dir).unwrap()["run_status"], "partial");
+    let md = std::fs::read_to_string(dir.join("REPORT.md")).unwrap();
+    let gaps = md.split_once("### Coverage critic gaps").unwrap().1;
+    assert!(gaps.contains(&fp) && gaps.contains("Title a"));
+    findings.findings[0].verdict = Verdict::Rejected;
+    write("findings.json", serde_json::to_string(&findings).unwrap());
+    adjudicate_fixture(&dir, &findings);
+    let critic = omgs(&["critic", "--run", run]);
+    assert!(critic.status.success(), "{critic:?}");
+    for key in ["title", "entry_point", "sink", "boundary"] {
+        let mut bad = serde_json::to_value(&findings).unwrap();
+        bad["findings"][0][key] = serde_json::json!("   ");
+        write("findings.json", bad.to_string());
+        let critic = omgs(&["critic", "--run", run]);
+        assert_eq!(critic.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&critic.stderr).contains(&format!("{key} must be nonblank")),
+            "{critic:?}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn critic_includes_findings_validation() {
     let (ledger, cands, mut findings) = complete_run();
     findings.findings[0].verified_by = None;

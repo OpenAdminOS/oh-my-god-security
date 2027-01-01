@@ -170,9 +170,10 @@ recorded, using the existing keys `candidates`, `confirmed`, `needs_validation`,
 4. **Challenge.** Read [VALIDATION-AND-REPORTING.md](VALIDATION-AND-REPORTING.md). A fresh,
    independent verifier that did not do the hunting dedupes the candidates by fingerprint and
    adversarially tries to disprove each one, following shared and delegated controls, rejecting the
-   leads a control defeats, and recording exact missing facts. Run `omgs validate` on the records
-   before proof. Exit 3 means awaiting completion. Keep drafts pending, then validate again
-   after the verifier finalizes records and the host completes the attempt. Only exit 0 passes.
+   leads a control defeats, and recording exact missing facts. Run `omgs validate --findings
+   OUTPUT_DIR/findings.json` before proof. Exit 3 means awaiting completion.
+   Keep drafts pending, then validate again after the verifier finalizes records and the host
+   completes the attempt. Only exit 0 passes.
    Parallel verifiers each write
    `OUTPUT_DIR/findings-<verifier>.json`; combine them with `omgs findings merge --run OUTPUT_DIR
    --from <file>...`, which refuses conflicting records for the same fingerprint.
@@ -240,8 +241,11 @@ recorded, using the existing keys `candidates`, `confirmed`, `needs_validation`,
    (reconciliation adds coverage dispositions, it does not change a verdict). Record each unit's
    disposition with `omgs ledger set --ledger OUTPUT_DIR/coverage-ledger.json --unit <id> --status
    <status> --evidence <fingerprint or path>` (a `covered` unit needs evidence; `deferred`,
-   `blocked`, and `out_of_scope` need `--note`). Run `omgs validate`, then `omgs critic --run
-   OUTPUT_DIR` until it passes, then `omgs report` with `--hunters <n> --verifier <id> --agent-calls
+   `blocked`, and `out_of_scope` need `--note`). Run `omgs validate --findings
+   OUTPUT_DIR/findings.json`, then `omgs critic --run OUTPUT_DIR`. Resolve correctable gaps.
+   A valid `needs_validation` record keeps the review
+   incomplete. Never change its verdict to pass the critic. The host reports with the gap visible.
+   Run `omgs report` with `--hunters <n> --verifier <id> --agent-calls
    <n>` so the run metadata (and any batch index) records who ran the review and at what cost.
    Verify `findings.json`, SARIF, `REPORT.md`, and offline `REPORT.html` agree and all live under
    `OUTPUT_DIR`, alongside the `ARCHITECTURE.md` and `ARCHITECTURE.html` map from the Map phase.

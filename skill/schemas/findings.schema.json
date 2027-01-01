@@ -30,7 +30,8 @@
             "pattern": "^omgs-[0-9a-f]{16}$"
           },
           "title": {
-            "type": "string"
+            "type": "string",
+            "pattern": "\\S"
           },
           "verdict": {
             "enum": [
@@ -57,17 +58,21 @@
           },
           "attack_class": {
             "type": "string",
+            "pattern": "\\S",
             "description": "Must be registered in intent/classes.json (deprecated aliases retain existing fingerprints); unknown names are rejected with the valid entries.",
             "enum": ["artifact_poisoning", "client_only_auth", "command_injection", "credential_handling", "deletion_path_safety", "deserialization", "dom_injection", "download_and_execute", "download_integrity", "export_integrity", "export_scope", "fail_closed_semantics", "feed_to_policy_write", "generated_script_injection", "identity_binding", "idor_tenant_isolation", "import_parsing", "input_validation", "installer_signer_trust_bypass", "installer_version_downgrade", "integration_url", "ipc_authorization", "missing_authz", "output_encoding", "path_traversal", "privileged_local_ops", "search_control", "secret_disclosure", "sensor_hit", "shell_injection", "ssrf", "tenant_isolation", "unbounded_import_recursion", "webhook_replay", "webhook_signature", "client_only_authorization", "idor", "missing_authorization", "webhook_verification"]
           },
           "entry_point": {
-            "type": "string"
+            "type": "string",
+            "pattern": "\\S"
           },
           "sink": {
-            "type": "string"
+            "type": "string",
+            "pattern": "\\S"
           },
           "boundary": {
-            "type": "string"
+            "type": "string",
+            "pattern": "\\S"
           },
           "location": {
             "type": "object",
@@ -76,7 +81,8 @@
             ],
             "properties": {
               "path": {
-                "type": "string"
+                "type": "string",
+                "pattern": "\\S"
               },
               "line": {
                 "type": "integer",
@@ -94,7 +100,8 @@
               ],
               "properties": {
                 "path": {
-                  "type": "string"
+                  "type": "string",
+                  "pattern": "\\S"
                 },
                 "line": {
                   "type": "integer",
@@ -124,11 +131,13 @@
           },
           "hunted_by": {
             "type": "string",
+            "pattern": "\\S",
             "minLength": 1,
             "description": "Hunter whose candidate produced this record."
           },
           "verified_by": {
             "type": "string",
+            "pattern": "\\S",
             "minLength": 1,
             "description": "Independent verifier who decided this record. Must differ from hunted_by."
           },
@@ -163,7 +172,8 @@
                   ],
                   "properties": {
                     "path": {
-                      "type": "string"
+                      "type": "string",
+                      "pattern": "\\S"
                     },
                     "line": {
                       "type": "integer",
@@ -173,6 +183,7 @@
                 },
                 "note": {
                   "type": "string",
+                  "pattern": "\\S",
                   "minLength": 1
                 }
               }
@@ -194,6 +205,7 @@
               },
               "attempt": {
                 "type": "string",
+                "pattern": "\\S",
                 "minLength": 1
               }
             }

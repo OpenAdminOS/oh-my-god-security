@@ -413,6 +413,14 @@ fn critique_dir_inner(
         );
     }
     let mut report = critique(&ledger, names.len(), &candidates, findings);
+    for finding in &findings.findings {
+        if finding.verdict == crate::model::Verdict::NeedsValidation {
+            report.gaps.push(format!(
+                "{} needs_validation: {}",
+                finding.fingerprint, finding.title
+            ));
+        }
+    }
     report
         .gaps
         .extend(crate::attempts::ledger_gaps(dir, &ledger)?);

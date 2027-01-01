@@ -216,6 +216,14 @@ fn help_command_shows_full_usage() {
     let output = omgs(&d, &["help", "--help"]);
     assert!(output.status.success(), "{}", text(&output));
     assert_eq!(text(&output), text(&omgs(&d, &["--help"])));
+    for (cmd, action) in [
+        ("contract", "bogus"),
+        ("contract", "begin"),
+        ("cleanup", "bogus"),
+        ("cleanup", "lock"),
+    ] {
+        assert_eq!(omgs(&d, &[cmd, action, "--help"]).status.code(), Some(2));
+    }
     std::fs::remove_dir_all(d).unwrap();
 }
 
