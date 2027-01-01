@@ -582,7 +582,7 @@ fn role_reading_uses_one_contract_and_preserves_full_safety_context() {
         "plus all of",
         "execution safety",
         "decision rules",
-        "when planning a recipe",
+        "matching [recipe](../PROOF-RECIPES.md)",
         "omgs validate --candidates OUTPUT_DIR/candidates-HUNTER.json",
         "omgs validate --dispositions OUTPUT_DIR/dispositions-HUNTER.json",
     ] {
@@ -597,4 +597,30 @@ fn role_reading_uses_one_contract_and_preserves_full_safety_context() {
     assert!(
         include_str!("../skill/PROOF-CONTRACT.md").contains("A recipe contract requires exit 1")
     );
+}
+
+#[test]
+fn shell_credentials_and_hunter_fields_match_the_bundle() {
+    for stack in ["shell", "powershell"] {
+        assert!(omgs::stack_attack_classes(stack).contains(&"credential_handling"));
+        assert!(omgs::intent::list(Some(stack), Some("credential_handling"))
+            .iter()
+            .any(|q| q.id == "script.credential-visibility"));
+    }
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../skill/schemas/candidates.schema.json")).unwrap();
+    let candidate = &schema["properties"]["candidates"]["items"];
+    let hunter = include_str!("../skill/agents/red-hunter.md");
+    for field in ["intent_question", "missing_fact"] {
+        assert!(hunter.contains(&format!("`{field}`")));
+        assert!(candidate["properties"].get(field).is_some());
+    }
+    assert!(candidate["properties"].get("intent_id").is_none());
+    let evaluation: serde_json::Value =
+        serde_json::from_str(include_str!("../skill/schemas/evaluation.schema.json")).unwrap();
+    assert!(evaluation["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|key| key == "attempt"));
 }

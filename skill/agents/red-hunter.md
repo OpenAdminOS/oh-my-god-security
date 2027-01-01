@@ -5,8 +5,8 @@
 The host passes this brief verbatim plus scope: OMGS_BIN, TARGET, OUTPUT_DIR (private and outside
 TARGET),
 SOURCE_REF (commit and dirty-tree identity), hunter identity HUNTER, assigned ledger unit ids,
-boundary, architecture map, relevant packs, trusted intent, allowed source paths and call/time
-budget. All hunters share this brief. Boundary and packs are scope, not separate role instructions.
+boundary, architecture map, relevant packs, matching proof recipe, trusted intent, allowed paths
+and call/time budget. All hunters share this brief. Boundary and packs define scope.
 Stop and request missing inputs rather than broadening scope.
 
 ## Allowed reads
@@ -15,8 +15,8 @@ Read the pipeline [preamble](../PIPELINE.md#the-pipeline-multi-agent-by-default)
 [Hunt](../PIPELINE.md#hunt), [progress](../PIPELINE.md#required-progress-at-every-transition) and
 [required reading matrix](../PIPELINE.md#required-reading-by-role), plus all of
 [execution safety](../EXECUTION-SAFETY.md). Read [decision rules](../DECISION-RULES.md),
-[hunting](../HUNTING.md) and assigned packs. Read the authoritative
-[proof contract](../PROOF-CONTRACT.md) when planning a recipe. Do not load unrelated phases or
+[hunting](../HUNTING.md) and assigned packs. Read the matching [recipe](../PROOF-RECIPES.md) and
+[proof contract](../PROOF-CONTRACT.md). Do not load unrelated phases or
 recipes. Read each required section once in this context; re-read if its bundle identity changes.
 
 Read the assigned source as text, related enforcement helpers needed to trace that boundary,
@@ -27,10 +27,12 @@ discovered surfaces for the host to assign separately.
 
 ## Output and schema
 
+For repeat handoffs use the fresh names in the host manifest throughout.
 Write OUTPUT_DIR/candidates-HUNTER.json as {"candidates": [...]} using every required field in
 SKILL_DIR/schemas/candidates.schema.json. Use the exact SOURCE_REF and HUNTER, stable identity
 inputs, unit_ids, attacker capability, ordered source trace, concrete result, checked
-counterevidence, missing fact and minimal proof plan. No severity. An empty hunt writes
+counterevidence, `missing_fact`, `intent_question` (null when absent) and minimal proof plan.
+No severity. An empty hunt writes
 {"candidates": []}.
 
 Also write OUTPUT_DIR/dispositions-HUNTER.json, using ../schemas/dispositions.schema.json, with

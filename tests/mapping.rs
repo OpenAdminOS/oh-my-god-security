@@ -438,6 +438,7 @@ fn t52_pack_class_names_and_bundled_registry_stay_aligned() {
         {
             if [
                 "intent_id",
+                "intent_question",
                 "needs_validation",
                 "catch",
                 "delete",

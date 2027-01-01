@@ -34,6 +34,6 @@ If event freshness, accepted senders, or destination scope is unclear, ask a pla
 
 ## Intent questions
 
-When a record turns on intent, set its `intent_id` to one of these library questions instead of writing a new one, so one recorded answer resolves every record that asks it (`omgs intent list` shows them all):
+Hunters copy the relevant question into `intent_question`. Only verifiers set `intent_id` on findings.
 
 - `webhook.sender-scope`: Which senders may call this webhook, and must every delivery be signed and fresh?

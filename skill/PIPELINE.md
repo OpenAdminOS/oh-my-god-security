@@ -88,7 +88,7 @@ phase text links to it instead of maintaining a second exit, marker or replay sp
 | Role | Required pipeline sections | Additional required reading |
 | --- | --- | --- |
 | Host | Preamble, progress, and current phase | SETUP, budgets before dispatch, handoff before artifact consumption |
-| Red hunter | Preamble, Hunt, and progress | Its verbatim brief, decision rules, hunting, assigned packs; proof contract only when planning a recipe |
+| Red hunter | Preamble, Hunt, and progress | Its verbatim brief, decision rules, hunting, assigned packs, matching recipe and proof contract |
 | Blue verifier | Preamble, Challenge, Prove, and progress | Its verbatim brief, validation, full proof contract, matching recipe |
 | Evaluator | Preamble, Adjudicate, Prove, and progress | Its verbatim brief, validation, full proof contract, matching recipe |
 | Green fixer | Preamble, Prove, and progress | Its verbatim brief, approved scope, full proof contract, matching recipe |
@@ -172,7 +172,8 @@ recorded, using the existing keys `candidates`, `confirmed`, `needs_validation`,
    adversarially tries to disprove each one, following shared and delegated controls, rejecting the
    leads a control defeats, and recording exact missing facts. Run `omgs validate` on the records
    before proof. Exit 3 means awaiting completion. Keep drafts pending, then validate again
-   after the verifier finalizes records and the host completes the attempt. Only exit 0 passes. Parallel verifiers each write
+   after the verifier finalizes records and the host completes the attempt. Only exit 0 passes.
+   Parallel verifiers each write
    `OUTPUT_DIR/findings-<verifier>.json`; combine them with `omgs findings merge --run OUTPUT_DIR
    --from <file>...`, which refuses conflicting records for the same fingerprint.
 
@@ -246,6 +247,8 @@ recorded, using the existing keys `candidates`, `confirmed`, `needs_validation`,
    `OUTPUT_DIR`, alongside the `ARCHITECTURE.md` and `ARCHITECTURE.html` map from the Map phase.
    Report confirmed findings with tier and severity, pending questions, exact blockers, what was not
    examined, and mode/budget/model/sandbox metadata. Do not publish a score or coverage percentage.
+
+   Start this stage after the critic check. An active stage counts as unfinished work.
 
    ```sh
    omgs status --run OUTPUT_DIR --stage report --state active --detail "Preparing your report"

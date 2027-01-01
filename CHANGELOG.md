@@ -21,6 +21,11 @@
   policy failures. Existing generic coverage is preserved.
 - Classify remediation provider errors, record refusals as unfinished work and
   retry rate limits and outages once after three seconds if time and budget allow.
+- Include credential handling in shell reviews. Clarify repeat handoffs, sensor follow-up,
+  proof limits and who records intent and partial coverage.
+- Require explicit intent and missing-fact fields on new candidates and an attempt on new
+  evaluations. Findings awaiting verifier completion return exit 3. Report dispatch receipts
+  separately from manual totals and clarify contract routing and ledger help.
 - Recognize offline databases downloaded by current and older OSV-Scanner releases.
 - Keep scans running when temporary files disappear during scratch usage checks.
 - Added a reminder to check for Gitleaks 8.23.0 or newer when scans fail
