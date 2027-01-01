@@ -85,11 +85,14 @@ fn fixes(p: &PackageIdentity, v: &Value) -> Option<(Vec<String>, Option<String>)
             }
         }
         let ranges = affected["ranges"].as_array()?;
-        if ranges.is_empty() {
+        // Commit ranges cannot establish a release boundary. Require a
+        // supported release range in this very same affected entry.
+        if ranges.iter().all(|r| r["type"] == "GIT") {
             return None;
         }
         for range in ranges {
             match range["type"].as_str()? {
+                "GIT" => continue,
                 "SEMVER" if p.ecosystem != "PyPI" => (),
                 "ECOSYSTEM" if matches!(p.ecosystem.as_str(), "PyPI" | "npm" | "crates.io") => (),
                 _ => return None,
@@ -148,16 +151,23 @@ fn fixes(p: &PackageIdentity, v: &Value) -> Option<(Vec<String>, Option<String>)
 
 pub(crate) fn extract(package: &Value, p: &PackageIdentity, v: &Value) -> Advisory {
     let (fixed_versions, reintroduced) = fixes(p, v).unwrap_or_default();
-    let severity = v["database_specific"]["severity"]
+    let mut scores = v["database_specific"]["severity"]
         .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| v["severity"].as_str())
-        .or_else(|| {
+        .into_iter()
+        .chain(v["severity"].as_str())
+        .chain(
             v["severity"]
-                .as_array()?
-                .iter()
-                .find_map(|s| s["score"].as_str())
-        });
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s["score"].as_str()),
+        )
+        .filter(|s| !s.trim().is_empty());
+    // A v4 vector can precede a usable v3 vector in the same record.
+    let severity = scores
+        .clone()
+        .find(|s| rating(s).is_some())
+        .or_else(|| scores.next());
     let mut aliases: Vec<_> = v["aliases"]
         .as_array()
         .into_iter()
@@ -171,7 +181,14 @@ pub(crate) fn extract(package: &Value, p: &PackageIdentity, v: &Value) -> Adviso
     }
     Advisory {
         aliases,
-        summary: bounded(v["summary"].as_str().unwrap_or_default(), 320),
+        summary: bounded(
+            v["summary"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| v["details"].as_str()?.lines().next())
+                .unwrap_or_default(),
+            320,
+        ),
         severity: bounded(severity.unwrap_or_default(), 160),
         development_only: package["dependency_groups"]
             .as_array()
@@ -186,21 +203,132 @@ pub(crate) fn extract(package: &Value, p: &PackageIdentity, v: &Value) -> Adviso
     }
 }
 
-fn rank(hit: &SensorHit) -> u16 {
-    let Some(a) = &hit.advisory else {
-        return 0;
+// FIRST CVSS v3.0 and v3.1 share the base equations. Validate the entire
+// vector, including optional metrics, before using any of its weights.
+fn cvss_base(vector: &str) -> Option<u16> {
+    let mut parts = vector.split('/');
+    let revision = parts.next()?;
+    if !matches!(revision, "CVSS:3.0" | "CVSS:3.1") {
+        return None;
+    }
+    let mut metrics = BTreeMap::new();
+    for part in parts {
+        let (key, value) = part.split_once(':')?;
+        let allowed = match key {
+            "AV" => "NALP",
+            "AC" => "LH",
+            "PR" | "C" | "I" | "A" => "NLH",
+            "UI" => "NR",
+            "S" => "UC",
+            "E" => "XUPFH",
+            "RL" => "XOTWU",
+            "RC" => "XURC",
+            "CR" | "IR" | "AR" => "XHML",
+            "MAV" => "XNALP",
+            "MAC" => "XLH",
+            "MPR" | "MC" | "MI" | "MA" => "XNLH",
+            "MUI" => "XNR",
+            "MS" => "XUC",
+            _ => return None,
+        };
+        if value.len() != 1 || !allowed.contains(value) || metrics.insert(key, value).is_some() {
+            return None;
+        }
+    }
+    let changed = *metrics.get("S")? == "C";
+    let av = match *metrics.get("AV")? {
+        "N" => 0.85,
+        "A" => 0.62,
+        "L" => 0.55,
+        _ => 0.20,
     };
-    match bounded(&a.severity, 160).to_ascii_uppercase().as_str() {
-        "CRITICAL" => 91,
-        "HIGH" => 71,
-        "MEDIUM" | "MODERATE" => 41,
-        "LOW" => 2,
-        "INFO" | "INFORMATIONAL" => 1,
-        score => score
-            .parse::<f32>()
+    let ac = if *metrics.get("AC")? == "L" {
+        0.77
+    } else {
+        0.44
+    };
+    let pr = match (*metrics.get("PR")?, changed) {
+        ("N", _) => 0.85,
+        ("L", false) => 0.62,
+        ("L", true) => 0.68,
+        ("H", false) => 0.27,
+        _ => 0.50,
+    };
+    let ui = if *metrics.get("UI")? == "N" {
+        0.85
+    } else {
+        0.62
+    };
+    let remaining = |key: &str| {
+        Some(match *metrics.get(key)? {
+            "H" => 1.0_f64 - 0.56,
+            "L" => 1.0 - 0.22,
+            _ => 1.0,
+        })
+    };
+    let iss = 1.0 - remaining("C")? * remaining("I")? * remaining("A")?;
+    let impact = if changed {
+        7.52 * (iss - 0.029) - 3.25 * (iss - 0.02).powi(15)
+    } else {
+        6.42 * iss
+    };
+    if impact <= 0.0 {
+        return Some(0);
+    }
+    let exploitability = 8.22 * av * ac * pr * ui;
+    let score = ((impact + exploitability) * if changed { 1.08 } else { 1.0 }).min(10.0);
+    // Return tenths. v3.1 Appendix A rounds to five places before Roundup.
+    Some(if revision == "CVSS:3.1" {
+        ((score * 100_000.0).round() as u32).div_ceil(10_000) as u16
+    } else {
+        (score * 10.0).ceil() as u16
+    })
+}
+
+fn rating(raw: &str) -> Option<u16> {
+    match raw.to_ascii_uppercase().as_str() {
+        "CRITICAL" => Some(90),
+        "HIGH" => Some(70),
+        "MEDIUM" | "MODERATE" => Some(40),
+        "LOW" => Some(1),
+        "NONE" | "INFO" | "INFORMATIONAL" => Some(0),
+        _ => raw
+            .parse::<f64>()
             .ok()
             .filter(|n| (0.0..=10.0).contains(n))
-            .map_or(0, |n| (n * 10.0) as u16 + 1),
+            .map(|n| (n * 10.0) as u16)
+            .or_else(|| cvss_base(raw)),
+    }
+}
+
+fn severity_label(raw: &str) -> String {
+    let text = bounded(raw, 160);
+    if let Some(score) = cvss_base(raw) {
+        let level = match score {
+            90.. => "CRITICAL",
+            70.. => "HIGH",
+            40.. => "MEDIUM",
+            1.. => "LOW",
+            _ => "NONE",
+        };
+        format!(
+            "{level} {}.{}, from CVSS vector ({text})",
+            score / 10,
+            score % 10
+        )
+    } else if rating(raw).is_some() {
+        text
+    } else {
+        format!("unrated ({text})")
+    }
+}
+
+fn rank(hit: &SensorHit) -> u16 {
+    // Reserve a position between the highest LOW and the first MEDIUM.
+    match hit.advisory.as_ref().and_then(|a| rating(&a.severity)) {
+        Some(n) if n >= 40 => n + 1,
+        Some(n) => n,
+        None => 40,
     }
 }
 
@@ -248,7 +376,7 @@ fn detail(hit: &SensorHit) -> String {
     let a = hit.advisory.as_ref().unwrap_or(&empty);
     format!(
         "{} · {} · aliases {} · {} · fixed {} · fingerprint {}",
-        bounded(&a.severity, 160),
+        severity_label(&a.severity),
         bounded(&hit.rule, 128),
         list(&a.aliases),
         bounded(&a.summary, 320),
@@ -281,7 +409,7 @@ pub fn rows(report: &SensorsReport) -> Vec<[Vec<String>; 5]> {
     }
     let mut groups: Vec<_> = groups.into_iter().collect();
     for (_, hits) in &mut groups {
-        hits.sort_by_key(|h| (std::cmp::Reverse(rank(h)), &h.rule));
+        hits.sort_by_cached_key(|h| (std::cmp::Reverse(rank(h)), h.rule.as_str()));
     }
     // Keep versions adjacent even when their highest severities differ.
     let mut priority = BTreeMap::new();
@@ -364,4 +492,40 @@ pub fn table(report: &SensorsReport, html: bool) -> String {
         out.push_str("</tbody></table></section>");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cvss_base;
+
+    #[test]
+    fn cvss_v3_base_scores_and_invalid_vectors() {
+        for revision in ["3.0", "3.1"] {
+            for (metrics, tenths) in [
+                ("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", 98),
+                ("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N", 75),
+                ("AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N", 61),
+                ("AV:N/AC:L/PR:L/UI:N/S:C/C:H/I:H/A:H", 99),
+                ("AV:N/AC:L/PR:N/UI:N/S:C/C:N/I:N/A:N", 0),
+                ("AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H/E:P/RL:O", 100),
+            ] {
+                assert_eq!(
+                    cvss_base(&format!("CVSS:{revision}/{metrics}")),
+                    Some(tenths)
+                );
+            }
+        }
+        let base = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H";
+        for suffix in [
+            "",
+            "/A:X",
+            "/A:H/",
+            "/A:H/AV:L",
+            "/A:H/E:Z",
+            "/A:H/J:Q",
+            "/A:H ",
+        ] {
+            assert_eq!(cvss_base(&format!("{base}{suffix}")), None);
+        }
+    }
 }

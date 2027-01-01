@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Rank dependency matches by stated severity or a labelled CVSS v3 base
+  score. Show unrated matches above low severity, use the first details line
+  for missing summaries and name unfinished dependency matches in concise reports.
+  Use supported release ranges alongside commit ranges and reject seeded
+  descriptions as disposition reasons even with leading whitespace.
+
 - Keep OSV matches when another lockfile fails extraction. Report partial
   dependency coverage in the ledger and reports. Ignore advisory prose and
   drop only entries with ambiguous identities. Audits flag filtered local or

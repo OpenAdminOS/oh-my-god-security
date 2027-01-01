@@ -4,7 +4,7 @@ use omgs::architecture::{
 use omgs::ledger::{add_unit, coverage_lines, set_status, validate_ledger, Ledger, Unit, STATUSES};
 use omgs::model::{identity, FindingsFile};
 use omgs::policy::Scope;
-use omgs::report::{render_html, render_markdown, render_sarif, ReportMeta};
+use omgs::report::{render_html, render_markdown_with_sensors, render_sarif, ReportMeta};
 use omgs::sandbox::{prove, ProveOutcome, ProveRequest, Tier};
 use omgs::sensors::run_sensors;
 use std::path::{Path, PathBuf};
@@ -2264,7 +2264,10 @@ fn cmd_report(args: &[String]) -> Result<(), String> {
             let sensor_html = omgs::report::sensor_section(sensors.as_ref(), true);
             writes.text(
                 dir.join("REPORT.md"),
-                format!("{}{sensor_md}{evidence_md}", render_markdown(&file, &meta)),
+                format!(
+                    "{}{sensor_md}{evidence_md}",
+                    render_markdown_with_sensors(&file, &meta, sensors.as_ref())
+                ),
             );
             writes.text(
                 dir.join("REPORT.html"),

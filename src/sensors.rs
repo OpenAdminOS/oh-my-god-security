@@ -1814,6 +1814,22 @@ mod offline_tests {
             crate::dependencies::extract(&json!({}), &p, &v).fixed_versions,
             ["2.2.0"]
         );
+        let git = json!({"type":"GIT","events":[{"introduced":"0"}]});
+        v["affected"][0]["ranges"]
+            .as_array_mut()
+            .unwrap()
+            .push(git.clone());
+        assert_eq!(
+            crate::dependencies::extract(&json!({}), &p, &v).fixed_versions,
+            ["2.2.0"]
+        );
+        let mut separate = v.clone();
+        let mut git_only = v["affected"][0].clone();
+        git_only["ranges"] = json!([git]);
+        separate["affected"].as_array_mut().unwrap().push(git_only);
+        assert!(crate::dependencies::extract(&json!({}), &p, &separate)
+            .fixed_versions
+            .is_empty());
         v["affected"][0]["versions"] = json!(["2.2.0"]);
         assert!(crate::dependencies::extract(&json!({}), &p, &v)
             .fixed_versions
@@ -1850,9 +1866,54 @@ mod offline_tests {
         let id = u.id.clone();
         let note = u.note.as_ref().unwrap();
         assert!(note.contains("demo 1.0.0 (npm) · A · package-lock.json"));
+        let mut edited = ledger.clone();
+        edited.units[0].status = "blocked".into();
+        edited.units[0].note = Some(format!("  {note}"));
+        assert!(crate::ledger::validate_ledger(&edited)
+            .iter()
+            .any(|e| e.contains("requires a note")));
         assert!(crate::ledger::set_status(&mut ledger, &id, "deferred", &[], None).is_err());
         crate::ledger::set_status(&mut ledger, &id, "deferred", &[], Some("needs review")).unwrap();
         assert_eq!(ledger.units[1].status, "candidate");
+
+        let meta = crate::report::ReportMeta {
+            persona: "builder".into(),
+            coverage: crate::ledger::coverage_lines(&ledger),
+            ..Default::default()
+        };
+        let md = crate::report::render_markdown_with_sensors(
+            &crate::model::FindingsFile { findings: vec![] },
+            &meta,
+            Some(&report),
+        );
+        assert!(md.contains("(demo 1.0.0 · A), note: needs review"));
+
+        let mut vectors = input.clone();
+        let items = &mut vectors["results"][0]["packages"][0]["vulnerabilities"];
+        let vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H";
+        items[1] = json!({"id":"B","severity":[{"score":"CVSS:4.0/AV:N"},{"score":vector}],
+            "details":format!("<tag> | {}\nignored second line", "x".repeat(400))});
+        items
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"C","severity":[{"score":"CVSS:4.0/AV:N"}]}));
+        let updated = parse(&vectors);
+        for (h, other) in report.hits.iter().zip(&updated.hits) {
+            assert_eq!(h.fingerprint, other.fingerprint);
+            assert_eq!(h.occurrence, other.occurrence);
+        }
+        let rows = crate::dependencies::rows(&updated);
+        let details = &rows[0][4];
+        assert!(
+            details[0].starts_with("CRITICAL 9.8, from CVSS vector") && details[0].contains(vector)
+        );
+        assert!(details[1].starts_with("unrated"));
+        assert!(details[2].starts_with("LOW"));
+        for html in [true, false] {
+            let text = crate::dependencies::table(&updated, html);
+            assert!(text.contains(if html { "&lt;tag&gt;" } else { "&#60;tag&#62;" }));
+            assert!(text.contains('…') && !text.contains("ignored second line"));
+        }
 
         let mut old = serde_json::to_value(&report).unwrap();
         for hit in old["hits"].as_array_mut().unwrap() {

@@ -461,6 +461,14 @@ const GLOSSARY: &[(&str, &str)] = &[
 ];
 
 pub fn render_markdown(file: &FindingsFile, meta: &ReportMeta) -> String {
+    render_markdown_with_sensors(file, meta, None)
+}
+
+pub fn render_markdown_with_sensors(
+    file: &FindingsFile,
+    meta: &ReportMeta,
+    sensors: Option<&crate::sensors::SensorsReport>,
+) -> String {
     let conf = confirmed(file);
     let pending = file
         .findings
@@ -589,11 +597,32 @@ pub fn render_markdown(file: &FindingsFile, meta: &ReportMeta) -> String {
         let total = unfinished.clone().count();
         if total > 0 {
             out.push_str("### Unfinished work\n\n");
+            // The seeded description has been replaced by a disposition reason.
+            let matches: std::collections::BTreeMap<_, _> = sensors
+                .into_iter()
+                .flat_map(|report| &report.hits)
+                .filter(|h| h.tool == "osv-scanner")
+                .filter_map(|h| Some((h.fingerprint.as_str(), (h.package.as_ref()?, &h.rule))))
+                .collect();
             for line in unfinished.take(LIMIT) {
                 let (unit, reason) = line.split_once(", note: ").unwrap_or((line, "not stated"));
+                let label = unit
+                    .split_once(": sensor:osv-scanner:")
+                    .and_then(|(_, rest)| matches.get(rest.split(' ').next()?))
+                    .map(|(p, rule)| {
+                        use crate::platform::bounded_label as bounded;
+                        format!(
+                            " ({} {} · {})",
+                            bounded(&p.name, 192),
+                            bounded(&p.version, 96),
+                            bounded(rule, 128)
+                        )
+                    })
+                    .unwrap_or_default();
                 out.push_str(&format!(
-                    "- {}, note: {}\n",
+                    "- {}{}, note: {}\n",
                     markdown_inline(&crate::platform::bounded_label(unit, 512)),
+                    markdown_inline(&label),
                     markdown_inline(&crate::platform::bounded_label(reason, 1024))
                 ));
             }

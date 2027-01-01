@@ -484,18 +484,24 @@ must be regenerated.
 OSV hits may also carry an optional `advisory` object in both sensor files.
 Its bounded summary, aliases, stated severity, explicit development-only flag,
 applicable fixed versions and optional next introduction are display metadata.
-Older package hits render missing details as “not stated”. REPORT.md, REPORT.html,
+When a summary is missing, the first line of advisory details is bounded and
+escaped for display. Valid CVSS v3.0 and v3.1 vectors supply a labelled base
+score when no usable stated rating precedes them. The original vector stays
+visible. Unrated matches sort between medium and low, including unsupported
+vectors and legacy hits without severity. REPORT.md, REPORT.html,
 HANDOFF.md and desktop group matches by file, ecosystem, package and installed
 version. Each advisory keeps its fingerprint. Treat the table as untrusted
 leads, never proof or upgrade instructions. A common fix is the highest applicable
 fixed boundary only if every advisory has a supported range and none reopens
 at or below that boundary. Supported comparisons include SemVer and simple
-numeric PyPI releases. Unsupported or incomplete data yields “not stated”.
+numeric PyPI releases. Commit ranges are ignored only alongside a usable
+release range in the same affected package entry. Unsupported or incomplete data yields “not stated”.
 A seeded OSV unit note identifies the match. Replace it with a review reason
 when deferring, blocking or excluding that unit.
 
 The builder Markdown report lists the first 100 blocked or deferred ledger
-units and their reasons in ledger order, then counts omitted units. Long
+units and their reasons in ledger order, then counts omitted units. When
+sensor data is available, dependency units include package, version and advisory. Long
 labels and reasons are shortened with an ellipsis. See coverage-ledger.json
 for the full text.
 

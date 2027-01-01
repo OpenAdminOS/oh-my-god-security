@@ -139,7 +139,7 @@ fn unit_errors(u: &Unit) -> Vec<String> {
     let description = u.id.starts_with("sensor:osv-scanner:")
         && u.note
             .as_deref()
-            .is_some_and(|s| s.starts_with(OSV_DESCRIPTION));
+            .is_some_and(|s| s.trim_start().starts_with(OSV_DESCRIPTION));
     if NEEDS_NOTE.contains(&u.status.as_str()) && (!u.has_note() || description) {
         errors.push(format!("{} requires a note giving the reason", u.status));
     }
