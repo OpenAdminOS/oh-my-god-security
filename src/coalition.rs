@@ -688,8 +688,14 @@ impl JobDirectory {
     fn open(dir: &Path) -> io::Result<Self> {
         // Refuse protected locations before opening even the directory. Repeat
         // the check with a pinned handle to detect a replacement during admission.
-        admit_job_storage(dir)?;
-        Self::open_with(dir, &mut admit_job_storage)
+        Self::open_admitted(dir, &mut crate::tcc::admit_path)
+    }
+    fn open_admitted(
+        dir: &Path,
+        admit: &mut impl FnMut(&Path) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        admit_job_storage_with(dir, admit)?;
+        Self::open_with(dir, &mut |path| admit_job_storage_with(path, admit))
     }
     fn open_with(dir: &Path, admit: &mut impl FnMut(&Path) -> io::Result<()>) -> io::Result<Self> {
         use std::os::fd::FromRawFd;
@@ -1235,25 +1241,51 @@ fn reclaim_unpublished(directory: &JobDirectory) -> io::Result<()> {
 }
 // The registry lock must span recovery and directory/owner publication.
 fn recover(root: &Path, api: &Api) -> io::Result<()> {
+    recover_with(root, api, &mut crate::tcc::admit_path)
+}
+fn recover_with(
+    root: &Path,
+    api: &Api,
+    admit: &mut impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let identity = platform::directory_identity(root)?;
+    let check_root = || {
+        if platform::directory_identity(root)? != identity {
+            return Err(io::Error::other("job registry changed during recovery"));
+        }
+        Ok(())
+    };
     let boot = boot_id()?;
     for entry in std::fs::read_dir(root)? {
         let dir = entry?.path();
         if dir.file_name() == Some(OsStr::new("registry")) {
             continue;
         }
-        crate::tcc::admit_path(&dir)?;
-        match platform::check_private_dir(&dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        }
-        label(&dir)?;
-        admit_job_storage(&dir)?;
-        let directory = match JobDirectory::open(&dir) {
+        let mut open = || {
+            admit(&dir)?;
+            platform::check_private_dir(&dir)?;
+            label(&dir)?;
+            admit_job_storage_with(&dir, admit)?;
+            JobDirectory::open_admitted(&dir, admit)
+        };
+        let directory = match open() {
             Ok(directory) => directory,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // A live job may retire outside the registry lock. Confirm the
+                // entry itself is gone, without following a replacement link.
+                match std::fs::symlink_metadata(&dir) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        check_root()?;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                    Ok(_) => return Err(error),
+                }
+            }
             Err(error) => return Err(error),
         };
+        // A live owner holds its lock through removal. After flock, acquire
+        // rejects an unlinked owner before we read or publish recovery state.
         let _lock = match lock(&directory, false) {
             Ok(lock) => lock,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
@@ -1312,7 +1344,7 @@ fn recover(root: &Path, api: &Api) -> io::Result<()> {
         }
         directory.remove()?;
     }
-    Ok(())
+    check_root()
 }
 
 fn xml(value: &str) -> String {
@@ -2734,6 +2766,62 @@ mod tests {
         std::fs::remove_dir(root).unwrap();
     }
     #[test]
+    fn recovery_skips_only_vanished_job_entries() {
+        let root = supervise::capture_root()
+            .unwrap()
+            .join(platform::random_nonce().unwrap());
+        platform::create_private_dir_new(&root).unwrap();
+        let _guard = registry(&root).unwrap();
+        let api = Api::load().unwrap();
+        let dir = root.join(platform::random_nonce().unwrap());
+        // Remove after canonicalization during each volume check, or just
+        // after admission before the private check, openat or identity check.
+        for point in 1..=4 {
+            for during in [true, false] {
+                platform::create_private_dir_new(&dir).unwrap();
+                let mut count = 0;
+                recover_with(&root, &api, &mut |path| {
+                    count += 1;
+                    if count != point {
+                        return crate::tcc::admit_path(path);
+                    }
+                    crate::tcc::admit_path_with_volume(path, &mut |canonical| {
+                        std::fs::remove_dir(canonical)?;
+                        if during {
+                            std::fs::symlink_metadata(canonical)?;
+                        }
+                        Ok(())
+                    })
+                })
+                .unwrap();
+                assert!(count >= point);
+                assert!(!dir.try_exists().unwrap());
+            }
+        }
+        platform::create_private_dir_new(&dir).unwrap();
+        let protected = Path::new("/Volumes/protected");
+        assert!(recover_with(&root, &api, &mut |_| crate::tcc::admit_path(protected)).is_err());
+        assert!(recover_with(&root, &api, &mut |_| Err(io::ErrorKind::NotFound.into())).is_err());
+        let denied = recover_with(&root, &api, &mut |path| {
+            std::fs::remove_dir(path)?;
+            crate::tcc::admit_path_with_volume(path, &mut |_| {
+                Err(io::ErrorKind::PermissionDenied.into())
+            })
+        })
+        .unwrap_err();
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        platform::create_private_dir_new(&dir).unwrap();
+        assert!(JobDirectory::open_with(&dir, &mut |path| std::fs::remove_dir(path)).is_err());
+        platform::create_private_dir_new(&dir).unwrap();
+        let moved = root.with_extension("moved");
+        assert!(recover_with(&root, &api, &mut |_| {
+            std::fs::rename(&root, &moved)?;
+            Err(io::ErrorKind::NotFound.into())
+        })
+        .is_err());
+        std::fs::remove_dir_all(moved).unwrap();
+    }
+    #[test]
     fn recovery_reclaims_unpublished_ownerless_directories_and_spares_live_jobs() {
         let root = supervise::capture_root()
             .unwrap()
@@ -2765,6 +2853,10 @@ mod tests {
         platform::create_private_dir_new(&disappearing).unwrap();
         let directory = JobDirectory::open(&disappearing).unwrap();
         std::fs::remove_dir(&disappearing).unwrap();
+        assert_eq!(
+            lock(&directory, false).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
         reclaim_unpublished(&directory).unwrap();
         assert!(live.join("owner").exists());
         assert!(!live.join("cancel").exists());
