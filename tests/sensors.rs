@@ -419,6 +419,11 @@ fn malformed_output_is_a_gap_without_persisting_partial_hits_or_secrets() {
     let f = Fixture::new();
     f.database();
     f.tool(
+        "gitleaks",
+        r#"[{"RuleID":"ok","File":"src/main.rs","StartLine":1,"Secret":"�"}]"#,
+        0,
+    );
+    f.tool(
         "trufflehog",
         &format!(
             "{}\n{{\"Raw\":\"raw-secret-must-never-be-stored\"}}",
@@ -435,7 +440,7 @@ fn malformed_output_is_a_gap_without_persisting_partial_hits_or_secrets() {
     let report = read(&run.join("sensors.json"));
     assert!(report["hits"].as_array().unwrap().is_empty());
     assert!(report["tools_run"].as_array().unwrap().is_empty());
-    for tool in ["trufflehog", "osv-scanner"] {
+    for tool in ["trufflehog", "osv-scanner", "gitleaks"] {
         assert!(report["gaps"].as_array().unwrap().iter().any(|g| g
             .as_str()
             .unwrap()
@@ -1096,7 +1101,12 @@ fn python_user_install_cannot_expose_shared_private_data() {
         report["tools_run"].as_array().unwrap().is_empty(),
         "{report}"
     );
-    assert!(report["gaps"].to_string().contains("semgrep: Python runtime not proven: file-only MXC introspection failed; sensor not run"), "{report}");
+    let reason = if cfg!(target_os = "macos") {
+        "semgrep: Python runtime not proven: MXC introspection failed; use a dedicated versioned CPython or Python framework installation; sensor not run"
+    } else {
+        "semgrep: Python runtime not proven: file-only MXC introspection failed; sensor not run"
+    };
+    assert!(report["gaps"].to_string().contains(reason), "{report}");
     assert!(!report.to_string().contains("private application data"));
 
     // A supported fake interpreter proves its prefix inside MXC. The installed
@@ -1598,5 +1608,226 @@ fn invalid_bundle_is_a_gap_even_when_path_has_an_executable() {
         std::fs::remove_dir(path.parent().unwrap()).unwrap();
         symlink(&f.bin, path.parent().unwrap()).unwrap();
         check();
+    }
+}
+
+#[test]
+fn osv_empty_and_failed_extraction_are_distinct() {
+    if !ready() {
+        return;
+    }
+    let f = Fixture::new();
+    f.database();
+    f.tool("osv-scanner", "", 128);
+    let report = read(&f.init("no-packages").join("sensors.json"));
+    assert_eq!(report["tools_run"], json!(["osv-scanner"]), "{report}");
+    assert!(report["gaps"].to_string().contains("no packages extracted"));
+    std::fs::write(
+        f.target.join(".sensor-fixture/osv-scanner.mode"),
+        "extract-error",
+    )
+    .unwrap();
+    let report = read(&f.init("extract-failure").join("sensors.json"));
+    assert_eq!(report["tools_run"], json!([]), "{report}");
+    assert!(
+        report["gaps"]
+            .to_string()
+            .contains("package extraction failed"),
+        "{report}"
+    );
+    assert!(!report.to_string().contains("raw-secret"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn dedicated_python_bootstrap_limits_reads_and_classifies_empty_import_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    if !ready() {
+        return;
+    }
+    let mut f = Fixture::new();
+    let base = f.root.join("cpython-3.13.16");
+    let lib = base.join("lib/python3.13");
+    for dir in [
+        "encodings",
+        "site-packages/semgrep",
+        "site-packages/certifi",
+    ] {
+        std::fs::create_dir_all(lib.join(dir)).unwrap();
+    }
+    for file in [
+        "os.py",
+        "encodings/__init__.py",
+        "site-packages/certifi/cacert.pem",
+    ] {
+        std::fs::write(lib.join(file), "").unwrap();
+    }
+    std::fs::create_dir(base.join("bin")).unwrap();
+    let python = base.join("bin/python3.13");
+    f.tool("python3.13", "", 0);
+    std::fs::copy(f.bin.join("python3.13"), &python).unwrap();
+    let scanner = f.bin.join("semgrep");
+    std::fs::write(&scanner, format!("#!{}\n", python.display())).unwrap();
+    std::fs::set_permissions(scanner, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let report = read(&f.init("dedicated").join("sensors.json"));
+    assert_eq!(report["tools_run"], json!(["semgrep"]), "{report}");
+    assert!(!report.to_string().contains("Python dependency unavailable"));
+    std::fs::write(base.join("empty"), "").unwrap();
+    let report = read(&f.init("empty-import").join("sensors.json"));
+    assert!(
+        report.to_string().contains("Python dependency unavailable"),
+        "{report}"
+    );
+    assert!(!report.to_string().contains("raw-secret"));
+    f.target = base.join("project");
+    std::fs::create_dir(&f.target).unwrap();
+    std::fs::write(f.target.join("main.py"), "pass").unwrap();
+    let report = read(&f.init("overlap").join("sensors.json"));
+    assert_eq!(report["tools_run"], json!([]), "{report}");
+    assert!(
+        report.to_string().contains("MXC introspection failed"),
+        "{report}"
+    );
+}
+
+#[test]
+fn semgrep_parse_warning_preserves_other_hits_but_blocks_completion() {
+    if !ready() {
+        return;
+    }
+    let f = Fixture::new();
+    std::fs::write(f.target.join("broken.swift"), "func {").unwrap();
+    let mut output = json!({
+        "results":[{"check_id":"other-rule","path":"src/main.rs","start":{"line":1}}],
+        "errors":[{"code":3,"level":"warn","type":"Syntax error","path":"broken.swift","message":"raw-secret-must-never-be-stored�\n\u{001b}"}]
+    });
+    f.tool("semgrep", &output.to_string(), 3);
+    let run = f.init("partial");
+    let report = omgs::sensors::read_report(&run).unwrap().unwrap();
+    assert_eq!(report.tools_run, ["semgrep"]);
+    assert_eq!(report.hits.len(), 1);
+    let hit = &report.hits[0];
+    assert_eq!(
+        (&*hit.file, &*hit.rule, hit.line),
+        ("src/main.rs", "other-rule", Some(1))
+    );
+    assert!(report.gaps.iter().any(|g| g
+        == "semgrep: partial results; 1 file(s) could not be fully parsed: [\"broken.swift\"]"));
+    let ledger = read(&run.join("coverage-ledger.json"));
+    let units = ledger["units"].as_array().unwrap();
+    assert!(units
+        .iter()
+        .any(|u| u["id"] == format!("sensor:semgrep:{}", hit.fingerprint)
+            && u["status"] == "candidate"));
+    let gap = units
+        .iter()
+        .find(|u| {
+            u["note"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("semgrep: partial results"))
+        })
+        .unwrap();
+    assert_eq!(gap["status"], "blocked");
+    assert!(
+        omgs::report::sensor_section(Some(&report), false).contains("semgrep coverage: partial")
+    );
+    assert!(omgs::critic::critique_run(&run)
+        .unwrap()
+        .gaps
+        .iter()
+        .any(|g| g.contains(gap["id"].as_str().unwrap())));
+    let mut fresh = report.clone();
+    fresh.hits.clear();
+    fresh
+        .gaps
+        .retain(|g| g.starts_with("semgrep: partial results"));
+    assert!(matches!(
+        omgs::remediation::check_report(&[hit], &fresh, false),
+        omgs::remediation::Outcome::Unavailable(_)
+    ));
+    let mut other = hit.clone();
+    other.tool = "gitleaks".into();
+    fresh.tools_run.push(other.tool.clone());
+    fresh.tools_unavailable.retain(|tool| tool != &other.tool);
+    assert!(matches!(
+        omgs::remediation::check_report(&[&other], &fresh, false),
+        omgs::remediation::Outcome::Pass
+    ));
+    let out = f.cli(&[
+        "report",
+        "--findings",
+        run.join("findings.json").to_str().unwrap(),
+        "--out",
+        run.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for name in [
+        "REPORT.md",
+        "REPORT.html",
+        "sensors.json",
+        "coverage-ledger.json",
+    ] {
+        let content = std::fs::read_to_string(run.join(name)).unwrap();
+        assert!(content.contains("semgrep: partial results"));
+        assert!(!content.contains("raw-secret"));
+    }
+    output["errors"].as_array_mut().unwrap().push(
+        json!({"code":2,"level":"error","type":"Timeout","path":"other.swift","message":"discard"}),
+    );
+    f.tool("semgrep", &output.to_string(), 3);
+    let refused = read(&f.init("mixed").join("sensors.json"));
+    assert_eq!(refused["tools_run"], json!([]));
+    assert_eq!(refused["hits"], json!([]));
+    assert!(refused["gaps"].to_string().contains("exit=3"));
+}
+
+#[test]
+fn semgrep_keeps_unambiguous_hits_and_blocks_incomplete_coverage() {
+    if !ready() {
+        return;
+    }
+    let f = Fixture::new();
+    let good = json!({"check_id":"rule","path":"src/main.rs","start":{"line":1}});
+    let yaml = json!({"code":2,"level":"warn","type":"Other syntax error","path":"helm.yaml","message":"discard"});
+    let js = json!({"code":3,"level":"warn","type":"Syntax error","path":"broken.js","message":"discard"});
+    for (name, code, errors, results) in [
+        ("yaml", 2, json!([yaml]), json!([good])),
+        ("mixed", 3, json!([yaml, js]), json!([good])),
+        (
+            "badname",
+            0,
+            json!([]),
+            json!([good,{"check_id":"rule","path":"bad�.js","start":{"line":1}}]),
+        ),
+    ] {
+        f.tool(
+            "semgrep",
+            &json!({"results":results,"errors":errors}).to_string(),
+            code,
+        );
+        let run = f.init(name);
+        let report = omgs::sensors::read_report(&run).unwrap().unwrap();
+        assert_eq!(report.hits.len(), 1);
+        assert!(report.semgrep_partial());
+        assert!(read(&run.join("coverage-ledger.json"))["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["status"] == "blocked"
+                && u["id"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("inventory:sensor-partial:semgrep:")));
+        let mut fresh = report.clone();
+        fresh.hits.clear();
+        fresh.gaps.retain(|g| g.starts_with("semgrep:"));
+        assert!(matches!(
+            omgs::remediation::check_report(&[&report.hits[0]], &fresh, false),
+            omgs::remediation::Outcome::Unavailable(_)
+        ));
     }
 }

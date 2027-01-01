@@ -2330,9 +2330,10 @@ fn cmd_report(args: &[String]) -> Result<(), String> {
                 .transpose()?
                 .flatten();
             meta.sensors = sensors.as_ref().map(|rep| format!(
-                "{} run, {} hit(s), {} vendored; pattern matches only, never a clean bill of health",
+                "{} run, {} hit(s), {} vendored, {} gap(s){}; pattern matches only, never a clean bill of health",
                 if rep.tools_run.is_empty() { "no tools".into() } else { rep.tools_run.join(", ") },
-                rep.hits.len(), rep.hits.iter().filter(|h| h.vendored).count()
+                rep.hits.len(), rep.hits.iter().filter(|h| h.vendored).count(), rep.gaps.len(),
+                if rep.semgrep_partial() { ", partial Semgrep results" } else { "" }
             ));
             let evidence = omgs::adjudication::report_lines_view(run, &view)?;
             let evidence_md = omgs::adjudication::render_lines(&evidence, false);

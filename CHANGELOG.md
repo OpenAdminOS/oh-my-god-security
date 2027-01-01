@@ -2,12 +2,16 @@
 
 ## Unreleased
 
-- Preserve proof and replay verdicts when output readers close. Refuse tier 2
-  approval if the consent preview or prompt cannot be written.
-- Restore parseable JSON for cleanup and contract displays and mark each
-  captured line in proof, replay and live doctor diagnostics.
-- Explain when a host tool or its symlink target is outside the sandbox’s
-  readable folders in both doctor modes.
+- Keep Semgrep hits when strict mode reports only target parse warnings.
+  This includes YAML templates and mixed-language failures. Ambiguous identifiers
+  produce a counted gap without dropping other hits. Reports name affected files even when quoted source contains invalid bytes.
+  Changed file sets require fresh review. Partial Semgrep scans block verification
+  of Semgrep fixes only.
+
+- Support sandboxed Semgrep discovery on macOS with dedicated versioned CPython
+  installations and report missing runtime dependencies as coverage gaps.
+- Report OSV-Scanner exit 128 as a coverage gap when no packages were extracted.
+  Treat extraction errors as failures even on exit 128.
 - Classify remediation provider errors, record refusals as unfinished work and
   retry rate limits and outages once after three seconds if time and budget allow.
 - Recognize offline databases downloaded by current and older OSV-Scanner releases.
@@ -16,6 +20,12 @@
   or return malformed output. Removed duplicate storage migration hints.
 - Fixed `scope read` to preserve line breaks and tabs while still escaping
   unsafe terminal controls.
+- Preserve proof and replay verdicts when output readers close. Refuse tier 2
+  approval if the consent preview or prompt cannot be written.
+- Restore parseable JSON for cleanup and contract displays and mark each
+  captured line in proof, replay and live doctor diagnostics.
+- Explain when a host tool or its symlink target is outside the sandbox’s
+  readable folders in both doctor modes.
 - Fixed remediation exports without a patch to report the remediation status
   and point to the saved fix proposal.
 - Enforced target scope for `orchestrate --fix`. Repeat `--check-cmd` to verify

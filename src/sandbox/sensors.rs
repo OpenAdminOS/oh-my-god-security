@@ -69,6 +69,16 @@ pub(crate) fn run_scoped_sensor(
             .map_err(|_| "invalid Python package search path; sensor not run")?;
         req.env.push(format!("PYTHONPATH={path}"));
         req.env.push("PYTHONNOUSERSITE=1".into());
+        // Semgrep initializes TLS even offline. Use its own CA bundle without
+        // granting access to the system keychain.
+        #[cfg(target_os = "macos")]
+        if let Some(bundle) = sites
+            .iter()
+            .map(|s| Path::new(s).join("certifi/cacert.pem"))
+            .find(|p| p.is_file() && std::fs::canonicalize(p).is_ok_and(|path| path == *p))
+        {
+            req.env.push(format!("SSL_CERT_FILE={}", mxc_path(&bundle)));
+        }
         readonly.extend(python_grants);
     }
     readonly.extend(req.readonly.iter().cloned());
@@ -170,6 +180,10 @@ fn run_in_scratch(
     std::fs::write(&config_file, req.config).map_err(|_| "cannot write empty sensor config")?;
     readonly.push(config_file.clone());
     let mut args = vec![quote(&mxc_path(&executable))?];
+    let osv = req
+        .args
+        .iter()
+        .any(|arg| arg == "--offline-vulnerabilities");
     for arg in req.args {
         // These placeholders are owned by OMGS, never target input.
         let arg = match arg.as_str() {
@@ -285,6 +299,18 @@ fn run_in_scratch(
     {
         gaps.push("memory and task limits not applied: Linux cgroups required".into());
     }
+    // ErrNoPackagesFound can follow extraction failures. Search the entire
+    // bounded capture, regardless of line boundaries or a later success
+    // message. A deceptive filename can only make classification stricter.
+    if osv && run.exit_code == Some(128) {
+        let diagnostic = run.output.to_ascii_lowercase();
+        if diagnostic.contains("error running")
+            || diagnostic.contains("could not extract")
+            || diagnostic.contains(char::REPLACEMENT_CHARACTER)
+        {
+            return Err("package extraction failed; no dependencies checked".into());
+        }
+    }
     if run.output.lines().any(|line| {
         let lower = line.to_ascii_lowercase();
         lower.contains("\"level\":\"error\"")
@@ -304,6 +330,17 @@ fn run_in_scratch(
         .and_then(|(_, s)| s.rsplit_once(&end))
         .map(|(s, _)| s.to_owned())
         .ok_or("missing sensor output boundary")?;
+    // A Python startup failure can exit 1, which also denotes findings.
+    // Classify only an empty result and never retain the traceback.
+    #[cfg(target_os = "macos")]
+    if req.semgrep
+        && output.trim().is_empty()
+        && run.output.lines().any(|line| {
+            line.starts_with("ImportError:") || line.starts_with("ModuleNotFoundError:")
+        })
+    {
+        return Err("Python dependency unavailable inside MXC; use a self-contained CPython installation (such as uv-managed Python 3.13) with Semgrep and its dependencies in a dedicated venv; scan incomplete".into());
+    }
     let output = output
         .lines()
         .map(|line| {
@@ -574,8 +611,7 @@ fn inventory_input(
     Ok(())
 }
 
-// Never derive directory grants from a bin/Scripts name. Even the Python
-// discovery process starts with file grants only and runs inside pinned MXC.
+// A bin/Scripts name alone never establishes a directory grant.
 struct ScannerRuntime {
     roots: Vec<PathBuf>,
     python: Option<PythonRuntime>,
@@ -666,6 +702,42 @@ fn read_venv_config(prefix: &Path) -> Result<Vec<u8>, String> {
     Ok(config)
 }
 
+// macOS needs the standard library (and sometimes a framework dylib) before
+// Python can report its base. Only recognize dedicated, versioned installs.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn python_bootstrap(exe: &Path) -> Option<(&Path, &str)> {
+    let name = exe.file_name()?.to_str()?;
+    let minor = name.strip_prefix("python3.")?;
+    if minor.is_empty() || !minor.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let bin = exe.parent()?;
+    let base = bin.parent()?;
+    let version = name.strip_prefix("python")?;
+    let leaf = base.file_name()?.to_str()?;
+    let framework = leaf == version
+        && (base.ends_with(format!("Python.framework/Versions/{version}"))
+            || base.ends_with(format!("Python3.framework/Versions/{version}")));
+    if !exe.is_absolute()
+        || !bin.ends_with("bin")
+        || !(framework || leaf == name || leaf.starts_with(&format!("cpython-{version}.")))
+    {
+        return None;
+    }
+    let lib = base.join("lib").join(name);
+    // No aliases through lib, the version directory or either landmark.
+    for file in [
+        exe.to_owned(),
+        lib.join("os.py"),
+        lib.join("encodings/__init__.py"),
+    ] {
+        if !file.is_file() || std::fs::canonicalize(&file).ok()? != file {
+            return None;
+        }
+    }
+    Some((base, version))
+}
+
 fn python_runtime_grants(
     scope: &Scope,
     req: &SensorRequest<'_>,
@@ -673,8 +745,6 @@ fn python_runtime_grants(
 ) -> Result<Vec<PathBuf>, String> {
     // -I excludes inherited Python configuration and -S prevents site/.pth
     // execution during discovery. All reported paths still pass grant policy.
-    // Some non-system interpreters cannot bootstrap with file-only grants. They
-    // are deliberately refused rather than guessing a wider bootstrap prefix.
     const DISCOVER: &str = "import sys,os; os.environ['HOME']=sys.argv[1]; os.environ['USERPROFILE']=sys.argv[1]; os.environ['APPDATA']=sys.argv[2]; import sysconfig,site,json; print(json.dumps({'base':sys.base_prefix,'prefix':sys.prefix,'sites':[sysconfig.get_path(k) for k in ('purelib','platlib')]+[site.getusersitepackages()]}))";
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from)
@@ -685,11 +755,23 @@ fn python_runtime_grants(
     if let Some(prefix) = &python.venv {
         read_venv_config(prefix)?;
     }
-    let readonly = python.venv.iter().map(|p| p.join("pyvenv.cfg")).collect();
+    let interpreter = std::fs::canonicalize(&python.interpreter)
+        .map_err(|_| "scanner interpreter unavailable")?;
+    #[cfg(target_os = "macos")]
+    let bootstrap = python_bootstrap(&interpreter);
+    #[cfg(not(target_os = "macos"))]
+    let bootstrap: Option<(&Path, &str)> = None;
+    // run_scoped_sensor validates these grants before launching discovery.
+    let readonly = python
+        .venv
+        .iter()
+        .map(|p| p.join("pyvenv.cfg"))
+        .chain(bootstrap.map(|(base, _)| base.to_owned()))
+        .collect();
     let discovered = run_scoped_sensor(
         scope,
         SensorRequest {
-            executable: &python.interpreter,
+            executable: &interpreter,
             args: vec![
                 "-I".into(),
                 "-S".into(),
@@ -708,22 +790,24 @@ fn python_runtime_grants(
             config: "",
         },
     );
-    let (output, code, _) = discovered.map_err(|_| {
+    let failure = if cfg!(target_os = "macos") {
+        "Python runtime not proven: MXC introspection failed; use a dedicated versioned CPython or Python framework installation; sensor not run"
+    } else {
         "Python runtime not proven: file-only MXC introspection failed; sensor not run"
-    })?;
+    };
+    let (output, code, _) = discovered.map_err(|_| failure)?;
     if code != 0 {
-        return Err(
-            "Python runtime not proven: file-only MXC introspection failed; sensor not run".into(),
-        );
+        return Err(failure.into());
     }
     let data = crate::shape::strict_json(&output)
         .map_err(|_| "Python runtime not proven: invalid MXC introspection; sensor not run")?;
-    python_grants_from_discovery(&data, python.venv.as_deref())
+    python_grants_from_discovery(&data, python.venv.as_deref(), bootstrap)
 }
 
 fn python_grants_from_discovery(
     data: &serde_json::Value,
     venv: Option<&Path>,
+    bootstrap: Option<(&Path, &str)>,
 ) -> Result<Vec<PathBuf>, String> {
     let mut roots = Vec::new();
     for key in ["base", "prefix"] {
@@ -733,6 +817,12 @@ fn python_grants_from_discovery(
             .filter(|p| p.is_absolute() && p.is_dir())
             .ok_or("Python runtime not proven: invalid interpreter prefix; sensor not run")?;
         roots.push(std::fs::canonicalize(path).map_err(|_| "cannot resolve Python prefix")?);
+    }
+    if bootstrap.is_some_and(|(base, _)| base != roots[0]) {
+        return Err(
+            "Python runtime not proven: bootstrap and discovered base differ; sensor not run"
+                .into(),
+        );
     }
     let sites = data["sites"]
         .as_array()
@@ -747,23 +837,43 @@ fn python_grants_from_discovery(
         // from pyvenv.cfg to identify the venv's package directory.
         let config = read_venv_config(venv)?;
         let config = String::from_utf8_lossy(&config);
-        let version = config
-            .lines()
-            .find_map(|l| {
-                let (key, value) = l.split_once('=')?;
-                (key.trim() == "version").then_some(value.trim())
-            })
+        let mut version = None;
+        let mut info = None;
+        for (key, value) in config.lines().filter_map(|line| line.split_once('=')) {
+            let slot = match key.trim() {
+                "version" => &mut version,
+                "version_info" if bootstrap.is_some() => &mut info,
+                _ => continue,
+            };
+            let invalid = "Python runtime not proven: invalid venv version; sensor not run";
+            let parts: Vec<_> = value.trim().split('.').collect();
+            let numeric = match parts.as_slice() {
+                [major, minor, patch, "alpha" | "beta" | "candidate" | "final", serial]
+                    if key.trim() == "version_info" =>
+                {
+                    vec![*major, *minor, *patch, *serial]
+                }
+                _ => parts.clone(),
+            };
+            if parts.len() < 2
+                || !numeric
+                    .iter()
+                    .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                || slot.replace(format!("{}.{}", parts[0], parts[1])).is_some()
+            {
+                return Err(invalid.into());
+            }
+        }
+        let version = version
+            .or_else(|| info.clone())
             .ok_or("Python runtime not proven: missing venv version; sensor not run")?;
-        let parts: Vec<_> = version.split('.').collect();
-        if parts.len() < 2
-            || !parts
-                .iter()
-                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        if bootstrap.is_some_and(|(_, expected)| expected != version)
+            || info.is_some_and(|other| other != version)
         {
-            return Err("Python runtime not proven: invalid venv version; sensor not run".into());
+            return Err("Python runtime not proven: venv version mismatch; sensor not run".into());
         }
         roots.push(std::fs::canonicalize(venv).map_err(|_| "cannot resolve Python venv")?);
-        candidates.push(venv.join(format!("lib/python{}.{}/site-packages", parts[0], parts[1])));
+        candidates.push(venv.join(format!("lib/python{version}/site-packages")));
         candidates.push(venv.join("Lib/site-packages"));
     }
     // Do not grant a whole user installation or every package search path.
@@ -868,7 +978,7 @@ fn validate_sensor_grants(
         }
         // Refuse each shared root and its ancestors. Descendants are permitted
         // only when selected explicitly by the caller (rules/database) or
-        // established by Python discovery, never inferred from bin/Scripts.
+        // verified by Python discovery or a dedicated macOS bootstrap base.
         if shared.iter().any(|p| normalize(p).starts_with(&normalized)) {
             return Err(
                 "sensor runtime grant exposes a shared user-data prefix; sensor not run".into(),
@@ -929,6 +1039,74 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn bootstrap_requires_a_dedicated_versioned_install_without_aliases() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let temp = std::env::temp_dir().join(platform::random_nonce().unwrap());
+        fs::create_dir(&temp).unwrap();
+        let _cleanup = Scratch(temp.clone());
+        let root = fs::canonicalize(temp).unwrap();
+        for path in ["/", "/usr", "/usr/local", "/opt/homebrew", "/opt/local"] {
+            assert!(python_bootstrap(&Path::new(path).join("bin/python3.13")).is_none());
+        }
+        for layout in [
+            "python3.13",
+            "cpython-3.13.16-macos-aarch64-none",
+            "Python.framework/Versions/3.13",
+            "Python3.framework/Versions/3.13",
+            "shared",
+        ] {
+            let base = root.join(layout);
+            let exe = base.join("bin/python3.13");
+            let lib = base.join("lib/python3.13");
+            fs::create_dir_all(base.join("bin")).unwrap();
+            fs::write(&exe, "").unwrap();
+            assert!(python_bootstrap(&exe).is_none());
+            fs::create_dir_all(lib.join("encodings")).unwrap();
+            fs::write(lib.join("os.py"), "").unwrap();
+            assert!(python_bootstrap(&exe).is_none());
+            fs::write(lib.join("encodings/__init__.py"), "").unwrap();
+            if layout == "shared" {
+                assert!(python_bootstrap(&exe).is_none());
+                continue;
+            }
+            assert_eq!(python_bootstrap(&exe), Some((base.as_path(), "3.13")));
+            fs::rename(lib.join("os.py"), base.join("other")).unwrap();
+            symlink(base.join("other"), lib.join("os.py")).unwrap();
+            assert!(python_bootstrap(&exe).is_none());
+        }
+    }
+
+    #[test]
+    fn bootstrap_must_match_discovered_base_and_venv_version() {
+        let root = std::env::temp_dir().join(platform::random_nonce().unwrap());
+        let _cleanup = Scratch(root.clone());
+        let venv = root.join("venv");
+        let site = venv.join("lib/python3.13/site-packages");
+        std::fs::create_dir_all(site.join("semgrep")).unwrap();
+        let base = std::fs::canonicalize(&root).unwrap();
+        let data = serde_json::json!({"base":base, "prefix":base, "sites":[]});
+        let config = venv.join("pyvenv.cfg");
+        std::fs::write(&config, "version_info = 3.13.1").unwrap();
+        let grants = |path: &Path, version: &str| {
+            python_grants_from_discovery(&data, Some(&venv), Some((path, version)))
+        };
+        let roots = grants(&base, "3.13").unwrap();
+        assert_eq!(roots.len(), 3);
+        assert!(roots.contains(&base));
+        assert!(roots.contains(&std::fs::canonicalize(site).unwrap()));
+        assert!(grants(&venv, "3.13").is_err());
+        assert!(grants(&base, "3.12").is_err());
+        for suffix in ["", "\nversion = 3.13.16"] {
+            std::fs::write(&config, format!("version_info = 3.13.16.final.0{suffix}")).unwrap();
+            assert!(grants(&base, "3.13").is_ok());
+        }
+        std::fs::write(config, "version = 3.13.1\nversion_info = 3.12.1").unwrap();
+        assert!(grants(&base, "3.13").is_err());
+    }
+
     #[test]
     fn python_discovery_grants_only_reported_prefixes_and_tool_site() {
         let root = std::env::temp_dir().join(format!(
@@ -948,7 +1126,7 @@ mod tests {
         let discovery = serde_json::json!({
             "base": base, "prefix": base, "sites": [site, unrelated]
         });
-        let grants = python_grants_from_discovery(&discovery, Some(&venv)).unwrap();
+        let grants = python_grants_from_discovery(&discovery, Some(&venv), None).unwrap();
         assert_eq!(grants.len(), 3);
         for path in [&base, &venv, &site] {
             assert!(grants.contains(&std::fs::canonicalize(path).unwrap()));
@@ -966,7 +1144,7 @@ mod tests {
         let alias = root.join("config-alias");
         std::fs::rename(&config, &alias).unwrap();
         std::fs::hard_link(&alias, &config).unwrap();
-        assert!(python_grants_from_discovery(&discovery, Some(&venv)).is_err());
+        assert!(python_grants_from_discovery(&discovery, Some(&venv), None).is_err());
         for path in [
             home.join(".local"),
             home.join(".local/share"),
