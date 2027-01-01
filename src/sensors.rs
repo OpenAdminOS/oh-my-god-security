@@ -1,5 +1,6 @@
 mod registry;
 pub use registry::{Installation, Scanner, SCANNERS};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -38,8 +39,73 @@ pub struct PackageIdentity {
     pub ecosystem: String,
 }
 
+/// Live OSV inventory, keyed by source, ecosystem and package. An empty
+/// version records an unscannable occurrence even if another copy is pinned.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OsvInventory {
+    versions: BTreeMap<(String, String, String), BTreeSet<String>>,
+}
+
+impl OsvInventory {
+    fn key(file: &str, ecosystem: &str, name: &str) -> (String, String, String) {
+        (
+            file.into(),
+            ecosystem.into(),
+            Self::canonical_name(ecosystem, name).into_owned(),
+        )
+    }
+
+    fn canonical_name<'a>(ecosystem: &str, name: &'a str) -> std::borrow::Cow<'a, str> {
+        if ecosystem == "PyPI" {
+            // PEP 503 canonical project names.
+            let mut canonical = String::new();
+            for c in name.chars() {
+                if matches!(c, '-' | '_' | '.') {
+                    if !canonical.ends_with('-') {
+                        canonical.push('-');
+                    }
+                } else {
+                    canonical.push(c.to_ascii_lowercase());
+                }
+            }
+            canonical.into()
+        } else {
+            name.into()
+        }
+    }
+
+    pub fn record(&mut self, file: &str, ecosystem: &str, name: &str, version: &str) {
+        self.versions
+            .entry(Self::key(file, ecosystem, name))
+            .or_default()
+            .insert(if version.trim().is_empty() {
+                String::new()
+            } else {
+                version.into()
+            });
+    }
+
+    pub(crate) fn versions(
+        &self,
+        file: &str,
+        package: &PackageIdentity,
+    ) -> Option<&BTreeSet<String>> {
+        self.versions
+            .get(&Self::key(file, &package.ecosystem, &package.name))
+    }
+
+    pub(crate) fn same_package(a: &PackageIdentity, b: &PackageIdentity) -> bool {
+        a.ecosystem == b.ecosystem
+            && Self::canonical_name(&a.ecosystem, &a.name)
+                == Self::canonical_name(&b.ecosystem, &b.name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SensorsReport {
+    /// Positive package evidence from a live verification scan only.
+    #[serde(skip)]
+    pub osv_extracted: OsvInventory,
     pub tools_run: Vec<String>,
     pub tools_unavailable: Vec<String>,
     pub hits: Vec<SensorHit>,
@@ -106,7 +172,16 @@ pub fn deduplicate_hits(hits: &mut Vec<SensorHit>) {
 /// target code. Raw scanner output can contain matched secret values, so only
 /// rule, file, line and opaque occurrence identities are retained; the raw report is deleted.
 pub fn run_sensors(scope: &crate::policy::Scope, artifacts: &Path) -> SensorsReport {
+    scan_with_inventory(scope, artifacts, false)
+}
+
+pub(crate) fn scan_with_inventory(
+    scope: &crate::policy::Scope,
+    artifacts: &Path,
+    osv_inventory: bool,
+) -> SensorsReport {
     let mut report = SensorsReport {
+        osv_extracted: Default::default(),
         tools_run: Vec::new(),
         tools_unavailable: Vec::new(),
         hits: Vec::new(),
@@ -125,7 +200,14 @@ pub fn run_sensors(scope: &crate::policy::Scope, artifacts: &Path) -> SensorsRep
         return report;
     };
     for scanner in SCANNERS {
-        run_offline(scanner, scope, artifacts, &mut report, &mut identities);
+        run_offline(
+            scanner,
+            scope,
+            artifacts,
+            &mut report,
+            &mut identities,
+            osv_inventory,
+        );
     }
     deduplicate_hits(&mut report.hits);
     report
@@ -395,20 +477,68 @@ fn trufflehog_hits_with_identity(
     Ok(hits)
 }
 
+#[cfg(test)]
 fn osv_hits(output: &str, target: &(impl HitTarget + ?Sized)) -> Result<Vec<SensorHit>, ()> {
+    parse_osv(output, target, None, &mut 0)
+}
+
+fn parse_osv(
+    output: &str,
+    target: &(impl HitTarget + ?Sized),
+    mut extracted: Option<&mut OsvInventory>,
+    dropped: &mut usize,
+) -> Result<Vec<SensorHit>, ()> {
     let v = crate::shape::strict_json(output).map_err(|_| ())?;
     let mut hits = Vec::new();
     for source in array(field(&v, "results")?)? {
         let file = text(field(field(source, "source")?, "path")?)?;
+        if file.contains(char::REPLACEMENT_CHARACTER) {
+            *dropped += 1;
+            continue;
+        }
         for package in array(field(source, "packages")?)? {
             let info = field(package, "package")?;
+            let fields =
+                ["name", "version", "ecosystem"].map(|k| info[k].as_str().unwrap_or_default());
+            if fields
+                .iter()
+                .any(|v| v.contains(char::REPLACEMENT_CHARACTER))
+            {
+                *dropped += 1;
+                continue;
+            }
+            // --all-packages also emits local/unscannable records without a
+            // version. They cannot establish successful extraction.
+            let inventory_only = extracted.is_some() && package.get("vulnerabilities").is_none();
+            let [name, version, ecosystem] = fields.map(crate::platform::escape_controls);
+            if let Some(inventory) = extracted.as_deref_mut() {
+                let path = Path::new(file);
+                if crate::paths::safe_relative(path) {
+                    inventory.record(
+                        &crate::platform::escape_controls(&crate::paths::display(path)),
+                        &ecosystem,
+                        &name,
+                        &version,
+                    );
+                }
+            }
+            if inventory_only {
+                continue;
+            }
+            if fields.iter().any(|v| v.trim().is_empty()) {
+                return Err(());
+            }
             let identity = PackageIdentity {
-                name: crate::platform::escape_controls(text(field(info, "name")?)?),
-                version: crate::platform::escape_controls(text(field(info, "version")?)?),
-                ecosystem: crate::platform::escape_controls(text(field(info, "ecosystem")?)?),
+                name,
+                version,
+                ecosystem,
             };
             for vulnerability in array(field(package, "vulnerabilities")?)? {
                 let rule = text(field(vulnerability, "id")?)?;
+                if rule.contains(char::REPLACEMENT_CHARACTER) {
+                    *dropped += 1;
+                    continue;
+                }
                 let mut hit = metadata_hit("osv-scanner", rule, file, None, target)?;
                 hit.package = Some(identity.clone());
                 hit.fingerprint = hit_fingerprint(&hit);
@@ -463,9 +593,13 @@ fn sensor_limits() -> crate::supervise::Limits {
 
 pub(crate) const SEMGREP_MAX_TARGET_BYTES: usize = 1_000_000;
 
+const PARTIAL_OSV: &str = "osv-scanner: partial dependency coverage";
 const PARTIAL_SEMGREP: &str = "semgrep: partial results";
 
 impl SensorsReport {
+    pub fn osv_partial(&self) -> bool {
+        self.gaps.iter().any(|gap| gap.starts_with(PARTIAL_OSV))
+    }
     pub fn semgrep_partial(&self) -> bool {
         self.gaps.iter().any(|gap| gap.starts_with(PARTIAL_SEMGREP))
     }
@@ -603,6 +737,7 @@ fn run_offline(
     artifacts: &Path,
     report: &mut SensorsReport,
     identities: &mut OccurrenceCoordinator,
+    osv_inventory: bool,
 ) {
     let tool = scanner.name();
     let executable = match scanner.resolve() {
@@ -616,7 +751,7 @@ fn run_offline(
     };
     let mut readonly = Vec::new();
     let mut env = Vec::new();
-    let args: Vec<String> = match tool {
+    let mut args: Vec<String> = match tool {
         "osv-scanner" => {
             let Some(db) = osv_database() else {
                 report
@@ -702,6 +837,10 @@ fn run_offline(
         .map(str::to_string)
         .to_vec(),
     };
+    // Avoid expanding normal audit output against the bounded capture.
+    if tool == "osv-scanner" && osv_inventory {
+        args.insert(2, "--all-packages".into());
+    }
     let result = crate::sandbox::run_scoped_sensor(
         target,
         crate::sandbox::SensorRequest {
@@ -749,12 +888,17 @@ fn run_offline(
     if partial.is_none() && !scanner_has_results(tool, code, report, version_hint) {
         return;
     }
-    let hits = if tool != "semgrep" && output.contains('\u{fffd}') {
+    let hits = if !matches!(tool, "semgrep" | "osv-scanner") && output.contains('\u{fffd}') {
         Err(())
     } else {
         match tool {
             "trufflehog" => trufflehog_hits_with_identity(&output, target, identities),
-            "osv-scanner" => osv_hits(&output, target),
+            "osv-scanner" => parse_osv(
+                &output,
+                target,
+                osv_inventory.then_some(&mut report.osv_extracted),
+                &mut dropped,
+            ),
             "semgrep" | "gitleaks" => {
                 simple_hits_with_identity(tool, &output, target, identities, &mut dropped)
             }
@@ -790,7 +934,14 @@ fn run_offline(
         Ok(hits) => {
             report.tools_run.push(tool.into());
             if dropped > 0 {
-                report.gaps.push(format!("{PARTIAL_SEMGREP}; {dropped} entry/entries omitted due to ambiguous identifiers"));
+                let prefix = if tool == "osv-scanner" {
+                    PARTIAL_OSV
+                } else {
+                    PARTIAL_SEMGREP
+                };
+                report.gaps.push(format!(
+                    "{prefix}; {dropped} entry/entries omitted due to ambiguous identifiers"
+                ));
             }
             if let Some(files) = partial.filter(|f| !f.is_empty()) {
                 report.gaps.push(semgrep_gap(&files));
@@ -873,11 +1024,18 @@ fn trufflehog_hits(output: &str, target: &Path) -> Result<Vec<SensorHit>, ()> {
 /// another hit from the same tool. Excluded classes retain their group review.
 pub fn seed_units(report: &SensorsReport, ledger: &mut crate::ledger::Ledger) {
     for (i, gap) in report.gaps.iter().enumerate().filter(|(_, gap)| {
-        gap.contains("input entries/subtrees skipped") || gap.starts_with(PARTIAL_SEMGREP)
+        gap.contains("input entries/subtrees skipped")
+            || gap.starts_with(PARTIAL_SEMGREP)
+            || gap.starts_with(PARTIAL_OSV)
     }) {
-        let id = if gap.starts_with(PARTIAL_SEMGREP) {
+        let id = if gap.starts_with(PARTIAL_SEMGREP) || gap.starts_with(PARTIAL_OSV) {
+            let tool = if gap.starts_with(PARTIAL_OSV) {
+                "osv-scanner"
+            } else {
+                "semgrep"
+            };
             format!(
-                "inventory:sensor-partial:semgrep:{}",
+                "inventory:sensor-partial:{tool}:{}",
                 crate::sha256::digest(gap.as_bytes())
             )
         } else {
@@ -888,7 +1046,9 @@ pub fn seed_units(report: &SensorsReport, ledger: &mut crate::ledger::Ledger) {
             unit.note = Some(gap.clone());
             unit.extra.insert(
                 "inventory_gap_reason".into(),
-                if gap.starts_with(PARTIAL_SEMGREP) {
+                if gap.starts_with(PARTIAL_OSV) {
+                    serde_json::json!("OSV dependency coverage incomplete; review dependency inputs")
+                } else if gap.starts_with(PARTIAL_SEMGREP) {
                     serde_json::json!("Semgrep parse coverage incomplete; review unparsed input")
                 } else {
                     serde_json::json!("sensor input skipped; reconcile retained path/reason manifest in sensors.json")
@@ -1141,6 +1301,7 @@ mod offline_tests {
         let gap = semgrep_gap(&files);
         assert!(gap.contains("1 omitted") && !gap.contains('\n') && gap.len() < 500);
         let mut report = SensorsReport {
+            osv_extracted: Default::default(),
             tools_run: vec![],
             tools_unavailable: vec![],
             hits: vec![],
@@ -1164,6 +1325,7 @@ mod offline_tests {
     #[test]
     fn only_osv_exit_128_records_a_run_without_dependency_coverage() {
         let mut report = SensorsReport {
+            osv_extracted: Default::default(),
             tools_run: vec![],
             tools_unavailable: vec![],
             hits: vec![],
@@ -1271,6 +1433,7 @@ mod offline_tests {
             let mut ledger = crate::ledger::Ledger::default();
             seed_units(
                 &SensorsReport {
+                    osv_extracted: Default::default(),
                     tools_run: vec![],
                     tools_unavailable: vec![],
                     hits,
@@ -1393,6 +1556,7 @@ mod offline_tests {
                         );
                         if tool == "semgrep" {
                             let mut report = SensorsReport {
+                                osv_extracted: Default::default(),
                                 tools_run: vec![],
                                 tools_unavailable: vec![],
                                 hits: vec![],
@@ -1463,6 +1627,7 @@ mod offline_tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].fingerprint, fingerprint);
         let report = SensorsReport {
+            osv_extracted: Default::default(),
             tools_run: vec![],
             tools_unavailable: vec![],
             hits,
@@ -1529,6 +1694,49 @@ mod offline_tests {
         assert!(trufflehog_hits(r#"{"DetectorName":"x","DetectorName":"y"}"#, target).is_err());
     }
     #[test]
+    fn osv_ambiguous_metadata_only_drops_affected_entries() {
+        let valid = json!({"source":{"path":"Cargo.lock"},"packages":[{"package":{"name":"a","version":"1","ecosystem":"crates.io"},"vulnerabilities":[{"id":"OSV-1","details":"�"}]}]});
+        for pointer in [
+            "/source/path",
+            "/packages/0/package/name",
+            "/packages/0/package/version",
+            "/packages/0/package/ecosystem",
+            "/packages/0/vulnerabilities/0/id",
+        ] {
+            let mut bad = valid.clone();
+            *bad.pointer_mut(pointer).unwrap() = json!("bad�");
+            let mut dropped = 0;
+            let hits = parse_osv(
+                &json!({"results":[bad,valid]}).to_string(),
+                Path::new("."),
+                None,
+                &mut dropped,
+            )
+            .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(dropped, 1);
+        }
+    }
+
+    #[test]
+    fn osv_inventory_keeps_unversioned_entries() {
+        let mut extracted = OsvInventory::default();
+        let doc = json!({"results":[{"source":{"path":"yarn.lock"},"packages":[{"package":{"name":"local","ecosystem":"npm"}}]},{"source":{"path":"package-lock.json"},"packages":[{"package":{"name":"ok","version":"1","ecosystem":"npm"}}]}]});
+        assert!(parse_osv(
+            &doc.to_string(),
+            Path::new("."),
+            Some(&mut extracted),
+            &mut 0
+        )
+        .unwrap()
+        .is_empty());
+        let mut expected = OsvInventory::default();
+        expected.record("package-lock.json", "npm", "ok", "1");
+        expected.record("yarn.lock", "npm", "local", "");
+        assert_eq!(extracted, expected);
+    }
+
+    #[test]
     fn osv_required_fields_and_shapes_fail_closed() {
         let target = Path::new("/target");
         let valid = json!({"results":[{"source":{"path":"Cargo.lock"},"packages":[{"package":{"name":"a","version":"1","ecosystem":"crates.io"},"vulnerabilities":[{"id":"OSV-1"}]}]}]});
@@ -1583,6 +1791,7 @@ mod offline_tests {
         )
         .unwrap();
         let report = SensorsReport {
+            osv_extracted: Default::default(),
             tools_run: vec![],
             tools_unavailable: vec![],
             hits: vec![hit],
@@ -1620,6 +1829,7 @@ mod offline_tests {
         let semgrep = json!({"results":[{"check_id":"<script>\r\n# heading","path":file,"start":{"line":1}}]});
         let gitleaks = json!([{"RuleID":"fixture","File":file,"StartLine":1}]);
         let mut report = SensorsReport {
+            osv_extracted: Default::default(),
             tools_run: vec![],
             tools_unavailable: vec![],
             hits: vec![],
