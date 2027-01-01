@@ -342,8 +342,7 @@ fn main() -> ExitCode {
 }
 
 fn cmd_providers(args: &[String]) -> Result<(), String> {
-    omgs::providers::diagnostics(has(args, "--json"), false);
-    Ok(())
+    omgs::providers::diagnostics(has(args, "--json"), false)
 }
 
 fn cmd_orchestrate(args: &[String]) -> Result<(), String> {
@@ -1490,8 +1489,13 @@ fn doctor_tool_warning(name: &str, path: &Path, roots: &[PathBuf], os: &str) -> 
         "windows" => "a supported toolchain directory under Program Files on the sandbox PATH",
         _ => "a system installation in /usr/bin or /usr/local/bin",
     };
+    let cargo_hint = if name == "cargo" && os != "windows" {
+        " or ~/.cargo/bin"
+    } else {
+        ""
+    };
     Some(format!(
-        "{name} on host PATH but may be missing from the sandbox PATH or outside the granted folders: {blocked}. Use {hint}."
+        "{name} on host PATH but may be missing from the sandbox PATH or outside the granted folders: {blocked}. Use {hint}{cargo_hint}."
     ))
 }
 
@@ -1618,7 +1622,7 @@ fn cmd_doctor_inner(args: &[String], remaining: &mut Vec<String>) -> Result<(), 
         std::env::consts::ARCH
     ));
     omgs::out::line(&format!("data directory: {}", data_dir().display()));
-    omgs::providers::diagnostics(false, true);
+    omgs::providers::diagnostics(false, true)?;
     if os == "windows" {
         omgs::out::line(&format!("note: {}", omgs::sandbox::windows_build_report()));
     }
@@ -4770,6 +4774,11 @@ mod cli_tests {
         assert!(warning(&bin.join("node")).is_none());
         let message = warning(&outside.join("node")).unwrap();
         assert!(message.contains("bin-other") && message.contains("/opt/homebrew/bin"));
+        assert!(!message.contains("~/.cargo/bin"));
+        for os in ["linux", "macos"] {
+            let cargo = super::doctor_tool_warning("cargo", &outside.join("node"), &roots, os);
+            assert!(cargo.unwrap().contains("~/.cargo/bin"));
+        }
         for (dir, target) in [(&bin, &outside), (&outside, &bin), (&bin, &bin)] {
             let link = dir.join("link");
             std::os::unix::fs::symlink(target.join("node"), &link).unwrap();

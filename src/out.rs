@@ -26,7 +26,11 @@ fn write_stdout(lines: impl IntoIterator<Item = String>) -> Result<(), String> {
 }
 
 pub fn err(text: &str) {
-    eprintln!("{}", crate::platform::escape_controls(text));
+    let _ = writeln!(
+        io::stderr().lock(),
+        "{}",
+        crate::platform::escape_controls(text)
+    );
 }
 
 /// Approval previews must be written before asking for a decision.
