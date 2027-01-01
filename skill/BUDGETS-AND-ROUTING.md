@@ -40,11 +40,12 @@ call/time allowance, output contract, and a stop condition. Count retries, criti
 and repeated runs against the same run budget. The agent accounts for reasoning calls; the CLI
 enforces its deterministic limits. Do not hide model calls behind CLI commands.
 
-Use focused text reads and shared maps instead of repeatedly loading the whole repository. Prefer
-one decisive test to more speculation. Stop when a boundary is decided, evidence cannot be obtained
-safely, or the next call would exceed budget. Record exhausted units and unfinished candidates as
-unexamined or blocked. Never silently reset or expand a budget, or claim an unreviewed area is
-clean. Fix runs inherit the original persona and only the remaining combined call/proof allowance,
+Use focused text reads and shared maps instead of repeatedly loading the whole repository.
+Prefer one decisive test to more speculation. Stop when a boundary is decided, evidence cannot
+be obtained safely, or the next call would exceed budget. Mark exhausted ledger units deferred
+or blocked with a reason. Keep unfinished candidates pending. Never silently reset or expand a
+budget, or claim an unreviewed area is clean. Fix runs inherit the original persona and only the
+remaining combined call/proof allowance,
 as specified in [agents/green-fixer.md](agents/green-fixer.md); pause spending in the original run
 until that reservation is reconciled.
 

@@ -236,6 +236,16 @@ pub fn set_status(
 }
 
 impl Unit {
+    pub(crate) fn blocked_reason(&self) -> Option<String> {
+        let reason = self.note.as_deref()?;
+        let label = self
+            .description
+            .as_ref()
+            .map(|d| format!(" ({d})"))
+            .unwrap_or_default();
+        Some(format!("blocked unit {}{label}: {reason}", self.id))
+    }
+
     pub fn coverage_label(&self) -> String {
         let mut line = format!("{}: {}", self.status, self.id);
         if let Some(count) = self.extra.get("excluded_count") {

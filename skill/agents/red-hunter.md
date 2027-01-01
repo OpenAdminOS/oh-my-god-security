@@ -38,7 +38,9 @@ this shape: {"hunter": string, "units":
 [{"unit_id": string, "disposition": "candidate"|"covered"|"blocked"|"deferred"|"out_of_scope",
 "evidence": [string], "note": string}]}. Every assigned unit needs a disposition. Covered requires a
 traced effective control and evidence; blocked and deferred name the exact missing fact or budget
-limit. Stop on a complete candidate, decisive control, precise blocker or exhausted budget.
+limit in `note`. A missing source fact needs only that reason. Include `attempt_ref` or
+`blocker_ref` when applicable. Blocked work still prevents completion.
+Stop on a complete candidate, decisive control, precise blocker or exhausted budget.
 
 ## Write defensive records
 
@@ -69,7 +71,7 @@ total count and first
 interpreted policy, executable content or build logic you encounter. Hunt relevant logic and record
 `covered` with evidence, or record `out_of_scope` with the exact note `reviewed, not security
 relevant: <reason>`. Explain what you sampled and why the group is not relevant; a filename, size or
-classifier label alone is not a reason. Blocked and deferred units remain gaps. Never treat the
+classifier label alone is not a reason. Blocked and deferred units fail the critic. Never treat the
 displayed first 20 paths as the entire population.
 
 ## Exact commands

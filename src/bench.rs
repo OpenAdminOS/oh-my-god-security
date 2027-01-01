@@ -649,7 +649,7 @@ fn evidence_errors(dir: &Path, r: &Value, manifest: &Value) -> Result<Evidence> 
         // Validate every observation before inspecting exports, including empty ones.
         let review = match &source {
             Ok((view, _)) => ObservationReview {
-                state: view.state.clone(),
+                state: view.evidence_warning(),
                 needs_validation: view.needs_validation,
                 decisions: view
                     .findings

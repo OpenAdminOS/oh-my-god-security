@@ -107,7 +107,8 @@ unsandboxed execution.
 
 Give hunters the map and assigned units, not speculative findings from other hunters. Reconcile new
 surfaces back into the ledger under the remaining budget. Finish by listing unexamined boundaries
-and external controls that could not be checked. Never compute a coverage percentage or security
+and external controls that could not be checked. Track unfinished work in ledger units even
+when listed in `unexamined`. Never compute a coverage percentage or security
 score.
 
 Framework background: [Next.js route
@@ -174,11 +175,11 @@ An existing root must identify the same filesystem object as the recorded target
 unavailable targets and invalid mapping must be repaired before migration; rejection writes nothing.
 CLI transitions and the critic verify this binding before resolving scope paths.
 
-Partial examination is recorded with `partial: true` and `residual_units` naming 1 to 256 separate
-units for every unexamined remainder before marking the examined unit covered. A candidate does
-not close its residuals. Missing, self, duplicate or cyclic references fail validation. Planned
-residuals still fail the critic; blocked/deferred residuals remain disclosed gaps. Never replace a
-partial note with a claim that the whole source was examined.
+Partial examination is recorded with `partial: true` and `residual_units` naming 1 to 256
+separate units for every unexamined remainder before marking the examined unit covered. A
+candidate does not close its residuals. Missing, self, duplicate or cyclic references fail
+validation. Planned, blocked and deferred residuals all fail the critic. Never replace a partial
+note with a claim that the whole source was examined.
 
 Binary assets have an `assets:excluded` review unit with a count and at most 20 sorted paths.
 Scripts under public directories remain code. Exclusion requires examination or the same explicit

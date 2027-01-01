@@ -297,6 +297,11 @@ fn offline_tools_feed_redacted_artifacts_reports_and_critic() {
             omgs::attempts::append(&run, serde_json::from_value(event).unwrap()).unwrap();
         }
     }
+    let source = read(&run.join("run-metadata.json"))["source_ref"].clone();
+    write_private_fixture(
+        run.join("evaluation.json"),
+        json!({"evaluator":"evaluator","attempt":"evaluator","source_ref":source,"decisions":[],"gaps":[]}).to_string(),
+    ).unwrap();
     // Preserve all broad parent classes when closing the inventory fixture.
     let mapped_classes: std::collections::BTreeSet<_> = units
         .iter()
@@ -920,7 +925,10 @@ fn hostile_filenames_are_escaped_in_artifacts_ledger_cli_and_reports() {
         String::from_utf8_lossy(&out.stderr)
     );
     let markdown = std::fs::read_to_string(run.join("REPORT.md")).unwrap();
-    let section = markdown.split("## Sensor hits and gaps").nth(1).unwrap();
+    let section = markdown
+        .split("## Sensor hits and input manifest")
+        .nth(1)
+        .unwrap();
     assert!(!section.contains(['\r', '\x1b']));
     assert!(section
         .lines()

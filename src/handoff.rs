@@ -11,6 +11,8 @@ pub const RULES: &str = "Fix only the listed confirmed items and approved paths,
 #[derive(Serialize)]
 pub struct Handoff {
     pub review_state: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub disclosed_limits: Vec<String>,
     pub schema: &'static str,
     pub trust: Trust,
     pub reading: &'static str,
@@ -291,26 +293,18 @@ pub fn build_view(
         return Err("finding not found in actionable records (use C1, V1 or a fingerprint)".into());
     }
     let review_state = if view.complete() {
-        "complete"
+        view.meta.complete_label()
     } else {
         "incomplete"
     };
-    let mut open_work = Vec::new();
-    if !view.complete() {
-        let mut seen = std::collections::BTreeSet::new();
-        open_work = view
-            .meta
-            .coverage
-            .iter()
-            // Candidate gaps already appear in the critic's review reasons.
-            .filter(|u| matches!(u.status.as_str(), "blocked" | "deferred"))
-            .map(crate::ledger::Unit::coverage_line)
-            .chain(view.reasons.iter().cloned())
-            .filter(|line| seen.insert(line.clone()))
-            .collect();
-    }
+    let open_work = if view.complete() {
+        Vec::new()
+    } else {
+        view.open_items()
+    };
     Ok(Handoff {
         review_state: review_state.into(),
+        disclosed_limits: view.meta.disclosed_limits.clone(),
         budget: view.budget.clone(),
         open_work,
         schema: "omgs-handoff/1",
@@ -425,11 +419,24 @@ pub fn markdown(h: &Handoff) -> String {
     markdown_at(h, "")
 }
 
+pub(crate) fn markdown_limits(limits: &[String]) -> String {
+    if limits.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("## Disclosed limits\n\n");
+    for limit in limits {
+        out.push_str(&format!("- {}\n", markdown_inline(limit)));
+    }
+    out.push('\n');
+    out
+}
+
 pub fn markdown_at(h: &Handoff, artifact_base: &str) -> String {
     let mut out = format!(
         "# How to read verdicts and proof tiers\n\nReview state: {}\n\n**Trust boundary:** {}\n\n{}\n\n## Green-fixer rules\n\n{}\n\n",
         markdown_inline(&h.review_state), h.trust.record_strings, h.reading, h.green_fixer_rules
     );
+    out.push_str(&markdown_limits(&h.disclosed_limits));
     if let Some(budget) = &h.budget {
         out.push_str(&markdown_data("Budget", budget));
     }

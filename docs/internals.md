@@ -779,6 +779,29 @@ gaps, blockers, architecture omissions and sensor limits. See the
 A proof tier measures behavior, not confirmation; pending records can have proven behavior while
 intent remains unresolved. Zero sensor hits never establish safety. Gitleaks includes an Azure
 Functions URL-key rule; unknown formats can still be missed and no live credential is tested.
+
+### Completion and evidence limits
+
+The critic lists evaluator `gaps`, architecture `unexamined` and optional scanner limits in
+`disclosed_limits` on the handoff. Unavailable tools with a recorded reason count once.
+Skipped input manifests belong to their inventory unit. Partial Semgrep results and partial
+dependency coverage with seeded units require review. Close each unit with evidence or an
+explicit scope disposition. Failed scans, malformed scanner output and oversized scan results
+without ledger units are disclosed and do not fail either critic mode.
+
+Every finalized record needs a current independent verdict. Empty reviews still require
+completed verifier and evaluator attempts. They can omit `evaluation.json`. Supplied evaluations
+and attempt or blocker references must be valid. A blocked unit needs a reason.
+Pending validation, deferred work, unresolved leads and contract failures remain unfinished.
+
+A finished review can have `run_status: complete` and `review_complete: true` while its
+`review_state` says `complete with disclosed limits`. Neither flag authorizes merging.
+The default critic exits 0 for this state. The additional check under `--require-no-limits`
+fails only on evaluator gaps and architecture omissions.
+Gate policy and registered tests are independent of this status. Gate advisories retain each
+limit. SARIF execution success and benchmark evidence checks still require no evaluator or
+architecture limits. Optional scanner limits remain warnings.
+
 ## Routing without configuration
 
 Without `models.json`, `route` returns `host-default` and keeps the host's current

@@ -350,7 +350,7 @@ pub fn summarize_locked(run: &BatchRun, index_dir: &Path) -> Result<RunSummary, 
     s.needs_validation = view.needs_validation;
     s.rejected = view.rejected;
     s.state = if view.complete() {
-        "complete"
+        view.meta.complete_label()
     } else if s.state == "failed" {
         "failed"
     } else {
