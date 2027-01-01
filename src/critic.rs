@@ -63,6 +63,9 @@ pub struct SourcedCandidate {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CriticReport {
     pub gaps: Vec<String>,
+    pub disclosed_limits: Vec<String>,
+    /// Evaluator and architecture disclosures subject to --require-no-limits.
+    pub strict_limit_count: usize,
     pub units: usize,
     pub candidates: usize,
     pub findings: usize,
@@ -75,16 +78,20 @@ impl CriticReport {
 
     /// One line summary, for example "pass (4 units, 6 candidates, 3 findings)".
     pub fn summary(&self) -> String {
+        self.summary_for(self.gaps.len(), self.disclosed_limits.len())
+    }
+
+    pub(crate) fn summary_for(&self, gaps: usize, limits: usize) -> String {
+        let noun = if limits == 1 { "limit" } else { "limits" };
+        let outcome = match (gaps, limits) {
+            (0, 0) => "pass".to_owned(),
+            (0, _) => format!("passed with {limits} disclosed {noun}"),
+            (_, 0) => format!("{gaps} gap(s)"),
+            _ => format!("{gaps} gap(s), {limits} disclosed {noun}"),
+        };
         format!(
-            "{} (inspected: {} units, {} candidates, {} findings)",
-            if self.passed() {
-                "pass".to_string()
-            } else {
-                format!("{} gap(s)", self.gaps.len())
-            },
-            self.units,
-            self.candidates,
-            self.findings
+            "{outcome} (inspected: {} units, {} candidates, {} findings)",
+            self.units, self.candidates, self.findings
         )
     }
 }
@@ -279,6 +286,8 @@ pub fn critique(
     }
     CriticReport {
         gaps,
+        disclosed_limits: vec![],
+        strict_limit_count: 0,
         units: ledger.units.len(),
         candidates: candidates.len(),
         findings: findings.findings.len(),
@@ -310,6 +319,7 @@ fn published_report(view: crate::review::View) -> Result<CriticReport, String> {
             .cloned()
             .unwrap_or_else(|| "coverage-ledger.json missing".into())
     })?;
+    report.disclosed_limits = view.meta.disclosed_limits;
     for reason in view.meta.review_limits {
         if !report.gaps.contains(&reason) {
             report.gaps.push(reason);
@@ -413,6 +423,38 @@ fn critique_dir_inner(
         );
     }
     let mut report = critique(&ledger, names.len(), &candidates, findings);
+    // audit init retains descriptions, while ledger notes can change on review.
+    // Match only the fixed prefixes, never the sampled paths in the suffix.
+    if let Some(inventory) = meta.get("inventory_gaps") {
+        let entries = inventory
+            .as_array()
+            .ok_or("inventory_gaps must be an array")?;
+        let ids: BTreeSet<_> = ledger.units.iter().map(|u| u.id.as_str()).collect();
+        for entry in entries {
+            let description = entry.as_str().unwrap_or_default();
+            let Some((_, id)) = [
+                ("outside target scope;", "inventory:scope"),
+                ("depth limit of ", "inventory:depth"),
+                ("symlinks or reparse points skipped;", "inventory:symlink"),
+                ("directory or entry read failed;", "inventory:read"),
+                ("inventory size limit of ", "inventory:limit"),
+            ]
+            .into_iter()
+            .find(|(prefix, _)| description.starts_with(prefix)) else {
+                report
+                    .gaps
+                    .push("unrecognized inventory_gaps entry in run metadata".into());
+                continue;
+            };
+            if !ids.contains(id) {
+                report.gaps.push(format!(
+                    "inventory omission has no matching ledger unit '{id}'"
+                ));
+            }
+        }
+    }
+    // Validate the stored ledger before enriching legacy descriptions for display.
+    crate::dependencies::recover_labels(&mut ledger.units, sensors);
     report
         .gaps
         .extend(crate::attempts::ledger_gaps(dir, &ledger)?);
@@ -425,14 +467,10 @@ fn critique_dir_inner(
             report.gaps.push(format!("{role} completion not recorded"));
         }
     }
-    let sensors = match sensors {
-        Some(report) => Some(report.clone()),
-        None => crate::sensors::read_report(dir)?,
-    };
     if let Some(sensors) = sensors {
         report
             .gaps
-            .extend(crate::sensors::reconcile(&sensors, &ledger));
+            .extend(crate::sensors::reconcile(sensors, &ledger));
     }
     if let Some(evaluation) = crate::adjudication::load(dir)? {
         for decision in &evaluation.decisions {
@@ -480,5 +518,25 @@ mod replacement_tests {
         assert!(error.contains("candidates-1.json"), "{error}");
         assert!(error.contains("run artifact"), "{error}");
         std::fs::remove_dir_all(run).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disclosures_never_mask_structured_failures() {
+        let mut report = CriticReport {
+            disclosed_limits: vec!["blocker stopped".into(), "still planned".into()],
+            ..Default::default()
+        };
+        assert!(report.passed());
+        assert!(report
+            .summary()
+            .starts_with("passed with 2 disclosed limits"));
+        report.gaps.push("missing verdict".into());
+        assert!(!report.passed());
+        assert!(report.summary().starts_with("1 gap(s), 2 disclosed limits"));
     }
 }

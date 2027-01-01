@@ -748,7 +748,7 @@ fn empty_observations_reconcile_shared_lifecycle_stages_coverage_and_evaluation(
         let view = omgs::review::View::load(&run).unwrap();
         assert_eq!(
             view.complete(),
-            state == "complete",
+            matches!(state, "complete" | "evaluator_gap"),
             "{state}: {:?}",
             view.state
         );
@@ -762,7 +762,7 @@ fn empty_observations_reconcile_shared_lifecycle_stages_coverage_and_evaluation(
             .unwrap();
         assert_eq!(
             context["status"],
-            if view.complete() {
+            if state == "complete" {
                 "complete"
             } else {
                 "incomplete"
@@ -774,7 +774,7 @@ fn empty_observations_reconcile_shared_lifecycle_stages_coverage_and_evaluation(
                 .unwrap()
                 .iter()
                 .any(|o| o["snapshot_id"] == "fixed"),
-            !view.complete()
+            state != "complete"
         );
         assert!(r["paired_outcomes"]
             .as_array()

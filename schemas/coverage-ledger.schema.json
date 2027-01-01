@@ -22,7 +22,8 @@
             "items": { "type": "string" },
             "description": "What shows the unit was examined: finding fingerprints, candidate files, or repo paths."
           },
-          "note": { "type": "string", "description": "OSV candidates include a package, installed version, advisory and file description. Replace this description with a reason when closing without examination. Why the unit was deferred, blocked, or put out of scope. Exclusion units require reviewed, not security relevant: followed by a nonempty reason when out_of_scope." },
+          "description": { "type": "string", "description": "Optional unit context. OSV matches identify the package, installed version, advisory and file." },
+          "note": { "type": "string", "description": "Why the unit was deferred, blocked, or put out of scope. Repeating the description with only case or whitespace changes is insufficient. Exclusion units require reviewed, not security relevant: followed by a nonempty reason when out_of_scope." },
           "child_units": {"type": "array", "minItems": 1, "maxItems": 256, "uniqueItems": true, "items": {"type": "string", "minLength": 1}, "description": "Bounded partition references. Covered checklists require existing, reconciled children with non-overlapping scope_paths per attack class."},
           "residual_units": {"type": "array", "minItems": 1, "maxItems": 256, "uniqueItems": true, "items": {"type": "string", "minLength": 1}, "description": "Required when partial is true and covered. Residuals remain independent accountable units; dangling, duplicate, self and cyclic references fail validation."},
           "scope_paths": {

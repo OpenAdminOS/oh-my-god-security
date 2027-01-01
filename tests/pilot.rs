@@ -329,7 +329,7 @@ fn sensor_zero_hits_discloses_coverage_and_deduplicates_gaps() {
         let text = omgs::report::sensor_section(Some(&sensors), html);
         assert!(text.contains("Zero hits"));
         assert!(text.contains("no history scan"));
-        assert_eq!(text.matches("semgrep:").count(), 1);
+        assert!(!text.contains("semgrep:"));
     }
     assert!(omgs::sensors::GITLEAKS_CONFIG.contains("omgs-azure-functions-url-key"));
     assert!(omgs::sensors::GITLEAKS_CONFIG.contains("useDefault = true"));

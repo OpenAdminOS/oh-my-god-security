@@ -758,12 +758,14 @@ struct SemgrepResults {
     hits: Vec<SensorHit>,
     ran: bool,
     failures: BTreeSet<String>,
+    size_reports: BTreeSet<String>,
 }
 
 impl SemgrepResults {
     fn accept(
         &mut self,
         paths: &[std::path::PathBuf],
+        oversized: &BTreeSet<std::path::PathBuf>,
         output: &str,
         code: i32,
         target: &impl HitTarget,
@@ -786,6 +788,7 @@ impl SemgrepResults {
         // Validate the entire document before publishing any reasons or hits.
         // On successful exits the scanner can still report incomplete coverage.
         let mut reasons = BTreeSet::new();
+        let mut size_reports = BTreeSet::new();
         for key in [
             "/errors",
             "/warnings",
@@ -805,6 +808,22 @@ impl SemgrepResults {
                 {
                     return Err(malformed());
                 }
+                // Only an independently confirmed target-size omission can
+                // share the existing disclosure. Unknown or mixed skips block.
+                if !entries.is_empty()
+                    && matches!(key, "/skipped" | "/skipped_files" | "/paths/skipped")
+                    && entries.iter().all(|e| {
+                        matches!(
+                            e["reason"].as_str(),
+                            Some("too_big" | "exceeded_size_limit" | "size limit")
+                        ) && e["path"]
+                            .as_str()
+                            .is_some_and(|p| oversized.contains(Path::new(p)))
+                    })
+                {
+                    size_reports.insert(key[1..].replace('/', "."));
+                    continue;
+                }
                 if !entries.is_empty() {
                     reasons.insert(format!(
                         "tool reported skipped input or diagnostics ({})",
@@ -816,6 +835,7 @@ impl SemgrepResults {
         }
         let hits = simple_hits_from_value("semgrep", &doc, target, identities, &mut dropped)
             .map_err(|_| malformed())?;
+        self.size_reports.extend(size_reports);
         self.diagnostics.extend(reasons);
         self.ran = true;
         self.dropped += dropped;
@@ -832,6 +852,14 @@ impl SemgrepResults {
     }
 
     fn finish(self, report: &mut SensorsReport) {
+        if !self.size_reports.is_empty() {
+            if let Some(summary) = report.gaps.iter_mut().find(|g| size_summary(g)) {
+                summary.push_str(&format!(
+                    " (reported in {})",
+                    self.size_reports.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+            }
+        }
         if !self.failures.is_empty() && !self.ran && self.incomplete.is_empty() {
             report
                 .gaps
@@ -840,7 +868,7 @@ impl SemgrepResults {
         report.gaps.extend(
             self.failures
                 .into_iter()
-                .map(|reason| format!("semgrep: {reason}")),
+                .map(|reason| format!("{PARTIAL_SEMGREP}; {reason}")),
         );
         if self.ran {
             report.tools_run.push("semgrep".into());
@@ -1022,14 +1050,18 @@ fn run_offline(
     if tool == "semgrep" {
         let mut merged = SemgrepResults::default();
         let mut gaps = Vec::new();
-        let result =
-            crate::sandbox::scan_batches(target, request, &mut gaps, &mut |paths, result| {
+        let result = crate::sandbox::scan_batches(
+            target,
+            request,
+            &mut gaps,
+            &mut |paths, oversized, result| {
                 if let Err(reason) = result.and_then(|(output, code)| {
-                    merged.accept(paths, &output, code, target, identities)
+                    merged.accept(paths, oversized, &output, code, target, identities)
                 }) {
                     merged.fail(paths, reason);
                 }
-            });
+            },
+        );
         report
             .gaps
             .extend(gaps.into_iter().map(|g| format!("semgrep: {g}")));
@@ -1039,13 +1071,15 @@ fn run_offline(
                 return;
             }
             if merged.ran {
-                report
-                    .gaps
-                    .push(format!("{PARTIAL_SEMGREP}; supervision incomplete"));
+                merged.failures.insert("supervision incomplete".into());
             }
             merged.fail(&[], reason);
         }
         merged.finish(report);
+        let mut seen = BTreeSet::new();
+        report
+            .gaps
+            .retain(|gap| !gap.starts_with(PARTIAL_SEMGREP) || seen.insert(gap.clone()));
         return;
     }
     let result = crate::sandbox::run_scoped_sensor(target, request);
@@ -1200,14 +1234,78 @@ fn trufflehog_hits(output: &str, target: &Path) -> Result<Vec<SensorHit>, ()> {
     )
 }
 
+fn size_summary(gap: &str) -> bool {
+    gap.strip_prefix("semgrep: ")
+        .and_then(|s| s.split_once(' '))
+        .is_some_and(|(count, rest)| {
+            count.parse::<usize>().is_ok()
+                && rest.starts_with("input files exceed Semgrep's 1000000 byte target limit")
+        })
+}
+
+fn input_summary(gap: &str) -> bool {
+    // A quoted path in a manifest must never create a second ledger unit.
+    !gap.split_once(": ")
+        .is_some_and(|(_, detail)| detail.starts_with("input skip: "))
+        && gap.contains("input entries/subtrees skipped")
+}
+
+pub(crate) fn ledger_gap(gap: &str) -> bool {
+    input_summary(gap) || gap.starts_with(PARTIAL_SEMGREP) || gap.starts_with(PARTIAL_OSV)
+}
+
+/// Consecutive manifest rows belong to one scanner's staging omission
+/// or Semgrep size disclosure. Unmatched rows remain standalone limits.
+pub(crate) fn gap_rows(report: &SensorsReport) -> impl Iterator<Item = (&str, bool)> {
+    let mut manifest_tool = None;
+    report.gaps.iter().map(move |gap| {
+        let (tool, detail) = gap.split_once(": ").unwrap_or(("", gap));
+        let manifest = manifest_tool == Some(tool) && detail.starts_with("input skip: ");
+        if !manifest {
+            manifest_tool = (input_summary(gap) || size_summary(gap)).then_some(tool);
+        }
+        (gap.as_str(), manifest)
+    })
+}
+
+pub(crate) fn scanner_limits(report: &SensorsReport) -> Vec<String> {
+    let mut limits = Vec::new();
+    let mut unavailable: std::collections::BTreeSet<_> = report
+        .tools_unavailable
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for (gap, manifest) in gap_rows(report) {
+        if manifest {
+            continue;
+        }
+        let tool = gap.split_once(": ").map_or("", |(tool, _)| tool);
+        if ledger_gap(gap) {
+            continue;
+        }
+        if unavailable.remove(tool) {
+            limits.push(format!("Scanner unavailable: {gap}"));
+        } else {
+            limits.push(format!("Scanner limit: {gap}"));
+        }
+    }
+    for tool in &report.tools_unavailable {
+        if unavailable.remove(tool.as_str()) {
+            limits.push(format!("Scanner unavailable: {tool}"));
+        }
+    }
+    limits
+}
+
 /// Every code hit has its own candidate unit so one resolution cannot hide
 /// another hit from the same tool. Excluded classes retain their group review.
 pub fn seed_units(report: &SensorsReport, ledger: &mut crate::ledger::Ledger) {
-    for (i, gap) in report.gaps.iter().enumerate().filter(|(_, gap)| {
-        gap.contains("input entries/subtrees skipped")
-            || gap.starts_with(PARTIAL_SEMGREP)
-            || gap.starts_with(PARTIAL_OSV)
-    }) {
+    for (i, gap) in report
+        .gaps
+        .iter()
+        .enumerate()
+        .filter(|(_, gap)| ledger_gap(gap))
+    {
         let id = if gap.starts_with(PARTIAL_SEMGREP) || gap.starts_with(PARTIAL_OSV) {
             let tool = if gap.starts_with(PARTIAL_OSV) {
                 "osv-scanner"
@@ -1247,9 +1345,8 @@ pub fn seed_units(report: &SensorsReport, ledger: &mut crate::ledger::Ledger) {
             let mut unit = crate::ledger::Unit::new(&id, &hit.file, &["sensor_hit"], "candidate");
             if let Some(p) = &hit.package {
                 use crate::platform::bounded_label as bounded;
-                unit.note = Some(format!(
-                    "{}{} {} ({}) · {} · {}",
-                    crate::ledger::OSV_DESCRIPTION,
+                unit.description = Some(format!(
+                    "OSV match · {} {} ({}) · {} · {}",
                     bounded(&p.name, 192),
                     bounded(&p.version, 96),
                     bounded(&p.ecosystem, 64),
@@ -1386,7 +1483,14 @@ mod offline_tests {
             json!({"errors":[{}],"results":[hit,{}]}),
         ] {
             assert!(merged
-                .accept(&files, &bad.to_string(), 0, &target, &mut ids)
+                .accept(
+                    &files,
+                    &BTreeSet::new(),
+                    &bad.to_string(),
+                    0,
+                    &target,
+                    &mut ids
+                )
                 .is_err());
             assert!(
                 merged.diagnostics.is_empty()
@@ -1397,7 +1501,14 @@ mod offline_tests {
         }
         let doc = json!({"results":[hit],"errors":[{"type":"Timeout","code":2,"level":"warn","message":"discard","path":"a%.rs"}]});
         merged
-            .accept(&files, &doc.to_string(), 2, &target, &mut ids)
+            .accept(
+                &files,
+                &BTreeSet::new(),
+                &doc.to_string(),
+                2,
+                &target,
+                &mut ids,
+            )
             .unwrap();
         merged.fail(&files, "failure".into());
         assert_eq!(merged.incomplete, BTreeSet::from(["a%25.rs".into()]));
@@ -1561,6 +1672,34 @@ mod offline_tests {
                 .is_empty());
             doc["results"][0][key] = old;
         }
+    }
+
+    #[test]
+    fn only_manifest_rows_bound_to_a_seeded_gap_are_reconciled_together() {
+        let report = SensorsReport {
+            osv_extracted: Default::default(),
+            tools_run: vec!["semgrep".into()],
+            tools_unavailable: vec!["other".into()],
+            hits: vec![],
+            gaps: vec![
+                "semgrep: 2 input entries/subtrees skipped".into(),
+                "semgrep: input skip: first".into(),
+                "semgrep: input skip: second".into(),
+                "other: input skip: unmatched".into(),
+                "semgrep: scan failed".into(),
+            ],
+        };
+        let mut ledger = crate::ledger::Ledger::default();
+        seed_units(&report, &mut ledger);
+        assert_eq!(ledger.units.len(), 1);
+        assert_eq!(ledger.units[0].status, "blocked");
+        assert_eq!(
+            scanner_limits(&report),
+            [
+                "Scanner unavailable: other: input skip: unmatched",
+                "Scanner limit: semgrep: scan failed",
+            ]
+        );
     }
 
     #[test]
@@ -2063,10 +2202,71 @@ mod offline_tests {
             crate::dependencies::extract(&json!({}), &p, &v).fixed_versions,
             ["2.2.0"]
         );
+        let git = json!({"type":"GIT","events":[{"introduced":"0"}]});
+        v["affected"][0]["ranges"]
+            .as_array_mut()
+            .unwrap()
+            .push(git.clone());
+        assert_eq!(
+            crate::dependencies::extract(&json!({}), &p, &v).fixed_versions,
+            ["2.2.0"]
+        );
+        let mut separate = v.clone();
+        let mut git_only = v["affected"][0].clone();
+        git_only["ranges"] = json!([git]);
+        separate["affected"].as_array_mut().unwrap().push(git_only);
+        assert!(crate::dependencies::extract(&json!({}), &p, &separate)
+            .fixed_versions
+            .is_empty());
         v["affected"][0]["versions"] = json!(["2.2.0"]);
         assert!(crate::dependencies::extract(&json!({}), &p, &v)
             .fixed_versions
             .is_empty());
+    }
+
+    #[test]
+    fn package_severity_and_withdrawal_are_display_only() {
+        let p = json!({"name":"demo_pkg","version":"1.0","ecosystem":"PyPI"});
+        let mut v = json!({"id":"DEMO","affected":[
+            {"package":{"name":"other","ecosystem":"PyPI"},"severity":[{"score":"CRITICAL"}]},
+            {"package":{"name":"demo_pkg","ecosystem":"npm"},"severity":[{"score":"LOW"}]},
+            {"package":{"name":"Demo-Pkg","ecosystem":"PyPI"},"severity":[{"score":"CVSS:3.1/AV:N"},{"score":"High "}]}
+        ],"details":"\n# Heading\n  \nTitle\n===\n  ## More\n  Useful <text>\nignored"});
+        let parse = |v: &serde_json::Value| {
+            let input = json!({"results":[{"source":{"path":"requirements.txt"},"packages":[{"package":p,"vulnerabilities":[v]}]}]});
+            osv_hits(&input.to_string(), Path::new("/target"))
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        let original = parse(&v);
+        let a = original.advisory.as_ref().unwrap();
+        assert_eq!(a.summary, "Useful <text>");
+        assert_eq!(a.severity, "High");
+        assert!(!a.withdrawn);
+        v["withdrawn"] = json!("2026-01-01T00:00:00Z");
+        v["affected"][2]["severity"][1]["score"] =
+            json!("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H");
+        let hit = parse(&v);
+        assert_eq!(original.fingerprint, hit.fingerprint);
+        assert_eq!(original.occurrence, hit.occurrence);
+        let report = SensorsReport {
+            hits: vec![hit],
+            tools_run: vec!["osv-scanner".into()],
+            tools_unavailable: vec![],
+            gaps: vec![],
+            osv_extracted: Default::default(),
+        };
+        let mut ledger = crate::ledger::Ledger::default();
+        seed_units(&report, &mut ledger);
+        assert_eq!(ledger.units.len(), 1);
+        assert!(ledger.units[0].description.is_some() && ledger.units[0].note.is_none());
+        for html in [true, false] {
+            let table = crate::dependencies::table(&report, html);
+            assert!(table.contains("CRITICAL 9.8") && table.contains("withdrawn · DEMO"));
+        }
+        v["database_specific"] = json!({"severity":" High "});
+        assert_eq!(parse(&v).advisory.unwrap().severity, "High");
     }
 
     #[test]
@@ -2097,11 +2297,55 @@ mod offline_tests {
         seed_units(&report, &mut ledger);
         let u = &ledger.units[0];
         let id = u.id.clone();
-        let note = u.note.as_ref().unwrap();
+        assert!(u.note.is_none());
+        let note = u.description.as_ref().unwrap();
         assert!(note.contains("demo 1.0.0 (npm) · A · package-lock.json"));
+        let mut edited = ledger.clone();
+        edited.units[0].status = "blocked".into();
+        edited.units[0].note = Some(format!("  {note}"));
+        assert!(crate::ledger::validate_ledger(&edited)
+            .iter()
+            .any(|e| e.contains("requires a note")));
         assert!(crate::ledger::set_status(&mut ledger, &id, "deferred", &[], None).is_err());
         crate::ledger::set_status(&mut ledger, &id, "deferred", &[], Some("needs review")).unwrap();
         assert_eq!(ledger.units[1].status, "candidate");
+
+        let meta = crate::report::ReportMeta {
+            persona: "builder".into(),
+            coverage: ledger.units.clone(),
+            ..Default::default()
+        };
+        let md =
+            crate::report::render_markdown(&crate::model::FindingsFile { findings: vec![] }, &meta);
+        assert!(md
+            .contains("OSV match · demo 1.0.0 (npm) · A · package-lock.json), note: needs review"));
+
+        let mut vectors = input.clone();
+        let items = &mut vectors["results"][0]["packages"][0]["vulnerabilities"];
+        let vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H";
+        items[1] = json!({"id":"B","severity":[{"score":"CVSS:4.0/AV:N"},{"score":vector}],
+            "details":format!("<tag> | {}\nignored second line", "x".repeat(400))});
+        items
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"C","severity":[{"score":"CVSS:4.0/AV:N"}]}));
+        let updated = parse(&vectors);
+        for (h, other) in report.hits.iter().zip(&updated.hits) {
+            assert_eq!(h.fingerprint, other.fingerprint);
+            assert_eq!(h.occurrence, other.occurrence);
+        }
+        let rows = crate::dependencies::rows(&updated);
+        let details = &rows[0][4];
+        assert!(
+            details[0].starts_with("CRITICAL 9.8, from CVSS vector") && details[0].contains(vector)
+        );
+        assert!(details[1].starts_with("unrated"));
+        assert!(details[2].starts_with("LOW"));
+        for html in [true, false] {
+            let text = crate::dependencies::table(&updated, html);
+            assert!(text.contains(if html { "&lt;tag&gt;" } else { "&#60;tag&#62;" }));
+            assert!(text.contains('…') && !text.contains("ignored second line"));
+        }
 
         let mut old = serde_json::to_value(&report).unwrap();
         for hit in old["hits"].as_array_mut().unwrap() {

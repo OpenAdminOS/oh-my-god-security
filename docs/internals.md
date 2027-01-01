@@ -525,18 +525,27 @@ must be regenerated.
 OSV hits may also carry an optional `advisory` object in both sensor files.
 Its bounded summary, aliases, stated severity, explicit development-only flag,
 applicable fixed versions and optional next introduction are display metadata.
-Older package hits render missing details as “not stated”. REPORT.md, REPORT.html,
+When a summary is missing, the first nonblank line outside Markdown headings is bounded and
+escaped for display. Valid CVSS v3.0 and v3.1 vectors supply a labelled base
+score when no usable stated rating precedes them. The original vector stays
+visible. Unrated matches sort between medium and low, including unsupported
+vectors and legacy hits without severity. REPORT.md, REPORT.html,
 HANDOFF.md and desktop group matches by file, ecosystem, package and installed
 version. Each advisory keeps its fingerprint. Treat the table as untrusted
 leads, never proof or upgrade instructions. A common fix is the highest applicable
 fixed boundary only if every advisory has a supported range and none reopens
 at or below that boundary. Supported comparisons include SemVer and simple
-numeric PyPI releases. Unsupported or incomplete data yields “not stated”.
-A seeded OSV unit note identifies the match. Replace it with a review reason
-when deferring, blocking or excluding that unit.
+numeric PyPI releases. Commit ranges are ignored only alongside a usable
+release range in the same affected package entry. Unsupported or incomplete data yields “not stated”.
+A matching package entry can supply severity if the advisory has no usable
+rating. Withdrawn matches remain visible and labelled. The optional ledger
+`description` identifies the match and survives disposition. Use `note` for the
+reason when deferring, blocking or excluding that unit. Case and whitespace
+changes alone do not turn a description into a reason.
 
 The builder Markdown report lists the first 100 blocked or deferred ledger
-units and their reasons in ledger order, then counts omitted units. Long
+units and their reasons in ledger order, then counts omitted units. When
+sensor data is available, dependency units include package, version and advisory. Long
 labels and reasons are shortened with an ellipsis. See coverage-ledger.json
 for the full text.
 
@@ -811,6 +820,33 @@ gaps, blockers, architecture omissions and sensor limits. See the
 A proof tier measures behavior, not confirmation; pending records can have proven behavior while
 intent remains unresolved. Zero sensor hits never establish safety. Gitleaks includes an Azure
 Functions URL-key rule; unknown formats can still be missed and no live credential is tested.
+
+### Completion and evidence limits
+
+The critic lists evaluator `gaps`, architecture `unexamined` and optional scanner limits in
+`disclosed_limits` on the handoff. Unavailable tools with a recorded reason count once.
+Skipped input manifests belong to their inventory unit. Partial Semgrep results and partial
+dependency coverage with seeded units require review. Close each unit with evidence or an
+explicit scope disposition. A failed Semgrep scan blocks both critic modes, including
+a failure before any batch starts, failure of a single process, malformed output,
+capture overflow and incomplete cleanup. Unavailable scanners, files over the
+Semgrep target size limit and failures of other scanners without ledger units are
+disclosed without failing either mode. A Semgrep gap of either kind prevents
+automatic verification of a Semgrep fix.
+
+Every finalized record needs a current independent verdict. Empty reviews still require
+completed verifier and evaluator attempts. They can omit `evaluation.json`. Supplied evaluations
+and attempt or blocker references must be valid. A blocked unit needs a reason.
+Pending validation, deferred work, unresolved leads and contract failures remain unfinished.
+
+A finished review can have `run_status: complete` and `review_complete: true` while its
+`review_state` says `complete with disclosed limits`. Neither flag authorizes merging.
+The default critic exits 0 for this state. The additional check under `--require-no-limits`
+fails only on evaluator gaps and architecture omissions.
+Gate policy and registered tests are independent of this status. Gate advisories retain each
+limit. SARIF execution success and benchmark evidence checks still require no evaluator or
+architecture limits. Optional scanner limits remain warnings.
+
 ## Routing without configuration
 
 Without `models.json`, `route` returns `host-default` and keeps the host's current

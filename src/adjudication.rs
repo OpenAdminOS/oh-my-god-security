@@ -273,19 +273,31 @@ fn same_agent(a: &str, b: &str) -> bool {
 }
 
 pub fn check(run: &Path, findings: &FindingsFile) -> Result<Vec<String>, String> {
+    Ok(check_with_limits(run, findings)?.0)
+}
+
+/// Only structured records determine whether work remains. Never infer
+/// completion, identity or scope from an evaluator's free text.
+pub(crate) fn check_with_limits(
+    run: &Path,
+    findings: &FindingsFile,
+) -> Result<(Vec<String>, Vec<String>), String> {
     let Some(e) = load(run)? else {
-        return Ok(if findings.findings.is_empty() {
-            vec![]
-        } else {
+        if findings.findings.is_empty() {
+            return Ok(Default::default());
+        }
+        return Ok((
             vec![
                 "evaluation.json missing; finalized records require independent adjudication"
                     .into(),
-            ]
-        });
+            ],
+            vec![],
+        ));
     };
-    let mut gaps: Vec<String> = e
+    let mut gaps = Vec::new();
+    let limits = e
         .gaps
-        .iter()
+        .into_iter()
         .map(|gap| format!("Evaluator gap: {gap}"))
         .collect();
     let meta = if crate::run_artifact::optional_text(
@@ -412,7 +424,7 @@ pub fn check(run: &Path, findings: &FindingsFile) -> Result<Vec<String>, String>
             }
         }
     }
-    Ok(gaps)
+    Ok((gaps, limits))
 }
 
 pub fn report_lines(run: &Path, findings: &FindingsFile) -> Result<Vec<String>, String> {
@@ -445,8 +457,11 @@ fn report_lines_inner(
                 d.required_changes.join("; ")
             ));
         }
-        for gap in e.gaps {
-            lines.push(format!("Evaluator gap: {gap}"));
+        // A publication view renders both disclosure lists at the top.
+        if checked.is_none() {
+            for gap in e.gaps {
+                lines.push(format!("Evaluator gap: {gap}"));
+            }
         }
         for lead in e.leads {
             lines.push(format!("Evaluator lead {}: {}", lead.unit_id, lead.reason));
@@ -518,15 +533,18 @@ fn report_lines_inner(
             }
         }
     }
-    if let Some(text) = crate::run_artifact::optional_text(
-        run,
-        Path::new("architecture.json"),
-        crate::run_artifact::ARCHITECTURE_BYTES,
-    )? {
-        let a: crate::architecture::ArchitectureFile =
-            serde_json::from_value(crate::shape::strict_json(&text)?).map_err(|e| e.to_string())?;
-        for gap in a.unexamined {
-            lines.push(format!("Unexamined: {gap}"));
+    if checked.is_none() {
+        if let Some(text) = crate::run_artifact::optional_text(
+            run,
+            Path::new("architecture.json"),
+            crate::run_artifact::ARCHITECTURE_BYTES,
+        )? {
+            let a: crate::architecture::ArchitectureFile =
+                serde_json::from_value(crate::shape::strict_json(&text)?)
+                    .map_err(|e| e.to_string())?;
+            for gap in a.unexamined {
+                lines.push(format!("Unexamined: {gap}"));
+            }
         }
     }
     lines.push("Covered means examined with a disposition, including pending validation; it does not mean safe or fixed. A proven behavior can remain needs_validation when intent or production reachability is unresolved.".into());

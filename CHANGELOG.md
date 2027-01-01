@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- `omgs critic` now exits 0 when only evaluator gaps or architecture omissions remain.
+  Scripts that use its exit code to decide whether to merge must add `--require-no-limits`
+  to keep the previous exit status of 1 in these cases. Reports and handoff retain these
+  limits and optional scanner limits.
+  Scanner hits and omissions with ledger units still require dispositions.
+  Blocked units still fail with a reason alone, without requiring a reference.
+  Both modes disclose unavailable scanners, files over Semgrep's target size
+  limit and failures of other scanners without ledger units, including package
+  extraction failures that checked no dependencies. A failed Semgrep scan
+  blocks both modes even when no batch succeeds.
+  For evaluations saved before this version, rerun the evaluator or use
+  `--require-no-limits`. Older evaluations may record incomplete sampling only in `gaps`.
+
+- Rank dependency matches by stated severity or a labelled CVSS v3 base
+  score. Show unrated matches above low severity, skip headings and blank lines
+  for missing summaries and name unfinished dependency matches in concise reports.
+  Use supported release ranges alongside commit ranges and reject seeded
+  descriptions as disposition reasons even with case or whitespace changes.
+
 - Keep OSV matches when another lockfile fails extraction. Report partial
   dependency coverage in the ledger and reports. Ignore advisory prose and
   drop only entries with ambiguous identities. Audits flag filtered local or
@@ -36,7 +55,8 @@
   unsafe terminal controls.
 - Group OSV matches by file, package and installed version in reports, handoffs
   and desktop. Show advisory details and common fixes where supported. Identify
-  each candidate in its ledger note and require a separate disposition reason.
+  each candidate in a separate ledger description and require a disposition
+  reason. Label withdrawn advisories and read package-specific severity.
 - List blocked and deferred units with their reasons in concise Markdown reports.
   Show omitted counts and point to the ledger for the complete list.
 - Fixed remediation exports without a patch to report the remediation status

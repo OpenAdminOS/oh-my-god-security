@@ -1,5 +1,6 @@
 //! Installed scanners parse hostile source, so they use the proof executor too.
 use super::*;
+use std::collections::BTreeSet;
 
 #[derive(Clone)]
 pub struct SensorRequest<'a> {
@@ -40,7 +41,7 @@ pub fn run_sensor(req: SensorRequest<'_>) -> Result<(String, i32, Vec<String>), 
 
 // Consume each bounded capture before starting the next scanner.
 type Output = Result<(String, i32), String>;
-type Consumer<'a> = dyn FnMut(&[PathBuf], Output) + 'a;
+type Consumer<'a> = dyn FnMut(&[PathBuf], &BTreeSet<PathBuf>, Output) + 'a;
 
 pub(crate) fn run_scoped_sensor(
     scope: &Scope,
@@ -66,10 +67,10 @@ enum Delivery<'a> {
     Batches(&'a mut Consumer<'a>),
 }
 impl Delivery<'_> {
-    fn send(&mut self, paths: &[PathBuf], output: Output) {
+    fn send(&mut self, paths: &[PathBuf], oversized: &BTreeSet<PathBuf>, output: Output) {
         match self {
             Self::Single(slot) => **slot = output,
-            Self::Batches(consume) => consume(paths, output),
+            Self::Batches(consume) => consume(paths, oversized, output),
         }
     }
 }
@@ -159,8 +160,9 @@ fn scan(
     })?;
     let root = scratch.path();
     req.readonly = readonly;
+    let batched = matches!(delivery, Delivery::Batches(_));
     let result = run_in_scratch(scope, req, &located, &root, list_parents, gaps, delivery);
-    finish_scan(result, scratch.cleanup(), gaps)
+    finish_scan(result, scratch.cleanup(), gaps, batched)
 }
 
 // The caller owns coverage even if preparation and cleanup both fail.
@@ -168,10 +170,15 @@ fn finish_scan(
     result: Result<(), String>,
     cleanup: Result<(), String>,
     gaps: &mut Vec<String>,
+    batched: bool,
 ) -> Result<(), String> {
     if cleanup.is_err() {
         if let Err(reason) = result {
-            gaps.push(reason);
+            gaps.push(if batched {
+                format!("partial results; {reason}")
+            } else {
+                reason
+            });
         }
         return Err("private sensor scratch cleanup failed; raw scanner data may remain in the OMGS data directory".into());
     }
@@ -204,9 +211,6 @@ impl InputFile {
 }
 
 fn batches(mut files: Vec<InputFile>) -> Vec<Vec<PathBuf>> {
-    // Oversized files already have a skip manifest. Keep the original
-    // target intact for a single launch, but never spend batches on them.
-    files.retain(|file| file.size <= crate::sensors::SEMGREP_MAX_TARGET_BYTES as u64);
     files.sort_by_cached_key(|file| {
         (
             file.priority,
@@ -244,6 +248,12 @@ fn stage_batch(pool: &Path, target: &Path, paths: &[PathBuf]) -> Result<(), Stri
     Ok(())
 }
 
+#[derive(Debug)]
+struct BatchPlan {
+    batches: Vec<Vec<PathBuf>>,
+    oversized: BTreeSet<PathBuf>,
+}
+
 fn prepare_input(
     scope: &Scope,
     target: &Path,
@@ -251,7 +261,7 @@ fn prepare_input(
     ignore_files: &[&str],
     split: bool,
     gaps: &mut Vec<String>,
-) -> Result<Vec<Vec<PathBuf>>, String> {
+) -> Result<BatchPlan, String> {
     let mut budget = InputBudget {
         semgrep,
         ..Default::default()
@@ -272,25 +282,42 @@ fn prepare_input(
     }
     if semgrep && budget.semgrep_oversized > 0 {
         gaps.push(format!(
-            "{} input files exceed Semgrep's 1000000 byte target limit; not scanned by Semgrep",
-            budget.semgrep_oversized
+            "{} input files exceed Semgrep's 1000000 byte target limit; not scanned by Semgrep; {} manifest records omitted",
+            budget.semgrep_oversized, budget.semgrep_oversized-budget.size_manifest.len()
         ));
+        gaps.extend(
+            budget
+                .size_manifest
+                .into_iter()
+                .map(|record| format!("input skip: {record}")),
+        );
     }
     result?;
     if !split {
-        return Ok(vec![Vec::new()]);
+        return Ok(BatchPlan {
+            batches: vec![Vec::new()],
+            oversized: BTreeSet::new(),
+        });
     }
     let mut files = Vec::new();
+    let mut oversized = BTreeSet::new();
     for file in budget.files {
         if target
             .join(&file.path)
             .try_exists()
             .map_err(|_| "cannot inspect staged input")?
         {
-            files.push(file);
+            if file.size > crate::sensors::SEMGREP_MAX_TARGET_BYTES as u64 {
+                oversized.insert(file.path);
+            } else {
+                files.push(file);
+            }
         }
     }
-    Ok(batches(files))
+    Ok(BatchPlan {
+        batches: batches(files),
+        oversized,
+    })
 }
 
 fn run_in_scratch(
@@ -312,7 +339,10 @@ fn run_in_scratch(
     }
     let target = root.join("target");
     platform::create_private_dir_new(&target).map_err(|_| "cannot create sensor workspace")?;
-    let plan = prepare_input(
+    let BatchPlan {
+        batches: plan,
+        mut oversized,
+    } = prepare_input(
         scope,
         &target,
         req.semgrep,
@@ -323,6 +353,8 @@ fn run_in_scratch(
     let split = plan.len() > 1;
     let pool = root.join("pool");
     if split {
+        // Split batches never receive the oversized files.
+        oversized.clear();
         std::fs::rename(&target, &pool).map_err(|_| "cannot partition staged input")?;
     }
     // Never reuse a grant path after uncertain workload or ACL cleanup.
@@ -339,7 +371,7 @@ fn run_in_scratch(
             } else {
                 "overall deadline"
             };
-            delivery.send(paths, Err(reason.into()));
+            delivery.send(paths, &oversized, Err(reason.into()));
             continue;
         }
         let mut batch_gaps = Vec::new();
@@ -366,13 +398,13 @@ fn run_in_scratch(
                 gaps.push(gap);
             }
         }
-        delivery.send(paths, result);
+        delivery.send(paths, &oversized, result);
         if split && safe && index + 1 < plan.len() {
             for dir in [&target, &root.join("scratch")] {
                 if let Err(e) = std::fs::remove_dir_all(dir) {
                     if e.kind() != std::io::ErrorKind::NotFound {
                         safe = false;
-                        gaps.push("batch directory cleanup failed".into());
+                        gaps.push("partial results; batch directory cleanup failed".into());
                     }
                 }
             }
@@ -513,6 +545,9 @@ fn run_one(
         if !*safe {
             return Err(format!("{reason}; workload cleanup could not be verified"));
         }
+        if req.semgrep {
+            return Err(reason);
+        }
         gaps.push(reason);
         return Ok((String::new(), 3));
     }
@@ -547,7 +582,9 @@ fn run_one(
     // The supervisor concatenates stdout then stderr. OSV writes JSON
     // to stdout and extraction diagnostics to stderr. Never search advisory
     // prose or use an untrusted diagnostic as positive package evidence.
-    let diagnostics = if osv {
+    // Semgrep stdout is validated structurally. Scanning matched source
+    // for diagnostic words would manufacture duplicate or false gaps.
+    let diagnostics = if osv || req.semgrep {
         run.output.strip_prefix(&run.stdout).unwrap_or_default()
     } else {
         &run.output
@@ -588,9 +625,12 @@ fn run_one(
             || lower.contains("skipping ")
             || lower.contains("skipped ")
     }) {
-        gaps.push(
-            "scanner reported diagnostics or skipped input; raw diagnostics discarded".into(),
-        );
+        let reason = "scanner reported diagnostics or skipped input; raw diagnostics discarded";
+        gaps.push(if req.semgrep {
+            format!("partial results; {reason}")
+        } else {
+            reason.into()
+        });
     }
     let start = format!("OMGS_START_{nonce}\n");
     let end = format!("\nOMGS_END_{nonce}:");
@@ -716,20 +756,29 @@ struct InputBudget {
     skipped: usize,
     files: Vec<InputFile>,
     semgrep_oversized: usize,
+    size_manifest: Vec<String>,
     semgrep: bool,
     manifest: Vec<String>,
 }
 impl InputBudget {
     fn skip(&mut self, path: &Path, reason: &str) {
         self.skipped += 1;
-        if self.manifest.len() < 128 {
+        self.record(path, reason, false);
+    }
+    fn record(&mut self, path: &Path, reason: &str, size_limit: bool) {
+        if self.manifest.len() + self.size_manifest.len() < 128 {
             let path = if path.as_os_str().is_empty() {
                 ".".into()
             } else {
                 crate::paths::display(path)
             };
             let shortened: String = path.chars().take(1024).collect();
-            self.manifest.push(
+            let records = if size_limit {
+                &mut self.size_manifest
+            } else {
+                &mut self.manifest
+            };
+            records.push(
                 serde_json::json!({
                     "path": shortened, "path_truncated": path.chars().count() > 1024,
                     "reason": reason,
@@ -777,9 +826,10 @@ fn copy_input(
                 if bytes.len() > crate::sensors::SEMGREP_MAX_TARGET_BYTES {
                     budget.semgrep_oversized += 1;
                     if budget.semgrep {
-                        budget.skip(
+                        budget.record(
                             &path,
                             "Semgrep target byte limit; file staged but not scanned",
+                            true,
                         );
                     }
                 }
@@ -1657,9 +1707,9 @@ mod semgrep_input_tests {
             std::fs::create_dir(&dest).unwrap();
             let mut gaps = Vec::new();
             prepare_input(&scope, &dest, true, &[".semgrepignore"], true, &mut gaps).unwrap();
-            let error = finish_scan(run, cleanup, &mut gaps).unwrap_err();
+            let error = finish_scan(run, cleanup, &mut gaps, true).unwrap_err();
             if i == 2 {
-                assert!(gaps.iter().any(|g| g == "run error"));
+                assert!(gaps.iter().any(|g| g == "partial results; run error"));
             }
             assert!(error.contains(if i == 0 {
                 "run error"
@@ -1735,10 +1785,10 @@ mod semgrep_input_tests {
         )
         .unwrap();
         assert!(dest.join("large.ts").is_file());
-        assert_eq!(budget.skipped, 1);
+        assert_eq!(budget.skipped, 0);
         assert_eq!(budget.semgrep_oversized, 1);
-        assert!(budget.manifest[0].contains("large.ts"));
-        assert!(budget.manifest[0].contains("Semgrep target byte limit"));
+        assert!(budget.size_manifest[0].contains("large.ts"));
+        assert!(budget.size_manifest[0].contains("Semgrep target byte limit"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

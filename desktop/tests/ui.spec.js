@@ -260,6 +260,31 @@ test('unreviewed and empty reports', async ({ page }) => {
   await expect(page.locator('.review-state p')).toContainText('Data <img> incomplete')
   await expect(page.locator('img')).toHaveCount(0)
 })
+test('disclosures are visible as text separately from open work', async ({ page }) => {
+  await page.evaluate(() =>
+    Object.assign(report, {
+      reviewed: true, reasons: [], state: null, tools_unavailable: ['tool'],
+      gaps: ['tool: missing'], disclosedLimits: ['Boundary <img> omitted', 'Scanner unavailable: tool: missing'],
+    }),
+  )
+  await load(page)
+  await expect(page.getByText('Boundary <img> omitted')).toBeVisible()
+  await expect(page.getByText(/tool: missing/)).toHaveCount(1)
+  await expect(page.getByText(/Scanner unavailable: tool/)).toBeVisible()
+  await expect(page.locator('img')).toHaveCount(0)
+  await expect(page.getByText(/Review incomplete/)).toHaveCount(0)
+})
+test('partial scan paths remain visible alongside ledger and disclosed limits', async ({ page }) => {
+  const gap = 'semgrep: partial results; unparsed <sample>.rs'
+  await page.evaluate((gap) => Object.assign(report, {
+    reviewed: true, reasons: ['blocked unit inventory:sensor-partial:semgrep:abc'],
+    gaps: [gap, gap, 'tool: failed'], disclosedLimits: ['Scanner limit: tool: failed'],
+  }), gap)
+  await load(page)
+  await expect(page.getByText(gap, { exact: true })).toBeVisible()
+  await expect(page.getByText(/tool: failed/)).toHaveCount(1)
+  await expect(page.locator('.review-state p')).toContainText('inventory:sensor-partial:semgrep:abc')
+})
 test('shows why a draft is unavailable', async ({ page }) => {
   await page.evaluate(() => (report.prError = 'Install gh to continue.'))
   await load(page)
@@ -334,6 +359,7 @@ test('dependency groups count every advisory and keep markup inert', async ({ pa
   await page.evaluate(() => Object.assign(report, {
     reviewed: false,
     dependencies: [[['lock'], ['pkg'], ['1.0.0'], ['1.2.0'], ['HIGH <img>', 'LOW <script>']]],
+    dependencyUnits: ['deferred: OSV match · demo 1.0 · <img>, note: build only'],
     dependencyHeaders: ['File', 'Package', 'Installed', 'Fix', 'Advisories'],
     dependencyWarning: 'A dependency match is not a confirmed vulnerability.',
   }))
@@ -342,4 +368,42 @@ test('dependency groups count every advisory and keep markup inert', async ({ pa
   await expect(page.locator('.dependencies tbody tr')).toHaveCount(1)
   await expect(page.locator('.dependencies')).toContainText('HIGH <img>')
   await expect(page.locator('.dependencies img, .dependencies script')).toHaveCount(0)
+  await page.locator('summary').filter({ hasText: 'Dependency coverage' }).click()
+  await expect(page.getByText('deferred: OSV match · demo 1.0 · <img>, note: build only')).toBeVisible()
+  await expect(page.locator('details img')).toHaveCount(0)
+})
+
+test('partial dependency scans separate scanner details, limits and blocked decisions', async ({ page }) => {
+  const blocked = 'blocked: demo 1.0.0 · TEST-1, note: Awaiting compatibility evidence'
+  const gap = 'osv-scanner: partial dependency coverage; omitted fixture manifest'
+  await page.evaluate(({ blocked, gap }) => Object.assign(report, {
+    reviewed: false, scan: 'incomplete', tools_run: ['osv-scanner'], reasons: [blocked], gaps: [gap], disclosedLimits: ['External service omitted'],
+    dependencyUnits: [blocked, 'covered: other 1.0.0 · TEST-2'],
+    dependencies: [[['lock'], ['demo'], ['1.0.0'], ['not stated'], ['HIGH · withdrawn · TEST-1']]],
+    dependencyHeaders: ['File', 'Package', 'Installed', 'Fix', 'Advisories'],
+  }), { blocked, gap })
+  await load(page)
+  await expect(page.getByText('External service omitted')).toBeVisible()
+  await expect(page.getByText(gap, { exact: true })).toBeVisible()
+  await expect(page.getByText(blocked, { exact: true })).toHaveCount(1)
+  await expect(page.locator('.dependencies')).toContainText('HIGH · withdrawn · TEST-1')
+  await page.locator('summary').filter({ hasText: 'Dependency coverage' }).click()
+  await expect(page.getByText('covered: other 1.0.0 · TEST-2')).toBeVisible()
+})
+
+test('Semgrep gaps appear once beside separate size and availability limits', async ({ page }) => {
+  const gap = 'semgrep: partial results; batch count limit'
+  const size = "semgrep: 1 input files exceed Semgrep's 1000000 byte target limit"
+  const absent = 'other: not present on PATH'
+  await page.evaluate(({ gap, size, absent }) => Object.assign(report, {
+    reviewed: false, scan: 'incomplete', tools_run: ['semgrep'], tools_unavailable: ['other'],
+    gaps: [gap, gap, size, absent],
+    reasons: ['blocked: inventory:sensor-partial:semgrep:abc, note: ' + gap, 'blocked: inventory:sensor-partial:semgrep:def, note: reviewer note'],
+    disclosedLimits: ['Scanner limit: ' + size, 'Scanner unavailable: ' + absent],
+  }), { gap, size, absent })
+  await load(page)
+  const details = page.locator('details').filter({ has: page.locator('summary').filter({ hasText: /^Scanner details/ }) })
+  await expect(details.getByText(gap, { exact: true })).toBeVisible()
+  await expect(page.getByText('reviewer note')).toBeVisible()
+  for (const text of [gap, size, absent]) await expect(page.getByText(text)).toHaveCount(1)
 })

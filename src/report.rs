@@ -10,6 +10,7 @@ fn html_escape(s: &str) -> String {
 pub struct ReportMeta {
     pub accounting: crate::accounting::Accounting,
     pub artifact_base: String,
+    pub disclosed_limits: Vec<String>,
     pub review_limits: Vec<String>,
     pub timeline: Vec<TimelineRow>,
     pub persona: String,
@@ -18,8 +19,8 @@ pub struct ReportMeta {
     pub source_ref: String,
     pub mode: String,
     pub sandbox: String,
-    /// Human readable coverage lines, for example "covered: client:import".
-    pub coverage: Vec<String>,
+    /// Structured ledger units keep identifiers separate from notes.
+    pub coverage: Vec<crate::ledger::Unit>,
     /// One line sensor summary, for example "gitleaks: 0 hits (2 vendored)".
     pub sensors: Option<String>,
     /// Isolated hunters dispatched this run, when recorded.
@@ -237,11 +238,11 @@ fn coverage_counts(meta: &ReportMeta) -> (usize, usize) {
     (
         meta.coverage
             .iter()
-            .filter(|s| s.starts_with("blocked:"))
+            .filter(|s| s.status == "blocked")
             .count(),
         meta.coverage
             .iter()
-            .filter(|s| s.starts_with("deferred:"))
+            .filter(|s| s.status == "deferred")
             .count(),
     )
 }
@@ -308,20 +309,61 @@ fn critic_gaps(file: &FindingsFile, meta: &ReportMeta) -> Option<Vec<String>> {
     Some(gaps)
 }
 
+impl ReportMeta {
+    /// The sensor section prints each original gap in full. Reference it
+    /// from coverage and critic rows only while the seeded note is intact.
+    pub fn reference_scanner_gaps(&mut self, sensors: &crate::sensors::SensorsReport) {
+        let originals: std::collections::BTreeSet<_> = sensors
+            .gaps
+            .iter()
+            .filter(|g| crate::sensors::ledger_gap(g))
+            .collect();
+        let mut references = std::collections::BTreeMap::new();
+        for unit in &mut self.coverage {
+            if unit.status != "blocked"
+                || !unit.id.starts_with("inventory:sensor-")
+                || !unit
+                    .note
+                    .as_ref()
+                    .is_some_and(|note| originals.contains(note))
+            {
+                continue;
+            }
+            if let Some(reason) = unit.blocked_reason() {
+                unit.note = Some("See the original scanner gap in the sensor section".into());
+                references.insert(reason, unit.blocked_reason().unwrap());
+            }
+        }
+        for line in self
+            .review_limits
+            .iter_mut()
+            .chain(self.critic.iter_mut().flat_map(|c| &mut c.gaps))
+        {
+            if let Some(reference) = references.get(line) {
+                line.clone_from(reference);
+            }
+        }
+    }
+
+    pub(crate) fn has_strict_limits(&self) -> bool {
+        self.critic
+            .as_ref()
+            .is_some_and(|c| c.strict_limit_count > 0)
+    }
+
+    pub fn complete_label(&self) -> &'static str {
+        if self.disclosed_limits.is_empty() {
+            "complete"
+        } else {
+            "complete with disclosed limits"
+        }
+    }
+}
+
 fn critic_text(file: &FindingsFile, meta: &ReportMeta) -> String {
     let (blocked, deferred) = coverage_counts(meta);
     let summary = match (meta.critic.as_ref(), critic_gaps(file, meta)) {
-        (Some(c), Some(gaps)) => format!(
-            "{} (inspected: {} units, {} candidates, {} findings)",
-            if gaps.is_empty() {
-                "pass".to_string()
-            } else {
-                format!("{} gap(s)", gaps.len())
-            },
-            c.units,
-            c.candidates,
-            c.findings
-        ),
+        (Some(c), Some(gaps)) => c.summary_for(gaps.len(), meta.disclosed_limits.len()),
         _ => "not run".into(),
     };
     format!("{summary}; blocked units: {blocked}; deferred units: {deferred}. Reconciliation does not establish complete coverage")
@@ -474,6 +516,8 @@ pub fn render_markdown(file: &FindingsFile, meta: &ReportMeta) -> String {
         .count();
     let fix = if let Some(state) = review_state(file, meta) {
         state
+    } else if !meta.disclosed_limits.is_empty() {
+        format!("Review complete with disclosed limits. {} confirmed finding(s). See HANDOFF.md before acting.", conf.len())
     } else if conf.is_empty() {
         "Completed review: no confirmed findings.".into()
     } else {
@@ -484,6 +528,7 @@ pub fn render_markdown(file: &FindingsFile, meta: &ReportMeta) -> String {
     };
     let fix = markdown_inline(&fix);
     let mut out = format!("# What this asks of you\n\n{fix}\n\nVerify {} before fixing. {} were rejected after verification and need no action. Answer the intent questions below where recorded.\n\nRepository: {} at {}\nMode: {}\nSandbox: {}\n\nConfirmed findings: {}\nNeeds validation: {pending}\nRejected after verification: {rejected}\n\n", plural(pending, "pending record", "pending records"), plural(rejected, "lead", "leads"), markdown_inline(&meta.repo), markdown_inline(&meta.source_ref), markdown_inline(&meta.mode), markdown_inline(&meta.sandbox), conf.len());
+    out.push_str(&crate::handoff::markdown_limits(&meta.disclosed_limits));
     if let Some(sensors) = &meta.sensors {
         out.push_str(&format!("Sensors: {}\n\n", markdown_inline(sensors)));
     }
@@ -585,15 +630,18 @@ pub fn render_markdown(file: &FindingsFile, meta: &ReportMeta) -> String {
         let unfinished = meta
             .coverage
             .iter()
-            .filter(|line| line.starts_with("blocked:") || line.starts_with("deferred:"));
+            .filter(|u| matches!(u.status.as_str(), "blocked" | "deferred"));
         let total = unfinished.clone().count();
         if total > 0 {
             out.push_str("### Unfinished work\n\n");
-            for line in unfinished.take(LIMIT) {
-                let (unit, reason) = line.split_once(", note: ").unwrap_or((line, "not stated"));
+            for unit in unfinished.take(LIMIT) {
+                let reason = unit.note.as_deref().unwrap_or("not stated");
                 out.push_str(&format!(
                     "- {}, note: {}\n",
-                    markdown_inline(&crate::platform::bounded_label(unit, 512)),
+                    markdown_inline(&crate::platform::bounded_label(
+                        &unit.coverage_label(),
+                        1024
+                    )),
                     markdown_inline(&crate::platform::bounded_label(reason, 1024))
                 ));
             }
@@ -604,8 +652,8 @@ pub fn render_markdown(file: &FindingsFile, meta: &ReportMeta) -> String {
         }
         out.push_str("See findings.json and the full coverage ledger for details.\n\n");
     } else {
-        for line in &meta.coverage {
-            out.push_str(&format!("- {}\n", markdown_inline(line)));
+        for unit in &meta.coverage {
+            out.push_str(&format!("- {}\n", markdown_inline(&unit.coverage_line())));
         }
         out.push('\n');
     }
@@ -1169,6 +1217,8 @@ pub fn render_html(file: &FindingsFile, meta: &ReportMeta) -> String {
 
     let fix_line = if let Some(state) = review_state(file, meta) {
         state
+    } else if !meta.disclosed_limits.is_empty() {
+        format!("Review complete with disclosed limits. {} confirmed finding(s). See HANDOFF.md before acting.", conf.len())
     } else if conf.is_empty() {
         "Completed review: no confirmed findings.".to_string()
     } else {
@@ -1178,6 +1228,14 @@ pub fn render_html(file: &FindingsFile, meta: &ReportMeta) -> String {
         )
     };
     let fix_line = html_escape(&fix_line);
+    let mut limits = String::new();
+    if !meta.disclosed_limits.is_empty() {
+        limits.push_str("<div class=\"callout c-missing\"><h3>Disclosed limits</h3><ul>");
+        for limit in &meta.disclosed_limits {
+            limits.push_str(&format!("<li>{}</li>", html_escape(limit)));
+        }
+        limits.push_str("</ul></div>");
+    }
     let decide_line = if groups.is_empty() {
         "No open questions about intended behavior.".to_string()
     } else {
@@ -1208,7 +1266,7 @@ pub fn render_html(file: &FindingsFile, meta: &ReportMeta) -> String {
         "What this asks of you",
         "",
         &format!(
-            "<p class=\"lede\">Outcome of {}: {} confirmed, {} needs validation, {} rejected after verification.</p><ul class=\"counts\">{}{}{}</ul><div class=\"asks\"><h3>What this asks of you</h3><ul><li><strong>Fix</strong> {fix_line}</li><li><strong>Decide</strong> {decide_line}</li><li><strong>Validate</strong> {validate_line}</li><li><strong>No action</strong> {cleared_line}</li></ul></div><p class=\"note\">{} across {}. Severity appears only on confirmed findings.</p>",
+            "<p class=\"lede\">Outcome of {}: {} confirmed, {} needs validation, {} rejected after verification.</p>{limits}<ul class=\"counts\">{}{}{}</ul><div class=\"asks\"><h3>What this asks of you</h3><ul><li><strong>Fix</strong> {fix_line}</li><li><strong>Decide</strong> {decide_line}</li><li><strong>Validate</strong> {validate_line}</li><li><strong>No action</strong> {cleared_line}</li></ul></div><p class=\"note\">{} across {}. Severity appears only on confirmed findings.</p>",
             plural(file.findings.len(), "record", "records"),
             conf.len(),
             pending.len(),
@@ -1364,8 +1422,8 @@ pub fn render_html(file: &FindingsFile, meta: &ReportMeta) -> String {
         "<p class=\"empty\">No coverage ledger was supplied for this report.</p>".to_string()
     } else {
         let mut items = String::from("<ul class=\"coverage\">");
-        for line in &meta.coverage {
-            items.push_str(&format!("<li>{}</li>", html_escape(line)));
+        for unit in &meta.coverage {
+            items.push_str(&format!("<li>{}</li>", html_escape(&unit.coverage_line())));
         }
         items.push_str("</ul>");
         items
@@ -1597,6 +1655,7 @@ pub fn render_sarif(file: &FindingsFile, meta: &ReportMeta) -> String {
     let state = review_state(file, meta);
     let notifications: Vec<_> = state
         .iter()
+        .chain(&meta.disclosed_limits)
         .map(|reason| serde_json::json!({"level":"warning", "message":{"text":reason}}))
         .collect();
     let actionable: Vec<_> = file
@@ -1635,7 +1694,7 @@ pub fn render_sarif(file: &FindingsFile, meta: &ReportMeta) -> String {
         "version": "2.1.0",
         "runs": [{
             "tool": { "driver": { "name": "omgs", "informationUri": "https://github.com/OpenAdminOS/oh-my-god-security", "version": env!("CARGO_PKG_VERSION"), "rules": rules } },
-            "invocations": [{"executionSuccessful": state.is_none(), "toolExecutionNotifications": notifications}],
+            "invocations": [{"executionSuccessful": state.is_none() && !meta.has_strict_limits(), "toolExecutionNotifications": notifications}],
             "results": results
         }]
     })).unwrap())
@@ -1699,7 +1758,7 @@ pub fn sensor_section(report: Option<&crate::sensors::SensorsReport>, html: bool
             "semgrep" if report.semgrep_partial() => "partial results from locally supplied static rules; some input or results could not be verified",
             "semgrep" => "locally supplied static rules; misses semantics and languages not covered by those rules, runtime state and external controls",
             "trufflehog" => "offline secret detectors with verification disabled; no live credential validation and no guarantee for unknown secret shapes",
-            "osv-scanner" if report.gaps.iter().any(|g| g.starts_with("osv-scanner:") && g.ends_with("no dependencies checked")) => "no dependencies checked",
+            "osv-scanner" if report.gaps.iter().any(|g| g.starts_with("osv-scanner:") && g.ends_with("no dependencies checked")) => continue,
             "osv-scanner" if report.osv_partial() => "partial dependency coverage; only extracted packages checked against the local offline advisory database",
             "osv-scanner" => "lockfile packages against the local offline advisory database; stale or missing advisories, unlisted dependencies and application logic are outside coverage",
             _ => "coverage not recorded; no inference of safety is supported",
@@ -1730,27 +1789,22 @@ pub fn sensor_section(report: Option<&crate::sensors::SensorsReport>, html: bool
             hit.fingerprint
         ));
     }
-    for tool in &report.tools_unavailable {
-        if !report
-            .gaps
-            .iter()
-            .any(|g| g.starts_with(&format!("{tool}:")))
-        {
-            lines.push(format!("{tool}: not present or unavailable"));
+    // Ledger dispositions can replace the original note. Preserve the scanner's
+    // input details here without implying that review is complete.
+    let mut shown = std::collections::BTreeSet::new();
+    for (gap, manifest) in crate::sensors::gap_rows(report) {
+        if manifest {
+            lines.push(gap.to_owned());
+        } else if crate::sensors::ledger_gap(gap) && shown.insert(gap) {
+            lines.push(format!("Original scanner gap (see coverage ledger): {gap}"));
         }
     }
-    for gap in &report.gaps {
-        lines.push(format!("Gap: {gap}"));
-    }
-    if lines.is_empty() {
-        lines.push("No sensor hits or gaps recorded.".into());
-    }
     let mut section = if html {
-        format!("<section class=\"wrap\" id=\"sensor-hits\"><h2>Sensor hits and gaps</h2><p>Scanner leads require review.</p><ul>{}</ul></section>",
+        format!("<section class=\"wrap\" id=\"sensor-hits\"><h2>Sensor hits and input manifest</h2><p>Scanner leads require review.</p><ul>{}</ul></section>",
             lines.iter().map(|l| format!("<li>{}</li>", html_escape(l))).collect::<String>())
     } else {
         format!(
-            "\n## Sensor hits and gaps\n\nScanner leads require review.\n\n{}\n",
+            "\n## Sensor hits and input manifest\n\nScanner leads require review.\n\n{}\n",
             lines
                 .iter()
                 .map(|l| {

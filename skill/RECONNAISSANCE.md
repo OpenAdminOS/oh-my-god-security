@@ -72,7 +72,9 @@ Each unit records:
 - Assignment owner, call/time budget, status, candidate fingerprints, and reason for the status.
 
 The ledger file stores each unit as `id`, `surface`, `attack_classes`, `status`, plus `evidence`
-(finding fingerprints, candidate files, or paths) and `note`; keep the richer planning detail above
+(finding fingerprints, candidate files, or paths), optional `description` and `note`. OSV units
+keep the package, version, advisory and file in `description`. Give the reason in `--note`.
+Repeating the description with only case or whitespace changes does not count. Keep planning detail
 in the unit's surface text or the architecture map. Use statuses `planned`, `candidate`, `covered`,
 `deferred`, `blocked`, and `out_of_scope`. A covered unit has a trace and disposition even when it
 yielded no candidate, and `omgs ledger set` refuses `covered` without at least one `--evidence`
@@ -105,7 +107,8 @@ unsandboxed execution.
 
 Give hunters the map and assigned units, not speculative findings from other hunters. Reconcile new
 surfaces back into the ledger under the remaining budget. Finish by listing unexamined boundaries
-and external controls that could not be checked. Never compute a coverage percentage or security
+and external controls that could not be checked. Track unfinished work in ledger units even
+when listed in `unexamined`. Never compute a coverage percentage or security
 score.
 
 Framework background: [Next.js route
@@ -172,11 +175,11 @@ An existing root must identify the same filesystem object as the recorded target
 unavailable targets and invalid mapping must be repaired before migration; rejection writes nothing.
 CLI transitions and the critic verify this binding before resolving scope paths.
 
-Partial examination is recorded with `partial: true` and `residual_units` naming 1 to 256 separate
-units for every unexamined remainder before marking the examined unit covered. A candidate does
-not close its residuals. Missing, self, duplicate or cyclic references fail validation. Planned
-residuals still fail the critic; blocked/deferred residuals remain disclosed gaps. Never replace a
-partial note with a claim that the whole source was examined.
+Partial examination is recorded with `partial: true` and `residual_units` naming 1 to 256
+separate units for every unexamined remainder before marking the examined unit covered. A
+candidate does not close its residuals. Missing, self, duplicate or cyclic references fail
+validation. Planned, blocked and deferred residuals all fail the critic. Never replace a partial
+note with a claim that the whole source was examined.
 
 Binary assets have an `assets:excluded` review unit with a count and at most 20 sorted paths.
 Scripts under public directories remain code. Exclusion requires examination or the same explicit

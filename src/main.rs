@@ -1,7 +1,7 @@
 use omgs::architecture::{
     render_architecture_html, render_architecture_markdown, validate_architecture, ArchitectureFile,
 };
-use omgs::ledger::{add_unit, coverage_lines, set_status, validate_ledger, Ledger, Unit, STATUSES};
+use omgs::ledger::{add_unit, set_status, validate_ledger, Ledger, Unit, STATUSES};
 use omgs::model::{identity, FindingsFile};
 use omgs::policy::Scope;
 use omgs::report::{render_html, render_markdown, render_sarif, ReportMeta};
@@ -16,6 +16,7 @@ fn boolean_option(name: &str) -> bool {
         "--install-skills",
         "--replace",
         "--verify-mxc",
+        "--require-no-limits",
         "--no-sensors",
         "--require-contract",
         "--screenshots",
@@ -164,7 +165,7 @@ fn validate_options(cmd: &str, args: &[String]) -> Result<bool, String> {
             ("--ledger --unit --status --evidence --note --mapping --attempt-ref --blocker-ref", true)
         }
         "gate" => ("--target --base --head --run", false),
-        "critic" => ("--run", false),
+        "critic" => ("--run --require-no-limits", false),
         "budget" => ("--run --charge-calls", false),
         "status" => (
             "--run --stage --state --label --parent --detail --counter --log --accounting",
@@ -643,7 +644,7 @@ fn cmd_validate_locked(args: &[String]) -> Result<(), String> {
         omgs::out::line(&format!(
             "valid: {} finding(s); review {}",
             view.findings.findings.len(),
-            omgs::platform::escape_controls(view.state.as_deref().unwrap_or("complete"))
+            omgs::platform::escape_controls(view.state_label())
         ));
         for gap in &view.attempt_gaps {
             omgs::out::line(&format!(
@@ -2215,6 +2216,7 @@ fn cmd_report(args: &[String]) -> Result<(), String> {
                 execution_contract: omgs::contract::describe(&saved)?,
                 artifact_base: String::new(),
                 review_limits: Vec::new(),
+                disclosed_limits: Vec::new(),
                 timeline: Vec::new(),
                 coverage: Vec::new(),
                 sensors: None,
@@ -2250,15 +2252,18 @@ fn cmd_report(args: &[String]) -> Result<(), String> {
                 .transpose()?
                 .flatten();
             meta.sensors = sensors.as_ref().map(|rep| format!(
-                "{} run, {} hit(s), {} vendored, {} gap(s){}{}; pattern matches only, never a clean bill of health",
+                "{} run, {} hit(s), {} vendored{}{}; pattern matches only, never a clean bill of health",
                 if rep.tools_run.is_empty() { "no tools".into() } else { rep.tools_run.join(", ") },
-                rep.hits.len(), rep.hits.iter().filter(|h| h.vendored).count(), rep.gaps.len(),
+                rep.hits.len(), rep.hits.iter().filter(|h| h.vendored).count(),
                 if rep.semgrep_partial() { ", partial Semgrep results" } else { "" },
                 if rep.osv_partial() { ", partial OSV dependency coverage" } else { "" }
             ));
             let evidence = omgs::adjudication::report_lines_view(run, &view)?;
             let evidence_md = omgs::adjudication::render_lines(&evidence, false);
             let evidence_html = omgs::adjudication::render_lines(&evidence, true);
+            if let Some(report) = &sensors {
+                meta.reference_scanner_gaps(report);
+            }
             let sensor_md = omgs::report::sensor_section(sensors.as_ref(), false);
             let sensor_html = omgs::report::sensor_section(sensors.as_ref(), true);
             writes.text(
@@ -3605,8 +3610,8 @@ fn ledger_locked(sub: &str, rest: &[String], path: &str) -> Result<(), String> {
             Ok(())
         }
         "list" => {
-            for line in coverage_lines(&ledger) {
-                omgs::out::line(&line);
+            for unit in &ledger.units {
+                omgs::out::line(&unit.coverage_line());
             }
             let errors = validate_ledger(&ledger);
             for e in &errors {
@@ -3681,8 +3686,23 @@ fn cmd_critic(args: &[String]) -> Result<(), String> {
     let run = flag(args, "--run").ok_or("critic requires --run <run-dir>")?;
     omgs::runmeta::with_lock(Path::new(&run), || {
         let report = omgs::critic::critique_run_locked(Path::new(&run))?;
+        for limit in &report.disclosed_limits {
+            omgs::out::line(&format!(
+                "disclosed limit: {}",
+                omgs::platform::escape_controls(limit)
+            ));
+        }
         for gap in &report.gaps {
             omgs::out::err(&format!("gap: {}", omgs::platform::escape_controls(gap)));
+        }
+        if has(args, "--require-no-limits") && report.strict_limit_count > 0 {
+            omgs::out::err(&format!(
+                "critic: --require-no-limits failed ({} gap(s), {} disclosed limit(s), {} evaluator or architecture limit(s))",
+                report.gaps.len(),
+                report.disclosed_limits.len(),
+                report.strict_limit_count
+            ));
+            return Err("__EXIT1__".into());
         }
         omgs::out::line(&format!("critic: {}", report.summary()));
         if report.passed() {
@@ -4190,10 +4210,7 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
             &logs,
         )?;
         writes.commit()?;
-        Ok((
-            view.state.unwrap_or_else(|| "complete".into()),
-            view.accounting,
-        ))
+        Ok((view.state_label().to_owned(), view.accounting))
     })?;
     let mut output = vec![format!(
         "{}: {state}; review {}",
