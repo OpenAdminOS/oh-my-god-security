@@ -1337,6 +1337,17 @@ fn cmd_prove(args: &[String]) -> Result<(), String> {
         }
     }
     omgs::out::proof_output(&record.output);
+    if let Some(count) = record
+        .output_audit
+        .as_ref()
+        .and_then(|audit| audit.redacted_lines)
+        .filter(|&n| n > 0)
+    {
+        let noun = if count == 1 { "line" } else { "lines" };
+        omgs::out::err(&format!(
+            "omgs: redacted {count} proof output {noun}. Redacted lines are not evidence."
+        ));
+    }
     omgs::out::err(&format!(
         "sandbox: MXC {} ({}), executor {} sha256 {}",
         omgs::sandbox::MXC_VERSION,

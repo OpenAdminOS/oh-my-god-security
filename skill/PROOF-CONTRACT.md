@@ -212,6 +212,13 @@ into the last range, which can also cover intervening unchanged text. `captured_
 that coordinate space's length. If lossy UTF-8 conversion expanded
 the retained raw prefixes beyond the text cap, the additional omitted text range is
 `[captured_text_bytes, decoded_capture_bytes)` in the decoded-prefix coordinate space.
+New records include `output_audit.redacted_lines`, the number of captured lines changed or
+suppressed before ranges are merged. Each line in a private key block counts. A missing count in
+older records means unknown. For a nonzero count, `prove` and `--replay` report it once on
+stderr. Only target output has the `  | ` prefix. Avoid credential words such as `token` or
+`password` in case labels because they can mask the result. A redacted line is not evidence.
+Proof support alone does not establish the hidden result.
+
 The output digest still covers only the saved redacted text. An unterminated private key block
 remains redacted through the end of the capture; no marker line is treated as a safe end.
 Exact command, harness and configuration artifacts may contain credentials and remain private.

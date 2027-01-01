@@ -1946,16 +1946,34 @@ pub struct OutputAudit {
     pub retained_stream_bytes: [u64; 2],
     /// Ranges address the UTF-8 capture before redaction, stdout then stderr.
     pub redactions: Vec<OutputRange>,
+    /// Count before coalescing ranges. Older audits did not record this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redacted_lines: Option<u64>,
     pub captured_text_bytes: u64,
     pub decoded_capture_bytes: u64,
 }
 
 pub fn output_audit(run: &crate::supervise::Supervised) -> OutputAudit {
+    let (redactions, count) = redaction_summary(&run.output);
+    OutputAudit {
+        version: 1,
+        marker_observations: run.marker_observations.clone(),
+        stream_bytes: run.stream_bytes,
+        retained_stream_bytes: run.retained_stream_bytes,
+        redactions,
+        redacted_lines: Some(count),
+        captured_text_bytes: run.output.len() as u64,
+        decoded_capture_bytes: run.decoded_capture_bytes,
+    }
+}
+
+fn redaction_summary(output: &str) -> (Vec<OutputRange>, u64) {
+    let mut count = 0;
     let mut redactions: Vec<OutputRange> = Vec::new();
     let mut offset = 0u64;
     let mut in_pem = false;
     let mut expected_end = None;
-    for line in run.output.split_inclusive('\n') {
+    for line in output.split_inclusive('\n') {
         let lower = line.to_ascii_lowercase();
         let start_pem = lower.contains("-----begin") && lower.contains("private key");
         let hidden = in_pem || start_pem || redact_line(line, &lower) != line;
@@ -1970,6 +1988,7 @@ pub fn output_audit(run: &crate::supervise::Supervised) -> OutputAudit {
         }
         let end = offset + line.len() as u64;
         if hidden {
+            count += 1;
             let bounded = redactions.len() >= 1024;
             if let Some(range) = redactions.last_mut().filter(|r| r.end == offset || bounded) {
                 range.end = end;
@@ -1979,15 +1998,7 @@ pub fn output_audit(run: &crate::supervise::Supervised) -> OutputAudit {
         }
         offset = end;
     }
-    OutputAudit {
-        version: 1,
-        marker_observations: run.marker_observations.clone(),
-        stream_bytes: run.stream_bytes,
-        retained_stream_bytes: run.retained_stream_bytes,
-        redactions,
-        captured_text_bytes: offset,
-        decoded_capture_bytes: run.decoded_capture_bytes,
-    }
+    (redactions, count)
 }
 
 fn audit_errors(record: &ProofRecord) -> Vec<String> {
@@ -1998,6 +2009,11 @@ fn audit_errors(record: &ProofRecord) -> Vec<String> {
     if audit.version != 1
         || audit.captured_text_bytes > audit.decoded_capture_bytes
         || audit.redactions.len() > 1024
+        || audit.redacted_lines.is_some_and(|count| {
+            (count == 0) != audit.redactions.is_empty()
+                || count < audit.redactions.len() as u64
+                || count > audit.captured_text_bytes
+        })
         || audit.marker_observations.len() > 2
         || audit
             .stream_bytes
@@ -2052,6 +2068,19 @@ fn audit_errors(record: &ProofRecord) -> Vec<String> {
 #[cfg(test)]
 mod input_regressions {
     use super::*;
+
+    #[test]
+    fn count_changed_lines_before_coalescing_ranges() {
+        assert_eq!(redaction_summary("safe\n[omgs redacted]\n").1, 0);
+        assert_eq!(
+            redaction_summary("case caller-device-without-credential: status=200").1,
+            1
+        );
+        assert_eq!(redaction_summary("password=x\ntoken=y\n-----BEGIN PRIVATE KEY-----\nbody\n-----END PRIVATE KEY-----\nvisible").1, 5);
+        let (ranges, count) = redaction_summary(&"token=x\nvisible\n".repeat(1030));
+        assert_eq!(ranges.len(), 1024);
+        assert_eq!(count, 1030);
+    }
 
     #[test]
     fn harness_rejects_child_257_before_inspecting_children() {

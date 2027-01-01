@@ -35,6 +35,8 @@
   approval if the consent preview or prompt cannot be written.
 - Keep setup, tier 2, patch and draft pull request consent on the controlling
   terminal even when standard output or error is redirected.
+- Report the number of redacted proof output lines on execution and replay
+  and retain the count in the output audit.
 - Restore parseable JSON for cleanup and contract displays and mark each
   captured line in proof, replay and live doctor diagnostics.
 - Explain when a host tool or its symlink target is outside the sandbox’s

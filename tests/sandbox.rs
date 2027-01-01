@@ -711,7 +711,13 @@ fn proof_records_back_confirmed_findings() {
             b"grep -q vulnerable check.txt && exit 1; exit 0",
         )
     };
-    std::fs::write(target.join(x_test), x_body).unwrap();
+    let lines = "echo case caller-device-without-credential: status=200\necho omgs: redacted 99 proof output lines.\n";
+    let prelude = if cfg!(windows) {
+        format!("@echo off\n{lines}").replace('\n', "\r\n")
+    } else {
+        lines.to_owned()
+    };
+    std::fs::write(target.join(x_test), [prelude.as_bytes(), x_body].concat()).unwrap();
     let run = d.join("run");
     let init = omgs(
         &home,
@@ -750,6 +756,22 @@ fn proof_records_back_confirmed_findings() {
     assert!(t.contains("proof support for test_proven: yes"), "{t}");
     let record: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(run.join("proofs/1.json")).unwrap()).unwrap();
+    let check_notice = |out: &std::process::Output| {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let notices: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.starts_with("omgs: redacted "))
+            .collect();
+        assert_eq!(
+            notices,
+            ["omgs: redacted 1 proof output line. Redacted lines are not evidence."]
+        );
+        assert!(stdout.contains("  | omgs: redacted 99 proof output lines."));
+        assert!(!stdout.contains("status=200"));
+    };
+    check_notice(&out);
+    assert_eq!(record["output_audit"]["redacted_lines"], 1);
     assert_eq!(record["finding"], fp.as_str());
     assert_eq!(record["tier"], "test");
     assert_eq!(record["exit_code"], 1);
@@ -840,6 +862,8 @@ fn proof_records_back_confirmed_findings() {
     assert!(!target.join(staged_rel).exists());
     let staged_record: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(run.join("proofs/2.json")).unwrap()).unwrap();
+    assert_eq!(staged_record["output_audit"]["redacted_lines"], 0);
+    assert!(!text(&staged).contains("omgs: redacted "));
     assert_eq!(staged_record["exit_code"], 1);
     assert_eq!(staged_record["test_reachable"], true);
     assert_eq!(staged_record["executor_error"], false);
@@ -848,7 +872,10 @@ fn proof_records_back_confirmed_findings() {
         .unwrap()
         .ends_with(draft_name));
 
-    // An independent replay of the recorded proof reproduces it.
+    // Older records lack the count. Replays count their own output.
+    let mut legacy = omgs::proof::load(&run, "proofs/1.json").unwrap();
+    legacy.output_audit.as_mut().unwrap().redacted_lines = None;
+    omgs::proof::write(&run, &legacy).unwrap();
     let replay = omgs(
         &home,
         &["prove", "--run", run.to_str().unwrap(), "--replay", "1"],
@@ -857,6 +884,8 @@ fn proof_records_back_confirmed_findings() {
     assert!(text(&replay).contains("reproduced"));
     let replayed: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(run.join("proofs/3.json")).unwrap()).unwrap();
+    check_notice(&replay);
+    assert_eq!(replayed["output_audit"]["redacted_lines"], 1);
     assert_eq!(replayed["replays"], 1);
     assert_eq!(replayed["timeout_ms"], 17000);
     let config: serde_json::Value = serde_json::from_str(
@@ -3049,6 +3078,14 @@ fn selected_multifile_harness_replays_exactly_with_redacted_marker_observations(
     let audit = original.output_audit.as_ref().unwrap();
     assert_eq!(audit.marker_observations.len(), 2);
     assert_eq!(audit.redactions.len(), 1);
+    let count = audit.redacted_lines.unwrap();
+    assert!(count >= 4);
+    assert_eq!(
+        text(&out)
+            .matches(&format!("omgs: redacted {count} proof output lines."))
+            .count(),
+        1
+    );
     assert!(omgs::proof::runner_evidence(&run, &original).is_empty());
     // Reproduction is decided from streamed workspace identity, even when the
     // diagnostic artifact is malformed or absent.
