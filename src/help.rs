@@ -1,10 +1,25 @@
 //! Command-specific help without loading target content.
 const USAGE: &str = "omgs\n\nUsage:\n  omgs scope list --run <dir> --path <relative-dir|.>\n  omgs scope read --run <dir> --path <relative-file>\n  omgs scope hash --run <dir> --path <relative-file>\n  omgs cleanup register --run <dir> --from <json>\n  omgs cleanup release --run <dir> --from <json>\n  omgs cleanup resolve-proof --run <dir> --from <json>\n  omgs cleanup begin --run <dir>\n  omgs cleanup finish --run <dir>\n  omgs cleanup show --run <dir>\n  omgs contract lock --run <dir> --from <json>\n  omgs contract readiness --run <dir> --from <json>\n  omgs contract bind --run <dir> --from <json>\n  omgs contract pilot --run <dir> --from <json>\n  omgs contract show --run <dir>\n  omgs identity [--skill-dir <dir>]\n  omgs artifact-check --run <dir> --path <relative-file>\n  omgs setup [--yes | --dry-run] [--from <skill-dir>] [--install-skills] [--replace] [--verify-mxc] [--write-policy <repo> --mode gate|advisory]\n  omgs review [--scope <file>] --repo-url <https-url> [--require-contract] [--skill-dir <dir>] [--mode gate|advisory] [--budget <n>] [--no-sensors] [--persona builder|inheritor|team] [--clone-root <dir>] [--out <run-dir>]\n  omgs batch init --list <file> --out <dir> [--require-contract] [--skill-dir <dir>] [--mode gate|advisory] [--budget <n>] [--no-sensors] [--persona builder|inheritor|team] [--clone-root <dir>]\n  omgs batch index --batch <batch.json> --out <dir>\n  omgs audit init [--scope <file>] --target <repo> [--require-contract] [--skill-dir <dir>] [--base <ref>] [--out <run-dir>] [--mode gate|advisory] [--budget <n>] [--no-sensors] [--persona builder|inheritor|team] [--hunter <id>] [--verifier <id>] [--fix-of <original-run>] [--clone-root <dir>]\n  omgs gate --target <checkout> --base <base-sha> --head <head-sha> [--run <dir>]\n  omgs stage --run <run-dir>\n    Only confirmed test_proven or higher with valid runner-attested proofs. Invalid proofs are excluded and reported; pending drafts stay in HANDOFF.md.\n  omgs handoff --run <run-dir> [--finding <id>]\n  omgs intent propose --run <run-dir>\n  omgs budget --run <run-dir> [--charge-calls <n>]\n  omgs bench score --cases <manifest> --runs <run-dir> [--runs <run-dir>]...\n  omgs validate (--findings | --candidates | --dispositions | --evaluation) <file>\n  omgs findings merge --run <run-dir> --from <file> [--from <file>]...\n  omgs fingerprint --attack-class <c> --entry-point <e> --sink <s> --boundary <b>\n  omgs prove --cmd <command> [--target <repo>] [--run <run-dir> [--finding <fingerprint>]] [--test <path> [--test-from <draft>]] [--inputs-from <selection.json>] [--expect-marker <MARKER>] [--replay <n>] [--tier 1|2] [--timeout-ms <n>] [--screenshots]\n  omgs approve --target <repo>\n  omgs report --findings <findings.json> --out <dir> [--repo <name>] [--ref <ref>] [--mode gate|advisory] [--sandbox <label>] [--persona builder|inheritor|team] [--hunters <n>] [--verifier <id>] [--agent-calls <n>] [--accounting role=tokens,cost-usd,duration-ms]... [--model role=name]...\n  omgs architecture --in <architecture.json> --out <dir>\n  omgs ledger migrate --run <run-dir>\n  omgs ledger ingest --ledger <file> --dispositions <file>\n  omgs ledger list --ledger <coverage-ledger.json>\n  omgs ledger add --ledger <coverage-ledger.json> --unit <id> --surface <s> [--classes a,b] [--status <status>] [--note <text>]\n  omgs ledger set --ledger <coverage-ledger.json> --unit <id> --status <status> [--evidence <ref>]... [--note <text>]\n  omgs critic --run <run-dir>\n  omgs status --run <run-dir> --stage <id> --state pending|active|done|failed [--label <l>] [--parent <id>] [--detail <d>] [--counter name=n]... [--log <m>]... [--accounting role=tokens,cost-usd,duration-ms]...\n  omgs attempt --run <run-dir> --event <event.json>\n  omgs attempt --run <run-dir> --resolve-blocker <id> --actor <actor> --reason <text> --replacement <attempt-id>\n  omgs watch --run <run-dir> [--max-ms <n>]\n  omgs route --run <run-dir> --role host|hunter|verifier|evaluator|guard [--model <label>] [--refused <model> --reason <text>] [--models <models.json>]\n  omgs intent list [--stack <s>] [--attack-class <c>]\n  omgs intent answer --target <repo> --id <id> --answer <text> --source <who> [--scope repo|<path>]\n  omgs check --target <repo> [--out <run-dir>]\n  omgs providers [--json]\n  omgs orchestrate --run <dir> [--out <dir>] [--target <repo> --fix <fingerprint> [--check-cmd <command>]... [--export <dir> | --apply | --draft-pr <owner/repo> --base <branch>]] [--provider local|ollama|lm-studio|claude|codex] [--model <name>] [--allow-external] [--context-tokens <n>] [--timeout-ms <n>]\n  omgs doctor [--live]\n  omgs update-check [--help]\n\nBoolean options: --apply, --json, --allow-external, --require-contract, --replace, --yes, --dry-run, --install-skills, --verify-mxc, --no-sensors, --screenshots and --live. Every other option takes a value. Use --opt=value when a value begins with --; free-text options also accept it as the next argument. Free-text values --help, -h and values beginning with --help= are refused as the next argument; use --opt=value.\n";
 
+/// Include installer entry points and ledger metadata in both forms of help.
+pub fn usage_lines() -> impl Iterator<Item = String> {
+    USAGE.trim_start_matches("omgs").lines().map(|line| {
+        let extra = if line.starts_with("  omgs ledger add ") {
+            " [--mapping <json>]"
+        } else if line.starts_with("  omgs ledger set ") {
+            " [--mapping <json>] [--attempt-ref <id>] [--blocker-ref <id>]"
+        } else { "" };
+        format!("{line}{extra}")
+    }).chain([
+        "  omgs coalition-anchor --directory <dir>".into(),
+        "  omgs install-self --to <dir> --staging <dir> --binary <name> --binary-sha256 <hash> [--mxc <name> --mxc-sha256 <hash>] [--license <name> --license-sha256 <hash>]".into(),
+    ])
+}
+
 pub fn usage() {
     crate::out::err(&format!("omgs {}", env!("CARGO_PKG_VERSION")));
-    for line in USAGE.trim_start_matches("omgs").lines() {
-        crate::out::err(line);
+    for line in usage_lines() {
+        crate::out::err(&line);
     }
 }
 
@@ -18,8 +33,8 @@ pub fn command(cmd: &str, args: &[String]) {
         |s| format!("  omgs {cmd} {s} "),
     );
     crate::out::err("Usage:");
-    for line in USAGE.lines().filter(|l| l.starts_with(&prefix)) {
-        crate::out::err(line);
+    for line in usage_lines().filter(|l| l.starts_with(&prefix)) {
+        crate::out::err(&line);
     }
     let detail = match cmd {
         "doctor" => "Reports the pinned sandbox backend, version, availability and any refusal reason. OMGS_SANDBOX_BACKEND accepts auto, mxc or an empty value. Other values block execution. --live checks isolation and runtime availability inside MXC.",

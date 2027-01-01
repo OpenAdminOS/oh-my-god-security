@@ -123,7 +123,7 @@ fn command_help(cmd: &str, args: &[String]) {
     omgs::help::command(cmd, args);
 }
 
-fn validate_options(cmd: &str, args: &[String]) -> Result<bool, String> {
+fn option_spec(cmd: &str, args: &[String]) -> Result<(&'static str, bool), String> {
     let (allowed, positional): (&str, bool) = match cmd {
         "setup" => ("--yes --from --dry-run --install-skills --replace --verify-mxc --write-policy --mode", false),
         "coalition-anchor" => ("--directory", false),
@@ -172,6 +172,8 @@ fn validate_options(cmd: &str, args: &[String]) -> Result<bool, String> {
             false,
         ),
         "scope" if args.first().is_some_and(|s|matches!(s.as_str(),"list"|"read"|"hash")) => ("--run --path",true),
+        "contract" | "cleanup" if args == ["--help"] || args == ["-h"] => ("", false),
+        "contract" | "cleanup" if args.first().is_some_and(|s| matches!(s.as_str(), "show" | "begin" | "finish")) => ("--run", true),
         "contract" | "cleanup" => ("--run --from", true),
         "attempt" => ("--run --event --resolve-blocker --actor --reason --replacement", false),
         "watch" => ("--run --max-ms", false),
@@ -194,6 +196,11 @@ fn validate_options(cmd: &str, args: &[String]) -> Result<bool, String> {
         }
         _ => return Err(format!("unknown command or subcommand '{cmd}'")),
     };
+    Ok((allowed, positional))
+}
+
+fn validate_options(cmd: &str, args: &[String]) -> Result<bool, String> {
+    let (allowed, positional) = option_spec(cmd, args)?;
     let mut help_requested = false;
     let mut seen = std::collections::HashSet::new();
     let mut i = usize::from(positional);
@@ -4546,9 +4553,6 @@ fn cmd_cleanup(args: &[String]) -> Result<(), String> {
         .map(String::as_str)
         .ok_or("cleanup requires register, release, resolve-proof, begin, finish or show")?;
     if ["begin", "finish", "show"].contains(&action) {
-        if flag(args, "--from").is_some() {
-            return Err("this cleanup action does not accept --from".into());
-        }
         return match action {
             "begin" => omgs::cleanup::begin(&run),
             "finish" => omgs::cleanup::finish(&run),
@@ -4597,9 +4601,6 @@ fn cmd_contract(args: &[String]) -> Result<(), String> {
         .map(String::as_str)
         .ok_or("contract requires lock, readiness, bind, pilot or show")?;
     if action == "show" {
-        if flag(args, "--from").is_some() {
-            return Err("show does not accept --from".into());
-        }
         let meta = omgs::runmeta::read(&run)?;
         let contract = omgs::contract::load(&meta)?.ok_or("no execution contract locked")?;
         omgs::out::line(&serde_json::to_string_pretty(&contract).map_err(|e| e.to_string())?);
@@ -5057,6 +5058,29 @@ mod cli_tests {
     ];
 
     #[test]
+    fn usage_matches_option_specs() {
+        for &(cmd, sub) in COMMANDS {
+            let mut args = Vec::new();
+            if !sub.is_empty() {
+                args.push(sub.to_owned());
+            }
+            let (options, _) = option_spec(cmd, &args).unwrap();
+            args.push("--help".into());
+            assert_eq!(validate_options(cmd, &args), Ok(true));
+            let prefix = format!("  omgs {} ", format!("{cmd} {sub}").trim_end());
+            let lines = omgs::help::usage_lines()
+                .filter(|line| line.starts_with(&prefix))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let shown = lines
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                .filter(|s| s.starts_with("--") && *s != "--help")
+                .collect::<BTreeSet<_>>();
+            assert_eq!(shown, options.split_whitespace().collect(), "{cmd} {sub}");
+        }
+    }
+
+    #[test]
     fn every_option_read_is_in_its_subcommand_allowlist() {
         let source = include_str!("main.rs")
             .split("#[cfg(test)]")
@@ -5082,6 +5106,9 @@ mod cli_tests {
                 }
                 ("doctor", _) => {
                     sections.push(("cmd_doctor_inner", function(source, "cmd_doctor_inner")));
+                }
+                ("contract", "show") | ("cleanup", "show" | "begin" | "finish") => {
+                    sections[0].1 = sections[0].1.split("let path = flag").next().unwrap();
                 }
                 ("validate", _) => {
                     sections.push((

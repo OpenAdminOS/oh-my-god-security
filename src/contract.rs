@@ -527,7 +527,12 @@ pub fn check_publication(m: &Map<String, Value>) -> Result<(), String> {
 
 pub fn check_model(m: &Map<String, Value>, role: &str, model: &str) -> Result<(), String> {
     if let Some(c) = load(m)? {
-        if c.roles.get(role).is_none_or(|e| e.model != model) {
+        let execution = c.roles.get(role).ok_or_else(|| {
+            format!(
+                "locked execution contract has no {role} role; declare it before locking a new run"
+            )
+        })?;
+        if execution.model != model {
             return Err("model label/route differs from locked execution contract".into());
         }
     }

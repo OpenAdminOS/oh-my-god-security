@@ -303,6 +303,9 @@ fn cli_route_refusal_records_blocker_without_fallback() {
             .output()
             .unwrap()
     };
+    let missing = call(&["route", "--role", "host", "--model", "local"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no host role"));
     let selected = call(&["route", "--role", "hunter"]);
     assert!(
         selected.status.success(),

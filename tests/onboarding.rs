@@ -20,6 +20,20 @@ fn readme_has_newcomer_headings() {
 #[test]
 fn every_subcommand_has_help_without_initializing_state() {
     for command in [
+        "contract",
+        "cleanup",
+        "scope",
+        "scope list",
+        "scope hash",
+        "scope read",
+        "findings",
+        "findings merge",
+        "handoff",
+        "stage",
+        "ledger ingest",
+        "intent propose",
+        "install-self",
+        "coalition-anchor",
         "identity",
         "artifact-check",
         "setup",
