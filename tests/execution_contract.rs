@@ -325,7 +325,17 @@ fn cli_route_refusal_records_blocker_without_fallback() {
     assert!(!call(&["route", "--role", "hunter", "--model", "cloud"])
         .status
         .success());
-    assert!(call(&["contract", "show"]).status.success());
+    for command in ["contract", "cleanup"] {
+        let shown = call(&[command, "show"]);
+        assert!(
+            shown.status.success(),
+            "{}",
+            String::from_utf8_lossy(&shown.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+        assert!(value.is_object());
+        assert!(shown.stdout.starts_with(b"{\n  "));
+    }
     let before = omgs::runmeta::read(&r.0).unwrap()["blocker_events"].clone();
     assert!(!call(&["route", "--role", "hunter"]).status.success());
     assert_eq!(omgs::runmeta::read(&r.0).unwrap()["blocker_events"], before);

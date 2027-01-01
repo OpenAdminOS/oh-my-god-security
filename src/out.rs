@@ -2,7 +2,27 @@
 use std::io::{self, Write};
 
 pub fn line(text: &str) {
-    println!("{}", crate::platform::escape_controls(text));
+    display_lines([crate::platform::escape_controls(text)]);
+}
+
+// Diagnostic output is best effort. A downstream reader may leave early,
+// but proof status and the record location must still reach stderr.
+fn display_lines(lines: impl IntoIterator<Item = String>) {
+    if let Err(e) = write_stdout(lines) {
+        err(&e);
+    }
+}
+
+fn write_stdout(lines: impl IntoIterator<Item = String>) -> Result<(), String> {
+    let mut stdout = io::stdout().lock();
+    for line in lines {
+        match writeln!(stdout, "{line}") {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => break,
+            Err(e) => return Err(format!("cannot write stdout: {e}")),
+        }
+    }
+    Ok(())
 }
 
 pub fn err(text: &str) {
@@ -24,9 +44,7 @@ pub fn text(text: &str) {
 
 /// Mark every captured line, including an unterminated final line.
 pub fn captured(text: &str) {
-    for line in captured_lines(text) {
-        println!("{line}");
-    }
+    display_lines(captured_lines(text));
 }
 
 fn captured_lines(text: &str) -> impl Iterator<Item = String> + '_ {
@@ -60,13 +78,11 @@ pub fn lines(text: &[String]) -> io::Result<()> {
 
 /// Keep serialized data valid without activating controls in display.
 pub fn json(value: &impl serde::Serialize) -> Result<(), String> {
-    line(&encode_json(value, false)?);
-    Ok(())
+    write_stdout([encode_json(value, false)?])
 }
 
 pub fn pretty_json(value: &impl serde::Serialize) -> Result<(), String> {
-    println!("{}", encode_json(value, true)?);
-    Ok(())
+    write_stdout([encode_json(value, true)?])
 }
 
 fn encode_json(value: &impl serde::Serialize, pretty: bool) -> Result<String, String> {
