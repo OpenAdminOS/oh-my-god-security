@@ -209,8 +209,12 @@ A working direct toolchain binary cannot make a
 failing shim pass this check. `TMPDIR` points to per-proof scratch; OMGS
 does not grant access to the host user cache for compiler discovery.
 Missing tools print `<runtime> not on host PATH`.
+Both doctor modes name host PATH folders and resolved symlink targets outside
+the readable roots and suggest a supported installation location. The live
+probe still checks the sandbox PATH, which may select another installation.
 Installed tools whose probes fail print
-`<runtime> on host PATH but failed to launch inside MXC` and a reason.
+`<runtime> on host PATH but failed to launch inside MXC` and a reason. Each captured
+line starts with `  | ` so probe output cannot impersonate a status line.
 Retain those exact lines and the proof startup diagnostic with the pending finding. No installation or
 unsandboxed fallback is attempted. Windows gets an explicit safe `PATHEXT`,
 scratch `CARGO_HOME`, the existing `RUSTUP_HOME` and `RUSTUP_AUTO_INSTALL=0`.

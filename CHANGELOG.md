@@ -31,6 +31,12 @@
   or return malformed output. Removed duplicate storage migration hints.
 - Fixed `scope read` to preserve line breaks and tabs while still escaping
   unsafe terminal controls.
+- Preserve proof and replay verdicts when output readers close. Refuse tier 2
+  approval if the consent preview or prompt cannot be written.
+- Restore parseable JSON for cleanup and contract displays and mark each
+  captured line in proof, replay and live doctor diagnostics.
+- Explain when a host tool or its symlink target is outside the sandbox’s
+  readable folders in both doctor modes.
 - Fixed remediation exports without a patch to report the remediation status
   and point to the saved fix proposal.
 - Enforced target scope for `orchestrate --fix`. Repeat `--check-cmd` to verify
