@@ -210,6 +210,14 @@ fn validate_held_checked(
     name: &str,
     check: &impl Fn() -> std::io::Result<()>,
 ) -> Result<(), String> {
+    validate_owner(root, name, check)?;
+    validate_layout(root, check)
+}
+fn validate_owner(
+    root: &File,
+    name: &str,
+    check: &impl Fn() -> std::io::Result<()>,
+) -> Result<(), String> {
     check().map_err(|e| e.to_string())?;
     platform::check_private_dir_handle(root).map_err(|e| e.to_string())?;
     let owner_file =
@@ -227,6 +235,9 @@ fn validate_held_checked(
     {
         return Err("scratch ownership record mismatch".into());
     }
+    Ok(())
+}
+fn validate_layout(root: &File, check: &impl Fn() -> std::io::Result<()>) -> Result<(), String> {
     for name in fs::names_checked(root, check).map_err(|e| e.to_string())? {
         check().map_err(|e| e.to_string())?;
         if ![LOCK, OWNER, PAYLOAD].iter().any(|n| name == *n) {
@@ -328,13 +339,16 @@ fn recover_held(
                 Err(e) if e.raw_os_error() == Some(32) => return Ok(()),
                 Err(e) => return Err(e.to_string()),
             };
-            validate_held_checked(&root, &name_text, check)?;
+            validate_owner(&root, &name_text, check)?;
+            // On Windows layout validation opens payload with DELETE access,
+            // incompatible with a live reader pinning its ancestors.
             let lock = open_lock(&root)?;
             match lock.try_lock() {
                 Ok(()) => {}
                 Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
                 Err(e) => return Err(e.to_string()),
             }
+            validate_layout(&root, check)?;
             let root = fs::pin_removal(&root).map_err(|e| e.to_string())?;
             validate_held_checked(&root, &name_text, check)?;
             after_validate();
@@ -712,21 +726,38 @@ mod usage {
 }
 
 #[cfg(test)]
+fn parent() -> PathBuf {
+    let parent = if cfg!(windows) {
+        platform::home().unwrap()
+    } else {
+        platform::temp_root().unwrap()
+    };
+    let root = parent.join(format!(
+        "omgs-scratch-test-{}",
+        platform::random_nonce().unwrap()
+    ));
+    platform::create_private_dir_new(&root).unwrap();
+    root
+}
+
+// Keep nested scratch allocations in the same private test directory without
+// changing OMGS_HOME for concurrent tests.
+#[cfg(test)]
+pub(crate) fn test_parent() -> PathBuf {
+    struct Parent(PathBuf);
+    impl Drop for Parent {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0.join(LOCK));
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+    thread_local!(static ROOT: Parent = Parent(parent()));
+    ROOT.with(|root| root.0.clone())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    fn parent() -> PathBuf {
-        let parent = if cfg!(windows) {
-            platform::home().unwrap()
-        } else {
-            platform::temp_root().unwrap()
-        };
-        let root = parent.join(format!(
-            "omgs-scratch-test-{}",
-            platform::random_nonce().unwrap()
-        ));
-        platform::create_private_dir_new(&root).unwrap();
-        root
-    }
     fn abandon(mut scratch: Scratch) -> PathBuf {
         scratch.lock.take().unwrap().unlock().unwrap();
         // Simulate termination without running the owner's Drop cleanup.
@@ -904,6 +935,24 @@ mod tests {
         }
         drop(parent_lock);
         drop(scratch);
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recovery_skips_payload_pinned_by_active_reader() {
+        let parent = parent();
+        let active = Scratch::create_in(&parent, "fix", |_| Ok(())).unwrap();
+        // Hold the same no-delete-share pin as a metadata reader throughout recovery.
+        let pin = platform::StagingDir::open(&active.path()).unwrap();
+        let warnings =
+            crate::runmeta::with_lock_file(&parent.join(LOCK), || recover_in(&parent)).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(active.path().is_dir());
+        drop(pin);
+        let abandoned = abandon(active);
+        assert!(recover_in(&parent).unwrap().is_empty());
+        assert!(!abandoned.exists());
         std::fs::remove_dir_all(parent).unwrap();
     }
 

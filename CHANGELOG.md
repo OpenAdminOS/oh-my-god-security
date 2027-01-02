@@ -46,6 +46,8 @@
   retry rate limits and outages once after three seconds if time and budget allow.
 - Recognize offline databases downloaded by current and older OSV-Scanner releases.
 - Keep scans running when temporary files disappear during scratch usage checks.
+- Prevent Windows scratch recovery from blocking metadata reads in another
+  active command.
 - Added a reminder to check for Gitleaks 8.23.0 or newer when scans fail
   or return malformed output. Removed duplicate storage migration hints.
 - Keep macOS commands starting when another launchd job disappears during recovery.
