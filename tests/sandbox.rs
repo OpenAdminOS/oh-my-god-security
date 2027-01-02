@@ -1492,7 +1492,11 @@ fn sensors_execute_resolved_paths_even_with_a_poisoned_current_directory() {
         std::fs::Permissions::from_mode(0o775),
     )
     .unwrap();
-    std::fs::write(install.join("semgrep"), "#!/bin/sh\nexec pysemgrep\n").unwrap();
+    let launcher = format!(
+        "#!/bin/sh\n[ \"$PATH\" = '{}:/usr/bin:/bin:/usr/sbin:/sbin' ] || exit 78\nexec pysemgrep\n",
+        install.display()
+    );
+    std::fs::write(install.join("semgrep"), launcher).unwrap();
     std::fs::set_permissions(
         install.join("semgrep"),
         std::fs::Permissions::from_mode(0o755),

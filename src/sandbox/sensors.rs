@@ -116,10 +116,11 @@ fn scan(
     if req.semgrep {
         let venv = runtime.python.as_ref().and_then(|p| p.venv.as_deref());
         let helper = semgrep_helper(&executable, venv)?;
-        // Semgrep re-execs pysemgrep by name. Never search another install.
+        // Semgrep re-execs pysemgrep by name. Keep system tools available to MXC.
+        let bin = helper.parent().unwrap().display();
         req.env.retain(|s| !s.starts_with("PATH="));
         req.env
-            .push(format!("PATH={}", helper.parent().unwrap().display()));
+            .push(format!("PATH={bin}:/usr/bin:/bin:/usr/sbin:/sbin"));
         readonly.push(helper);
     }
     if let Some(python) = runtime.python {
@@ -979,24 +980,31 @@ struct PythonRuntime {
 #[cfg(unix)]
 fn semgrep_helper(executable: &Path, venv: Option<&Path>) -> Result<PathBuf, String> {
     let unsafe_helper = "unsafe pysemgrep helper; sensor not run";
-    let sibling = executable.with_file_name("pysemgrep");
-    let fallback = venv.map(|prefix| prefix.join("bin/pysemgrep"));
-    for helper in [Some(sibling), fallback].into_iter().flatten() {
-        // Only absence allows fallback. A dangling symlink is unsafe.
-        match std::fs::symlink_metadata(&helper) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Ok(meta) if meta.is_file() => {}
-            _ => return Err(unsafe_helper.into()),
-        }
-        if helper.to_str().is_none_or(|s| s.contains(':'))
-            || std::fs::canonicalize(&helper).map_err(|_| unsafe_helper)? != helper
-            || !platform::is_executable(&helper)
+    let missing = "missing pysemgrep helper; sensor not run";
+    let check = |helper: PathBuf| match helper.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(meta)
+            if meta.is_file()
+                && helper.to_str().is_some_and(|s| !s.contains(':'))
+                && platform::is_executable(&helper) =>
         {
-            return Err(unsafe_helper.into());
+            Ok(Some(helper))
         }
+        _ => Err(unsafe_helper),
+    };
+    if let Some(helper) = check(executable.with_file_name("pysemgrep"))? {
         return Ok(helper);
     }
-    Err("missing pysemgrep helper; sensor not run".into())
+    // Only the interpreter's venv prefix may be an alias.
+    let prefix = venv
+        .ok_or(missing)?
+        .canonicalize()
+        .map_err(|_| unsafe_helper)?;
+    let bin = prefix.join("bin");
+    if !bin.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Err(unsafe_helper.into());
+    }
+    check(bin.join("pysemgrep"))?.ok_or_else(|| missing.into())
 }
 
 fn scanner_runtime_roots(executable: &Path, semgrep: bool) -> Result<ScannerRuntime, String> {
@@ -1581,7 +1589,9 @@ mod tests {
         let root = root.canonicalize().unwrap();
         let prefix = root.join("venv");
         let scanner = root.join("semgrep");
-        let python = prefix.join("bin/python");
+        let alias = root.join("alias");
+        symlink(&prefix, &alias).unwrap();
+        let python = alias.join("bin/python");
         std::fs::write(&python, "").unwrap();
         std::fs::write(prefix.join("pyvenv.cfg"), "version = 3.13.2").unwrap();
         std::fs::write(&scanner, format!("#!{}\n", python.display())).unwrap();
@@ -1598,15 +1608,28 @@ mod tests {
         let decoy = root.join("decoy");
         std::fs::copy(&python, &decoy).unwrap();
         std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let unsafe_helper = "unsafe pysemgrep helper; sensor not run";
+        symlink(&decoy, &helper).unwrap();
+        assert_eq!(resolve().unwrap_err(), unsafe_helper);
+        std::fs::remove_file(&helper).unwrap();
         std::fs::copy(&decoy, &helper).unwrap();
         assert_eq!(resolve().unwrap(), helper);
-        symlink(&decoy, root.join("pysemgrep")).unwrap();
-        assert_eq!(
-            resolve().unwrap_err(),
-            "unsafe pysemgrep helper; sensor not run"
-        );
+
+        let sibling = root.join("pysemgrep");
+        symlink(&decoy, &sibling).unwrap();
+        assert_eq!(resolve().unwrap_err(), unsafe_helper);
         std::fs::remove_file(decoy).unwrap();
-        assert!(resolve().is_err());
+        assert_eq!(resolve().unwrap_err(), unsafe_helper);
+        std::fs::remove_file(&sibling).unwrap();
+
+        let outside = root.join("outside");
+        std::fs::rename(prefix.join("bin"), &outside).unwrap();
+        symlink(&outside, prefix.join("bin")).unwrap();
+        assert_eq!(resolve().unwrap_err(), unsafe_helper);
+        std::fs::remove_file(alias).unwrap();
+        assert_eq!(resolve().unwrap_err(), unsafe_helper);
+        std::fs::copy(outside.join("pysemgrep"), &sibling).unwrap();
+        assert_eq!(resolve().unwrap(), sibling);
     }
 
     #[cfg(unix)]
