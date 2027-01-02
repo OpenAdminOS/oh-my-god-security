@@ -31,6 +31,7 @@ Example (replace the source ref and approved identity):
     "exclude": [{"type": "path", "path": "src/private"}]
   },
   "roles": {
+    "host": {"provider": "ollama", "model": "approved-model", "location": "macmini"},
     "hunter": {"provider": "ollama", "model": "approved-model", "location": "macmini"},
     "verifier": {"provider": "ollama", "model": "approved-model", "location": "macmini"},
     "evaluator": {"provider": "ollama", "model": "approved-model", "location": "macmini"}

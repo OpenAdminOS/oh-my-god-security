@@ -118,7 +118,9 @@ before relying on routing behavior.
 
 ## PowerShell, module libraries and other stacks
 
-The earlier HTTP examples are stack examples, not a prerequisite. For PowerShell, read manifests
+For shell deployment scripts, map `credential_handling` from secret inputs to command
+arguments, tracing and logs. Identify who can read each destination without using real secrets.
+For PowerShell, read manifests
 and `FunctionsToExport`, public/private functions, dot-sourcing and sample consumers as text.
 Map parameter binding, pipeline input, JSON conversion, certificate handling, filesystem writes,
 privileged cmdlets and external service calls. For Azure Functions, read bindings, authLevel,

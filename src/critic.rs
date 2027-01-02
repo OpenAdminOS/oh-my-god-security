@@ -153,10 +153,7 @@ pub fn critique(
     candidates: &[SourcedCandidate],
     findings: &FindingsFile,
 ) -> CriticReport {
-    let mut gaps = Vec::new();
-    for e in validate(findings) {
-        gaps.push(format!("findings {e}"));
-    }
+    let mut gaps = validate(findings);
     for e in validate_ledger(ledger) {
         gaps.push(format!("ledger {e}"));
     }
@@ -423,6 +420,14 @@ fn critique_dir_inner(
         );
     }
     let mut report = critique(&ledger, names.len(), &candidates, findings);
+    for finding in &findings.findings {
+        if finding.verdict == crate::model::Verdict::NeedsValidation {
+            report.gaps.push(format!(
+                "{} needs_validation: {}",
+                finding.fingerprint, finding.title
+            ));
+        }
+    }
     // audit init retains descriptions, while ledger notes can change on review.
     // Match only the fixed prefixes, never the sampled paths in the suffix.
     if let Some(inventory) = meta.get("inventory_gaps") {

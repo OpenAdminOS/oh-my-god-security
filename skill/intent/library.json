@@ -43,6 +43,14 @@
       "answers": ["one signed provider, replay refused", "any caller with the URL", "internal network only"]
     },
     {
+      "id": "script.credential-visibility",
+      "stacks": ["shell", "powershell"],
+      "attack_classes": ["credential_handling"],
+      "question": "Which principals may see deployment credentials in process arguments, traces or logs?",
+      "why": "Process listings and deployment logs can have different readers from the secret store.",
+      "answers": ["deployment identity only", "named operators only"]
+    },
+    {
       "id": "feed.lower-security-minimum",
       "stacks": ["powershell"],
       "attack_classes": ["feed_to_policy_write", "credential_handling"],

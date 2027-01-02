@@ -4,7 +4,8 @@
   "properties": {
     "hunter": {
       "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "pattern": "\\S"
     },
     "units": {
       "type": "array",
@@ -14,7 +15,8 @@
         "properties": {
           "unit_id": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "pattern": "\\S"
           },
           "disposition": {
             "enum": [
@@ -29,7 +31,8 @@
             "type": "array",
             "items": {
               "type": "string",
-              "minLength": 1
+              "minLength": 1,
+              "pattern": "\\S"
             }
           },
           "note": {
@@ -38,16 +41,21 @@
           },
           "attempt_ref": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "pattern": "\\S"
           },
           "blocker_ref": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "pattern": "\\S"
           }
         },
         "allOf": [{
           "if": { "properties": { "disposition": { "enum": ["blocked", "deferred", "out_of_scope"] } } },
           "then": { "properties": { "note": { "pattern": "\\S" } } }
+        }, {
+          "if": { "properties": { "disposition": { "enum": ["candidate", "covered"] } } },
+          "then": { "properties": { "evidence": { "minItems": 1 } } }
         }],
         "required": [
           "unit_id",

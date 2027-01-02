@@ -37,7 +37,7 @@ For signer and version trust on a privileged installer, prove the decision logic
 
 ## Intent questions
 
-When a record turns on intent, set its `intent_id` to one of these library questions instead of writing a new one, so one recorded answer resolves every record that asks it (`omgs intent list` shows them all):
+Hunters copy the relevant question into `intent_question`. Only verifiers set `intent_id` on findings.
 
 - `local.privileged-delete-scope`: Which directories may this tool delete from, and may the user control any parent of those paths?
 - `local.installer-signer`: Must every installed payload be signed by one expected team and match the requested version?

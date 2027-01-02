@@ -124,7 +124,7 @@ fn command_help(cmd: &str, args: &[String]) {
     omgs::help::command(cmd, args);
 }
 
-fn validate_options(cmd: &str, args: &[String]) -> Result<bool, String> {
+fn option_spec(cmd: &str, args: &[String]) -> Result<(&'static str, bool), String> {
     let (allowed, positional): (&str, bool) = match cmd {
         "setup" => ("--yes --from --dry-run --install-skills --replace --verify-mxc --write-policy --mode", false),
         "coalition-anchor" => ("--directory", false),
@@ -173,7 +173,11 @@ fn validate_options(cmd: &str, args: &[String]) -> Result<bool, String> {
             false,
         ),
         "scope" if args.first().is_some_and(|s|matches!(s.as_str(),"list"|"read"|"hash")) => ("--run --path",true),
-        "contract" | "cleanup" => ("--run --from", true),
+        "contract" | "cleanup" if args == ["--help"] || args == ["-h"] => ("", false),
+        "contract" if args.first().is_some_and(|s| s == "show") => ("--run", true),
+        "contract" if args.first().is_some_and(|s| matches!(s.as_str(), "lock" | "readiness" | "bind" | "pilot")) => ("--run --from", true),
+        "cleanup" if args.first().is_some_and(|s| matches!(s.as_str(), "show" | "begin" | "finish")) => ("--run", true),
+        "cleanup" if args.first().is_some_and(|s| matches!(s.as_str(), "register" | "release" | "resolve-proof")) => ("--run --from", true),
         "attempt" => ("--run --event --resolve-blocker --actor --reason --replacement", false),
         "watch" => ("--run --max-ms", false),
         "route" => ("--run --role --refused --reason --models --model", false),
@@ -195,6 +199,11 @@ fn validate_options(cmd: &str, args: &[String]) -> Result<bool, String> {
         }
         _ => return Err(format!("unknown command or subcommand '{cmd}'")),
     };
+    Ok((allowed, positional))
+}
+
+fn validate_options(cmd: &str, args: &[String]) -> Result<bool, String> {
+    let (allowed, positional) = option_spec(cmd, args)?;
     let mut help_requested = false;
     let mut seen = std::collections::HashSet::new();
     let mut i = usize::from(positional);
@@ -627,7 +636,15 @@ fn cmd_validate_locked(args: &[String]) -> Result<(), String> {
                     omgs::adjudication::dispositions(&text)?;
                 }
                 _ => {
-                    omgs::adjudication::parse(&text)?;
+                    let evaluation = omgs::adjudication::parse(&text)?;
+                    if evaluation.attempt.is_none() {
+                        return Err("evaluation.attempt is required for new reviews; name the independent evaluator attempt".into());
+                    }
+                    for (i, decision) in evaluation.decisions.iter().enumerate() {
+                        if decision.decision == "uphold" && decision.upheld.is_none() {
+                            return Err(format!("evaluation.decisions[{i}].upheld is required for an uphold decision"));
+                        }
+                    }
                 }
             }
             omgs::out::line(&format!("valid: {kind}"));
@@ -636,6 +653,7 @@ fn cmd_validate_locked(args: &[String]) -> Result<(), String> {
     }
     let path = flag(args, "--findings").unwrap();
     let file = read_findings(&path)?;
+    file.check_required_fields()?;
     let dir = Path::new(&path)
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -645,6 +663,10 @@ fn cmd_validate_locked(args: &[String]) -> Result<(), String> {
         &file,
         &omgs::runmeta::read_optional(dir)?.unwrap_or_default(),
     )?;
+    if view.awaiting_completion {
+        omgs::out::err("awaiting completion: finalize drafts and have the host complete the verifier attempt before validating again");
+        return Err("__EXIT3__".into());
+    }
     let errors = view.validation_errors();
     if errors.is_empty() {
         omgs::out::line(&format!(
@@ -4424,7 +4446,7 @@ fn cmd_route(args: &[String]) -> Result<(), String> {
                 c.roles
                     .get(&role)
                     .map(|e| e.model.clone())
-                    .ok_or_else(|| "role absent from execution contract".to_string())
+                    .ok_or_else(|| omgs::contract::missing_role(&role))
             }
         } else if default_route && !refused.is_empty() {
             Err(format!(
@@ -4630,9 +4652,6 @@ fn cmd_cleanup(args: &[String]) -> Result<(), String> {
         .map(String::as_str)
         .ok_or("cleanup requires register, release, resolve-proof, begin, finish or show")?;
     if ["begin", "finish", "show"].contains(&action) {
-        if flag(args, "--from").is_some() {
-            return Err("this cleanup action does not accept --from".into());
-        }
         return match action {
             "begin" => omgs::cleanup::begin(&run),
             "finish" => omgs::cleanup::finish(&run),
@@ -4675,9 +4694,6 @@ fn cmd_contract(args: &[String]) -> Result<(), String> {
         .map(String::as_str)
         .ok_or("contract requires lock, readiness, bind, pilot or show")?;
     if action == "show" {
-        if flag(args, "--from").is_some() {
-            return Err("show does not accept --from".into());
-        }
         let meta = omgs::runmeta::read(&run)?;
         let contract = omgs::contract::load(&meta)?.ok_or("no execution contract locked")?;
         return omgs::out::pretty_json(&contract);
@@ -5168,6 +5184,39 @@ mod cli_tests {
     ];
 
     #[test]
+    fn usage_matches_option_specs() {
+        for &(cmd, sub) in COMMANDS {
+            let mut args = Vec::new();
+            if !sub.is_empty() {
+                args.push(sub.to_owned());
+            }
+            let (options, _) = option_spec(cmd, &args).unwrap();
+            args.push("--help".into());
+            assert_eq!(validate_options(cmd, &args), Ok(true));
+            let prefix = format!("  omgs {} ", format!("{cmd} {sub}").trim_end());
+            let lines = omgs::help::usage_lines()
+                .filter(|line| line.starts_with(&prefix))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut shown = BTreeSet::new();
+            let mut words = lines
+                .split_whitespace()
+                .map(|word| word.trim_matches(['[', ']', '(', ')']))
+                .peekable();
+            while let Some(option) = words.next() {
+                if option.starts_with("--") && option != "--help" {
+                    let takes_value = words
+                        .peek()
+                        .is_some_and(|word| !word.starts_with("--") && *word != "|");
+                    assert_eq!(takes_value, !boolean_option(option), "{cmd} {sub} {option}");
+                    shown.insert(option);
+                }
+            }
+            assert_eq!(shown, options.split_whitespace().collect(), "{cmd} {sub}");
+        }
+    }
+
+    #[test]
     fn every_option_read_is_in_its_subcommand_allowlist() {
         let source = include_str!("main.rs")
             .split("#[cfg(test)]")
@@ -5193,6 +5242,9 @@ mod cli_tests {
                 }
                 ("doctor", _) => {
                     sections.push(("cmd_doctor_inner", function(source, "cmd_doctor_inner")));
+                }
+                ("contract", "show") | ("cleanup", "show" | "begin" | "finish") => {
+                    sections[0].1 = sections[0].1.split("let path = flag").next().unwrap();
                 }
                 ("validate", _) => {
                     sections.push((
@@ -5377,10 +5429,10 @@ mod cli_tests {
 mod inventory_regressions {
     #[test]
     fn size_limit_is_persisted_as_a_coverage_gap() {
-        let dir = omgs::platform::temp_root()
-            .unwrap()
-            .join(format!("omgs-inventory-limit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = omgs::platform::temp_root().unwrap().join(format!(
+            "omgs-inventory-limit-{}",
+            omgs::platform::random_nonce().unwrap()
+        ));
         let target = dir.join("repo");
         let run = dir.join("run");
         omgs::platform::create_private_dir(&dir).unwrap();
@@ -5443,10 +5495,10 @@ mod inventory_regressions {
 
     #[test]
     fn linked_javascript_and_deep_python_remain_explicit_report_gaps() {
-        let dir = omgs::platform::temp_root()
-            .unwrap()
-            .join(format!("omgs-inventory-omissions-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = omgs::platform::temp_root().unwrap().join(format!(
+            "omgs-inventory-omissions-{}",
+            omgs::platform::random_nonce().unwrap()
+        ));
         omgs::platform::create_private_dir(&dir).unwrap();
         let target = dir.join("repo");
         let external = dir.join("external");

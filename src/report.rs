@@ -1824,10 +1824,14 @@ pub fn publish_prepared(
     let transaction = |m: &mut serde_json::Map<String, serde_json::Value>| {
         let mut writes = crate::runmeta::Transaction::default();
         if let Some(n) = calls {
+            let receipts = crate::attempts::dispatch_count(m)?;
             let old = m
                 .get("agent_calls_used")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
+            if (old > 0 || receipts > 0) && u64::from(n) != old {
+                crate::out::err(&format!("warning: --agent-calls {n} differs from recorded usage for this run ({old} calls, {receipts} dispatch receipts)"));
+            }
             if u64::from(n) < old {
                 return Err("--agent-calls cannot decrease recorded usage".into());
             }

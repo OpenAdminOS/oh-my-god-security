@@ -184,7 +184,12 @@ pub fn stack_attack_classes(stack: &str) -> Vec<&'static str> {
             "export_integrity",
             "unbounded_import_recursion",
         ],
-        "shell" => vec!["shell_injection", "path_traversal", "download_integrity"],
+        "shell" => vec![
+            "shell_injection",
+            "path_traversal",
+            "download_integrity",
+            "credential_handling",
+        ],
         "iac" => vec![
             "identity_binding",
             "secret_disclosure",

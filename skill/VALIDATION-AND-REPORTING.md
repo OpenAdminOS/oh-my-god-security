@@ -180,20 +180,20 @@ reference; do not auto-apply a fix.
 
 ## Validate, render, and hand off
 
-Use `omgs fingerprint` after any identity correction, then `omgs validate --findings
-<run-dir>/findings.json` over the final records. Then run `omgs critic --run <run-dir>`: it
-checks the ledger, `candidates*.json` and `findings.json`. Exit 1 means unfinished work (a unit
-still `planned` or `candidate`, a `covered` unit without evidence, a candidate no finding accounts
-for, a finding whose verifier hunted one of its candidates, a finding no unit cites as evidence).
-For dependency units, retain the scanner's `description`. Record a separate reason in
-`note` when deferring, blocking or excluding a match. A withdrawn advisory still has a unit.
-Close each gap in the ledger with `omgs ledger set` (evidence or a note) or by verifying the missing
-candidate; never present open gaps as a completed review. A budget or provider block may require
-a partial handoff with every gap visible, as described in [PIPELINE.md](PIPELINE.md). `omgs report`
-also runs the critic and prints its result in
-the report. Resolve schema errors, duplicate identity conflicts, missing evidence, invalid
-severity/verdict combinations, and inconsistent tiers before `omgs report`. A validator pass checks
-structure and deterministic consistency, not the truth of an agent's claim.
+After identity changes run `omgs fingerprint`, then validate final records with
+`omgs validate --findings <run-dir>/findings.json`. Exit 3 means verification is pending and
+validation has not passed. Exit 3 from `prove` means no proof ran.
+Run `omgs critic --run <run-dir>` to check the ledger, `candidates*.json` and `findings.json`.
+Exit 1 means unfinished work, such as planned, blocked, deferred or candidate units,
+missing evidence, unaccounted candidates, self-verification or findings without ledger citations.
+A valid `needs_validation` record fails both critic modes. Never change its verdict to pass.
+Keep dependency units and scanner `description` even for withdrawn advisories. Give a separate
+reason in `note` for `blocked`, `deferred` or `out_of_scope` units.
+Resolve coverage gaps with `omgs ledger set` or verify the missing candidate. For pending records,
+budget or provider blocks, the host runs `omgs report` with unfinished work visible in a partial
+handoff per [PIPELINE.md](PIPELINE.md). The report includes the critic result.
+For new records, resolve schema errors, duplicate identities, missing evidence and inconsistent
+severities, verdicts or tiers. Validation checks consistency, not the truth of a claim.
 
 The CLI renders `findings.json`, SARIF, `REPORT.md`, and `REPORT.html` from the same verified
 records outside the target. Check that the offline HTML escapes target text, embeds no scripts from

@@ -17,8 +17,8 @@ reroute is recorded in the run metadata and the report. A
 reroute never merges roles: a hunter rerouted to the verifier's model still runs as a separate agent
 from the verifier. When `omgs route` exits 1 the role has no usable model (every fallback refused,
 or none is configured for it); the blocker is recorded in the run metadata, so stop that role
-instead of stalling. Exit 2 means the command itself failed, for example a missing or malformed
-`models.json`.
+instead of stalling. Exit 2 means the command itself failed, for example due to malformed
+`models.json`. Without a configuration file, the default route remains available until refusal.
 
 ### Batch reviews
 
@@ -72,10 +72,11 @@ describes sandbox settings. `budget_profile` records the effective budget select
 
 Before every dispatch, charge exactly once using a dispatch receipt below or the legacy
 `omgs budget --run OUTPUT_DIR --charge-calls 1` command. Never use both for the same turn.
-Proofs charge themselves. Report `--agent-calls` is an absolute local cumulative count, never a
-delta;
-it cannot reduce recorded usage. Reports, indexes and handoffs show calls plus proofs and remaining
-family allowance. Do not charge the same calls again during reporting.
+Proofs charge themselves. Report `--agent-calls` sets the cumulative local count and cannot
+reduce recorded usage. The first total is quiet on an uncharged run. Once calls are recorded,
+the CLI warns if the supplied total differs from local usage, including manual charges.
+The receipt count stays visible.
+Reports, indexes and handoffs show calls plus proofs and remaining family allowance.
 
 `omgs route --run OUTPUT_DIR --role verifier --refused MODEL --reason "provider block: reason"`
 records the event even without models.json. Exit 1 means recorded with no route available, not lost
@@ -159,8 +160,9 @@ double counting. Unknown usage must remain unknown after a stop.
 
 Record observed identities before reporting with
 `omgs route --run OUTPUT_DIR --role host --model LABEL`, repeating for hunter, verifier,
-evaluator and guard. This records an observation, without dispatching work, choosing a retry or
-resolving blockers. Report accepts the same roles with `--model role=LABEL`; invalid-role errors
+evaluator and guard as applicable. Declare each observed role before locking the contract.
+Recording an identity does not dispatch work, choose a retry or resolve blockers.
+Report accepts the same roles with `--model role=LABEL`; invalid-role errors
 list them. Host usage can be reported with the `host` accounting role.
 
 For an initial dispatch or an authorized continuation, the host may submit a `dispatch` event

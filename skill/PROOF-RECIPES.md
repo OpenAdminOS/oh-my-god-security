@@ -2,10 +2,10 @@
 
 ## Proof by default: per-stack recipes
 
-For every candidate, attempt the cheapest decisive local sandbox proof within its budget. Give the
-hunter the recipe and scope; the verifier checks its harness against real source. Run
-`omgs doctor --live` first. `toolchains reachable inside the sandbox` means a version command
-launched, not merely that an executable exists. Doctor probes `sh` too. Record its exact
+For unresolved claims, attempt the cheapest decisive local sandbox proof within scope, consent
+and budget. If none can decide, record `needs_validation` and the reason. Check the harness
+against real source. Run `omgs doctor --live` first. Reachable tools (including `sh`) launched
+a version command in the sandbox. Record the exact
 `<runtime> not on host PATH` or `<runtime> on host PATH but failed to launch inside MXC` line and
 reason, plus `omgs prove` startup output or its exit-3 `needs_validation` reason. Missing runtimes
 or local modules, refused OS tiers, DLL initialization failures, syntax/build errors, and exhausted

@@ -24,8 +24,8 @@ candidate. All target execution still goes through `omgs prove` under the shared
 
 Stop on a complete candidate, a traced effective control, a precise blocker, or budget exhaustion.
 Return an explicit disposition for every assigned unit, including no-candidate results and the
-control that decided them. Secret and dependency sensors are deterministic inputs, not model hunting
-assignments.
+control that decided them. Do not repeat sensor scans. Trace assigned code hits to
+their controls and effects, then record evidence or the precise reason for their disposition.
 
 ## Candidate contract
 
@@ -61,8 +61,11 @@ listing the registered names. New identifiers require a registry update before u
 not change accountability or exclusion rules. An intent filter accepts every registered class
 and explicitly reports when it has no questions.
 
-A partially examined unit declares `partial: true` and references separate `residual_units` before
-closure. Preserve every unexamined operation there. Stack and operation checklists use explicit
+For partial coverage, tell the host which operations remain. Before closure the host creates
+separate ledger units for them and runs
+`omgs ledger set --ledger OUTPUT_DIR/coverage-ledger.json --unit <id> --status planned
+--mapping '{"partial":true,"residual_units":["remaining-unit"]}'` on the original unit.
+Keep these fields out of dispositions. Stack and operation checklists use explicit
 `child_units`; never assign their broad scope as duplicate candidate ownership. Read the source to
 complete operation enumeration; unknown syntax remains blocked. Declare ownership using
 `scope_paths: [{"path":"src#ipc/Decision.swift","operation":"read"}]`. The optional operation
@@ -107,6 +110,11 @@ at `schemas/dispositions.schema.json`. The host ingests a complete handoff atomi
 `omgs ledger ingest --ledger OUTPUT_DIR/coverage-ledger.json
 --dispositions OUTPUT_DIR/dispositions-HUNTER.json`. Candidate dispositions map to `covered` with
 evidence, meaning examined and handed to verification, never confirmed or safe.
+
+For another authorized handoff by the same hunter, the host supplies fresh paired names such
+as `candidates-red-2.json` and `dispositions-red-2.json` in the output manifest. Keep `hunter`
+unchanged. Validate both and ingest only the new dispositions. Preserve prior files and evidence,
+avoid duplicate fingerprints and reconcile any revisited units before replacing their status.
 
 Hunters must not execute any probe, including synthetic non-target probes on the host. Hand all
 execution plans to the verifier for `omgs prove`. Context isolation is a host obligation, not an OS

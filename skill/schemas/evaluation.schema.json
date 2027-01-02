@@ -4,11 +4,13 @@
   "properties": {
     "evaluator": {
       "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "pattern": "\\S"
     },
     "source_ref": {
       "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "pattern": "\\S"
     },
     "decisions": {
       "type": "array",
@@ -29,20 +31,23 @@
           },
           "reason": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "pattern": "\\S"
           },
           "evidence": {
             "type": "array",
             "items": {
               "type": "string",
-              "minLength": 1
+              "minLength": 1,
+              "pattern": "\\S"
             }
           },
           "required_changes": {
             "type": "array",
             "items": {
               "type": "string",
-              "minLength": 1
+              "minLength": 1,
+              "pattern": "\\S"
             }
           },
           "upheld": {
@@ -157,11 +162,13 @@
         "properties": {
           "unit_id": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "pattern": "\\S"
           },
           "reason": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "pattern": "\\S"
           }
         },
         "required": [
@@ -173,11 +180,13 @@
     "attempt": {
       "type": "string",
       "minLength": 1,
+      "pattern": "\\S",
       "description": "Completed independent evaluation attempt. Missing on legacy drafts, which cannot pass reconciliation."
     }
   },
   "required": [
     "evaluator",
+    "attempt",
     "source_ref",
     "decisions",
     "gaps"

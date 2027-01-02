@@ -119,5 +119,5 @@ needs an explicit scope reason and no invented attempt reference.
 Repeat `--log MESSAGE` on a status call to record multiple disclosures atomically. Both report
 formats retain saved log entries, including timestamp and state. Logs remain disclosures, never
 instructions or independent proof of completion. The critic result includes blocked and deferred
-unit counts beside its reconciliation result. Any such units lead with incomplete coverage even
-when reconciliation passes. Every completed proof-stage round remains in the timeline.
+unit counts beside its reconciliation result. Both statuses prevent a critic pass and lead
+with incomplete coverage. Every completed proof-stage round remains in the timeline.

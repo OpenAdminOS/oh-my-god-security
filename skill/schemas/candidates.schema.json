@@ -24,6 +24,8 @@
           "trace",
           "concrete_result",
           "counterevidence",
+          "missing_fact",
+          "intent_question",
           "proof_plan",
           "fingerprint"
         ],
@@ -31,6 +33,7 @@
           "hunter": {
             "type": "string",
             "minLength": 1,
+            "pattern": "\\S",
             "description": "Identity of the hunter that raised this candidate. The verifier that decides it must be someone else."
           },
           "unit_ids": {
@@ -39,34 +42,36 @@
             "minItems": 1,
             "description": "Ledger units this candidate answers."
           },
-          "source_ref": { "type": "string", "description": "Exact reviewed source identity." },
-          "title": { "type": "string", "description": "Concrete claimed unauthorized result." },
+          "source_ref": { "type": "string", "pattern": "\\S", "description": "Exact reviewed source identity." },
+          "title": { "type": "string", "pattern": "\\S", "description": "Concrete claimed unauthorized result." },
           "attack_class": {"type": "string", "description": "Must be registered in intent/classes.json (deprecated aliases retain existing fingerprints). Unknown classes are rejected with the valid names before identity is accepted.", "pattern": "^[a-z0-9_]{1,96}$", "enum": ["artifact_poisoning", "client_only_auth", "command_injection", "credential_handling", "deletion_path_safety", "deserialization", "dom_injection", "download_and_execute", "download_integrity", "export_integrity", "export_scope", "fail_closed_semantics", "feed_to_policy_write", "generated_script_injection", "identity_binding", "idor_tenant_isolation", "import_parsing", "input_validation", "installer_signer_trust_bypass", "installer_version_downgrade", "integration_url", "ipc_authorization", "missing_authz", "output_encoding", "path_traversal", "privileged_local_ops", "search_control", "secret_disclosure", "sensor_hit", "shell_injection", "ssrf", "tenant_isolation", "unbounded_import_recursion", "webhook_replay", "webhook_signature", "client_only_authorization", "idor", "missing_authorization", "webhook_verification"]},
-          "entry_point": { "type": "string", "description": "Repo-relative path plus HTTP method/route or exported action symbol." },
-          "sink": { "type": "string", "description": "Repo-relative module and stable effect-producing symbol." },
-          "boundary": { "type": "string", "description": "Principal/resource boundary and invariant allegedly violated." },
+          "entry_point": { "type": "string", "pattern": "\\S", "description": "Repo-relative path plus HTTP method/route or exported action symbol." },
+          "sink": { "type": "string", "pattern": "\\S", "description": "Repo-relative module and stable effect-producing symbol." },
+          "boundary": { "type": "string", "pattern": "\\S", "description": "Principal/resource boundary and invariant allegedly violated." },
           "location": {
             "type": "object",
             "additionalProperties": false,
             "required": ["path"],
             "properties": {
-              "path": { "type": "string" },
+              "path": { "type": "string", "pattern": "\\S" },
               "line": { "type": "integer", "minimum": 1 }
             }
           },
-          "attacker_capability": { "type": "string", "description": "Lowest privilege, controlled inputs, required state." },
-          "trace": { "type": "string", "description": "Ordered input, enforcement checks, sink, and returned data or mutation, with source references." },
-          "concrete_result": { "type": "string", "description": "Specific disclosure, state change, or privileged local effect; distinguish predicted from observed." },
-          "counterevidence": { "type": "string", "description": "Shared guards, backend policy, middleware, wrappers, and legitimate intent already checked." },
+          "attacker_capability": { "type": "string", "pattern": "\\S", "description": "Lowest privilege, controlled inputs, required state." },
+          "trace": { "type": "string", "pattern": "\\S", "description": "Ordered input, enforcement checks, sink, and returned data or mutation, with source references." },
+          "concrete_result": { "type": "string", "pattern": "\\S", "description": "Specific disclosure, state change, or privileged local effect; distinguish predicted from observed." },
+          "counterevidence": { "type": "string", "pattern": "\\S", "description": "Shared guards, backend policy, middleware, wrappers, and legitimate intent already checked." },
           "missing_fact": {
             "type": ["string", "null"],
-            "description": "Exact undecided fact; null when none."
+            "pattern": "\\S",
+            "description": "Exact undecided fact; null when none, never blank."
           },
           "intent_question": {
             "type": ["string", "null"],
-            "description": "Plain-language question when intent matters; null when none."
+            "pattern": "\\S",
+            "description": "Plain-language question when intent matters; null when none, never blank."
           },
-          "proof_plan": { "type": "string", "description": "Minimum synthetic fixture, safe invariant assertion, expected vulnerable failure and control success, local prerequisites, and stop condition." },
+          "proof_plan": { "type": "string", "pattern": "\\S", "description": "Minimum synthetic fixture, safe invariant assertion, expected vulnerable failure and control success, local prerequisites, and stop condition." },
           "fingerprint": {
             "type": "string",
             "pattern": "^omgs-[0-9a-f]{16}$",

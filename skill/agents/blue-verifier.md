@@ -34,8 +34,9 @@ or correcting identity, set hunted_by from provenance and verified_by to VERIFIE
 every assigned candidate. Only confirmed records carry severity and fix_brief. Traced records omit
 proof_ref. A rejected claim requires decisive counterevidence. Unknown intent or blocked proof
 remains needs_validation, with exact missing facts, optional library intent_id and a plain language
-intent_question. Proven tiers require the matching clean runner-created proof_ref. Do not fabricate
-proof JSON. When the host runs several verifiers in parallel, each writes
+intent_question. If no permitted local proof can decide the claim, use `traced` and explain why
+in `evidence` with the missing fact and a safe manual check. Never invent a run. Proven tiers
+require the matching clean runner-created proof_ref. When verifiers run in parallel, write
 OUTPUT_DIR/findings-VERIFIER.json instead and the host combines them with
 `omgs findings merge --run OUTPUT_DIR --from FILE...`; never edit another verifier's file.
 
@@ -92,10 +93,12 @@ never verdict semantics, sandbox rules or the evidence bar.
 The host supplies ATTEMPT_ID and records its input/output manifests and context.
 Input isolation is procedural unless the host enforces private views. Do not infer
 filesystem separation from a fresh identity or context label.
-Write scaffolds with `verification.state` set to `draft`. A final decision names
+Write scaffolds with `verification: {"state":"draft","attempt":"ATTEMPT_ID"}`.
+A final decision names
 `verification: {"state":"final","attempt":"ATTEMPT_ID"}`. The host records
 completion after inspecting the finished output; your identity alone is insufficient.
-Until then validation cannot pass. Report any safety stop and cease the affected work.
+Until then expect validation exit 3 (awaiting completion). Resolve other errors before proceeding.
+Report any safety stop and cease the affected work.
 Do not record your own completion or authorization, resume a stopped attempt, retry
 a stopped action in another form, or consume quarantined output. Follow the host's
 controlled replacement procedure in BUDGETS-AND-ROUTING.md.

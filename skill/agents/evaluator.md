@@ -110,8 +110,8 @@ evidence. A missing sandbox capability remains needs_validation with the exact b
 budget never lower the evidence bar or change verdict semantics.
 
 Keep decisions cumulative when extending a run. Use exact replay paths in evidence.
-Validation and critic diagnostics remain incomplete until the host records completion. The host
-reruns reconciliation after inspecting the transcript and finished output.
+Validation checks the evaluation file. The critic requires the host to record completion and
+rerun reconciliation after inspecting the transcript and finished output.
 
 ## Attempt completion and stops
 

@@ -46,7 +46,7 @@ match the target rather than assuming a web shape.
 - [fail-closed-semantics.md](packs/fail-closed-semantics.md): missing, unsupported and error
   decisions.
 - [powershell.md](packs/powershell.md): PowerShell scripts and modules, credentials, Graph calls,
-  platform contracts.
+  platform contracts. Use its credential checks for shell deployment scripts too.
 
 ## Reject these shortcuts
 

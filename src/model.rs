@@ -131,6 +131,57 @@ pub struct FindingsFile {
     pub findings: Vec<Finding>,
 }
 
+impl FindingsFile {
+    /// Serde checks required objects and enums. Older archives may omit identities,
+    /// fingerprints or verification, so enforce those only for new submissions.
+    pub fn check_required_fields(&self) -> Result<(), String> {
+        for (i, f) in self.findings.iter().enumerate() {
+            let check = |key: &str, value: &str| {
+                if value.trim().is_empty() {
+                    Err(format!(
+                        "findings[{i}].{key} is required and must be nonblank"
+                    ))
+                } else {
+                    Ok(())
+                }
+            };
+            for (key, value) in f.description_fields() {
+                check(key, value)?;
+            }
+            check("fingerprint", &f.fingerprint)?;
+            check("attack_class", &f.attack_class)?;
+            check("location.path", &f.location.path)?;
+            check("hunted_by", f.hunted_by.as_deref().unwrap_or_default())?;
+            check("verified_by", f.verified_by.as_deref().unwrap_or_default())?;
+            let v = f
+                .verification
+                .as_ref()
+                .ok_or_else(|| format!("findings[{i}].verification is required"))?;
+            check("verification.state", &v.state)?;
+            check("verification.attempt", &v.attempt)?;
+            for (j, loc) in f.locations.iter().enumerate() {
+                check(&format!("locations[{j}].path"), &loc.path)?;
+            }
+            for (j, step) in f.trace.iter().enumerate() {
+                check(&format!("trace[{j}].location.path"), &step.location.path)?;
+                check(&format!("trace[{j}].note"), &step.note)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Finding {
+    pub(crate) fn description_fields(&self) -> [(&'static str, &str); 4] {
+        [
+            ("title", &self.title),
+            ("entry_point", &self.entry_point),
+            ("sink", &self.sink),
+            ("boundary", &self.boundary),
+        ]
+    }
+}
+
 /// Normalized agent identity for separation checks: trimmed, lowercase.
 pub fn identity(value: &Option<String>) -> Option<String> {
     value
@@ -150,7 +201,22 @@ pub fn is_fingerprint(value: &str) -> bool {
 
 /// Enforce the locked evidence rules. Returns every violation found.
 pub fn validate(file: &FindingsFile) -> Vec<String> {
-    validate_inner(file, true)
+    let mut errors = description_errors(file);
+    errors.extend(validate_inner(file, true));
+    errors
+}
+
+/// Incomplete descriptions limit archived reports but cannot authorize action.
+pub(crate) fn description_errors(file: &FindingsFile) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (i, f) in file.findings.iter().enumerate() {
+        for (key, value) in f.description_fields() {
+            if value.trim().is_empty() {
+                errors.push(format!("findings[{i}]: {key} must be nonblank"));
+            }
+        }
+    }
+    errors
 }
 
 /// Publication accepts incomplete verification, while preserving all evidence rules.

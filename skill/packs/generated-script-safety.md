@@ -30,7 +30,8 @@ Use a synthetic generator fixture with a value containing quote characters. Pars
 
 ## Intent questions
 
-When a record turns on intent, set its `intent_id` to one of these library questions instead of writing a new one, so one recorded answer resolves every record that asks it (`omgs intent list` shows them all):
+Hunters copy the relevant question into `intent_question`. Only verifiers set `intent_id` on findings.
 
+- `script.credential-visibility`: Which principals may see deployment credentials in process arguments, traces or logs?
 - `script.manifest-supplier`: Who is allowed to supply the manifest, project, or configuration file whose values reach a generated script?
 - `script.dry-run-executes`: Must a dry run be free of side effects, including executing commands built from input?

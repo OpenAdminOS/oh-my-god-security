@@ -420,8 +420,8 @@ fn scaffold_cli_cannot_validate_or_pass_critic_and_publishes_as_incomplete() {
         .arg(run.0.join("findings.json"))
         .output()
         .unwrap();
-    assert_eq!(validate.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&validate.stderr).contains("verification requires"));
+    assert_eq!(validate.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&validate.stderr).contains("verification is required"));
     let critic = cli(&run, &["critic"]);
     assert_eq!(critic.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&critic.stderr).contains("verification requires"));
@@ -1391,6 +1391,115 @@ fn assert_published_partial(run: &Run, change: &str) {
     );
 }
 
+fn save_review_finding(run: &Run, file: &FindingsFile, evaluator_gap: bool) {
+    let confirmed = file.findings[0].verdict == Verdict::Confirmed;
+    let fp = file.findings[0].fingerprint.clone();
+    run.put("findings.json", serde_json::to_value(file).unwrap());
+    run.put("candidates-red.json", json!({"candidates":[{"hunter":"red","unit_ids":["surface"],"source_ref":"synthetic","title":"Synthetic claim","attack_class":file.findings[0].attack_class,"entry_point":file.findings[0].entry_point,"sink":file.findings[0].sink,"boundary":file.findings[0].boundary,"location":file.findings[0].location,"attacker_capability":"untrusted input","trace":"entry to sink","concrete_result":"counterexample","counterevidence":"boundary enforced","proof_plan":"inspect boundary","fingerprint":fp}]}));
+    run.put("coverage-ledger.json", json!({"units":[{"id":"surface","surface":"source.rs","attack_classes":[],"status":"covered","evidence":["source.rs",fp]}]}));
+    run.put("evaluation.json", json!({"evaluator":"independent","attempt":"independent","source_ref":"synthetic","decisions":[{"fingerprint":fp,"decision":"uphold","upheld":{"verdict":file.findings[0].verdict,"proof_tier":file.findings[0].proof_tier,"severity":file.findings[0].severity,"proof_ref":file.findings[0].proof_ref},"reason":"Reviewed counterevidence","evidence":if confirmed { json!(["source.rs","proofs/2.json"]) } else { json!(["source.rs"]) },"required_changes":[]}],"gaps":if evaluator_gap {json!(["Unresolved boundary"])} else {json!([])}}));
+}
+
+#[test]
+fn blank_titles_limit_archived_reports_and_never_stage_tests() {
+    for state in ["final", "draft"] {
+        let run = finished_review();
+        let mut file = confirmed_fixture(&run);
+        file.findings[0].verification = Some(omgs::model::Verification {
+            state: state.into(),
+            attempt: "blue".into(),
+        });
+        file.findings[0].title = "  ".into();
+        save_review_finding(&run, &file, false);
+        let limit = "title must be nonblank";
+        assert_eq!(
+            validate_artifact(&run, "--findings", "findings.json")
+                .status
+                .code(),
+            Some(2)
+        );
+        let critic = cli(&run, &["critic"]);
+        assert_eq!(critic.status.code(), Some(1), "{critic:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&critic.stderr)
+                .matches(limit)
+                .count(),
+            1,
+            "{critic:?}"
+        );
+        let handoff = cli(&run, &["handoff"]);
+        assert!(handoff.status.success(), "{handoff:?}");
+        let read = |name| std::fs::read_to_string(run.0.join(name)).unwrap();
+        let data: Value = serde_json::from_str(&read("handoff.json")).unwrap();
+        assert_eq!(data["review_state"], "incomplete");
+        assert!(read("HANDOFF.md").contains(limit));
+        let report = publish_report(&run, &[], &run.0);
+        assert!(report.status.success(), "{report:?}");
+        for name in ["REPORT.md", "REPORT.html"] {
+            let text = read(name);
+            assert!(
+                text.contains(limit) && text.contains("Incomplete review"),
+                "{name} {state}"
+            );
+        }
+        let target = run.1.join("target");
+        std::fs::create_dir(&target).unwrap();
+        omgs::runmeta::update(&run.0, |meta| {
+            meta.insert("target".into(), json!(target));
+            Ok(())
+        })
+        .unwrap();
+        let fix = cli(
+            &run,
+            &[
+                "orchestrate",
+                "--fix",
+                &file.findings[0].fingerprint,
+                "--target",
+                target.to_str().unwrap(),
+                "--provider",
+                "local",
+            ],
+        );
+        assert!(
+            !fix.status.success() && String::from_utf8_lossy(&fix.stderr).contains(limit),
+            "{fix:?}"
+        );
+        let stage = cli(&run, &["stage"]);
+        assert!(
+            String::from_utf8_lossy(&stage.stderr).contains(limit),
+            "{stage:?}"
+        );
+        assert!(stage.status.success(), "{stage:?}");
+        assert!(read("proposed-tests.patch").is_empty());
+        // Restore the archived proof's original scope after staging.
+        omgs::runmeta::update(&run.0, |meta| {
+            meta.remove("target");
+            Ok(())
+        })
+        .unwrap();
+        let summary = cli(&run, &["orchestrate"]);
+        if state == "draft" {
+            assert_eq!(summary.status.code(), Some(2), "{summary:?}");
+            assert!(String::from_utf8_lossy(&summary.stderr).contains("requires final state"));
+            assert!(!run.0.join("orchestration.json").exists());
+            continue;
+        }
+        assert!(summary.status.success(), "{summary:?}");
+        let data: Value = serde_json::from_str(&read("orchestration.json")).unwrap();
+        assert_eq!(data["confirmed"], json!([]));
+        assert!(data["review_limits"].to_string().contains(limit));
+
+        std::fs::remove_file(run.0.join("proofs/1.json")).unwrap();
+        let missing = cli(&run, &["orchestrate"]);
+        assert_eq!(missing.status.code(), Some(2), "{missing:?}");
+        assert!(
+            String::from_utf8_lossy(&missing.stderr).contains("proof"),
+            "{missing:?}"
+        );
+    }
+}
+
 #[test]
 fn published_consumers_agree_on_review_matrix() {
     for confirmed in [false, true] {
@@ -1420,11 +1529,7 @@ fn published_consumers_agree_on_review_matrix() {
                     .into(),
                     attempt: "blue".into(),
                 });
-                let fp = file.findings[0].fingerprint.clone();
-                run.put("findings.json", serde_json::to_value(&file).unwrap());
-                run.put("candidates-red.json", json!({"candidates":[{"hunter":"red","unit_ids":["surface"],"source_ref":"synthetic","title":"Synthetic claim","attack_class":file.findings[0].attack_class,"entry_point":file.findings[0].entry_point,"sink":file.findings[0].sink,"boundary":file.findings[0].boundary,"location":file.findings[0].location,"attacker_capability":"untrusted input","trace":"entry to sink","concrete_result":"counterexample","counterevidence":"boundary enforced","proof_plan":"inspect boundary","fingerprint":fp}]}));
-                run.put("coverage-ledger.json", json!({"units":[{"id":"surface","surface":"source.rs","attack_classes":[],"status":"covered","evidence":["source.rs",fp]}]}));
-                run.put("evaluation.json", json!({"evaluator":"independent","attempt":"independent","source_ref":"synthetic","decisions":[{"fingerprint":fp,"decision":"uphold","upheld":{"verdict":file.findings[0].verdict,"proof_tier":file.findings[0].proof_tier,"severity":file.findings[0].severity,"proof_ref":file.findings[0].proof_ref},"reason":"Reviewed counterevidence","evidence":if confirmed { json!(["source.rs","proofs/2.json"]) } else { json!(["source.rs"]) },"required_changes":[]}],"gaps":if scenario == "evaluator_gap" {json!(["Unresolved boundary"])} else {json!([])}}));
+                save_review_finding(&run, &file, scenario == "evaluator_gap");
             }
             match scenario {
                 "active" => {
@@ -1925,23 +2030,7 @@ fn standalone_handoff_cli_reads_findings_after_competing_stop() {
 fn standalone_handoff_holds_family_and_run_locks_through_both_writes() {
     use std::sync::mpsc;
     let run = finished_review();
-    let root = run.1.join("original");
-    omgs::platform::create_private_dir(&root).unwrap();
-    omgs::runmeta::write_atomic(
-        &root.join(omgs::runmeta::FILE),
-        &json!({
-            "run_id":"original", "fix_runs":[{"path":run.0,"run_id":"child"}]
-        })
-        .to_string(),
-    )
-    .unwrap();
-    omgs::runmeta::update(&run.0, |m| {
-        m.insert("run_id".into(), json!("child"));
-        m.insert("budget_parent".into(), json!(root));
-        m.insert("budget_parent_id".into(), json!("original"));
-        Ok(())
-    })
-    .unwrap();
+    let root = link_fix_run(&run, 0);
     run.put("stop.json", stop("blue", "policy"));
     let mut worker = None;
     omgs::handoff::publish(&run.0, None, |h| {
@@ -2927,6 +3016,211 @@ fn truncated_handoff_retains_all_work_without_a_report_for_every_persona() {
     }
 }
 
+fn validate_artifact(run: &Run, kind: &str, name: &str) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_omgs"))
+        .args(["validate", kind])
+        .arg(run.0.join(name))
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn required_finding_fields_follow_the_schema_before_attempt_checks() {
+    let schema: Value =
+        serde_json::from_str(include_str!("../skill/schemas/findings.schema.json")).unwrap();
+    let item = &schema["properties"]["findings"]["items"];
+    let props = &item["properties"];
+    let trace = &props["trace"]["items"];
+    assert_eq!(props["intent_id"]["pattern"], r"\S");
+    let run = Run::new();
+    run.event(start("blue", "verifier")).unwrap();
+    let mut file = serde_json::to_value(finding()).unwrap();
+    let f = &mut file["findings"][0];
+    f["verification"] = json!({"state":"final","attempt":"blue"});
+    f["locations"] = json!([{"path":"other.rs"}]);
+    f["trace"] = json!([{"location":{"path":"source.rs"},"note":"Read input"}]);
+    for completed in [false, true] {
+        if completed {
+            run.event(complete("blue")).unwrap();
+        }
+        run.put("findings.json", file.clone());
+        assert_eq!(
+            validate_artifact(&run, "--findings", "findings.json")
+                .status
+                .code(),
+            Some(if completed { 0 } else { 3 })
+        );
+        let mut invalid_intent = file.clone();
+        invalid_intent["findings"][0]["intent_id"] = json!(" \t");
+        run.put("findings.json", invalid_intent);
+        let out = validate_artifact(&run, "--findings", "findings.json");
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("intent_id"));
+        for (path, shape) in [
+            ("", &schema),
+            ("/findings/0", item),
+            ("/findings/0/location", &props["location"]),
+            ("/findings/0/verification", &props["verification"]),
+            ("/findings/0/locations/0", &props["locations"]["items"]),
+            ("/findings/0/trace/0", trace),
+            (
+                "/findings/0/trace/0/location",
+                &trace["properties"]["location"],
+            ),
+        ] {
+            for key in shape["required"].as_array().unwrap() {
+                let key = key.as_str().unwrap();
+                let property = &shape["properties"][key];
+                if property["type"] == "string" && key != "fingerprint" {
+                    assert_eq!(property["pattern"], r"\S", "{path}/{key}");
+                }
+                for missing in [false, true] {
+                    let mut bad = file.clone();
+                    let object = bad.pointer_mut(path).unwrap().as_object_mut().unwrap();
+                    assert!(object.remove(key).is_some());
+                    if !missing {
+                        object.insert(key.into(), json!(" \t"));
+                    }
+                    run.put("findings.json", bad);
+                    let out = validate_artifact(&run, "--findings", "findings.json");
+                    assert_eq!(
+                        out.status.code(),
+                        Some(2),
+                        "{path}/{key} missing={missing} completed={completed}: {out:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn validation_distinguishes_unfinished_decisions_from_invalid_evidence() {
+    let run = Run::new();
+    run.event(start("blue", "verifier")).unwrap();
+    let mut file = serde_json::to_value(finding()).unwrap();
+    let check = |value: &Value, code| {
+        run.put("findings.json", value.clone());
+        let result = validate_artifact(&run, "--findings", "findings.json");
+        assert_eq!(result.status.code(), Some(code), "{result:?}");
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(stderr.contains("awaiting completion"), code == 3);
+        stderr
+    };
+    file["findings"][0]["verification"] = json!({"state":"draft","attempt":"blue"});
+    check(&file, 3);
+    file["findings"][0]["verification"]["state"] = json!("final");
+    check(&file, 3);
+    let mut bad = file.clone();
+    bad["findings"][0]["verified_by"] = json!("other");
+    check(&bad, 1);
+    bad = file.clone();
+    bad["findings"][0]["fingerprint"] = json!("bad");
+    check(&bad, 1);
+    run.event(complete("blue")).unwrap();
+    check(&file, 0);
+    file["findings"][0]["verification"]["state"] = json!("draft");
+    assert!(check(&file, 1).contains("requires final state"));
+}
+
+#[test]
+fn legacy_evaluation_loads_but_new_validation_requires_attempt() {
+    let run = Run::new();
+    let mut value =
+        json!({"evaluator":"independent","source_ref":"synthetic","decisions":[],"gaps":[]});
+    run.put("evaluation.json", value.clone());
+    assert!(omgs::adjudication::load(&run.0)
+        .unwrap()
+        .unwrap()
+        .attempt
+        .is_none());
+    let out = validate_artifact(&run, "--evaluation", "evaluation.json");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("evaluation.attempt"));
+    value["attempt"] = json!("evaluation-1");
+    run.put("evaluation.json", value);
+    assert!(validate_artifact(&run, "--evaluation", "evaluation.json")
+        .status
+        .success());
+}
+
+#[test]
+fn cumulative_call_override_keeps_dispatch_receipts_visible() {
+    let run = finished_review();
+    run.event(start("red", "hunter")).unwrap();
+    run.event(json!({"event":"dispatch","id":"red","turn":"review","actor":"host","reason":"Review sources"})).unwrap();
+    run.event(complete("red")).unwrap();
+    let result = publish_report(&run, &["--agent-calls", "3"], &run.0);
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("differs from recorded usage"));
+    for name in ["REPORT.md", "REPORT.html", "HANDOFF.md"] {
+        let text = std::fs::read_to_string(run.0.join(name)).unwrap();
+        assert!(
+            text.contains("Recorded dispatch receipts for this run: 1"),
+            "{name}"
+        );
+    }
+    assert_eq!(run.meta()["agent_calls_used"], 3);
+    assert!(!publish_report(&run, &["--agent-calls", "1"], &run.0)
+        .status
+        .success());
+}
+
+fn link_fix_run(run: &Run, parent_calls: u64) -> PathBuf {
+    let root = run.1.join("original");
+    omgs::platform::create_private_dir(&root).unwrap();
+    omgs::runmeta::write_atomic(
+        &root.join(omgs::runmeta::FILE),
+        &json!({
+            "run_id":"original", "agent_calls_used":parent_calls, "fix_runs":[{"path":run.0,"run_id":"child"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    omgs::runmeta::update(&run.0, |m| {
+        m.insert("run_id".into(), json!("child"));
+        m.insert("budget_parent".into(), json!(root));
+        m.insert("budget_parent_id".into(), json!("original"));
+        Ok(())
+    })
+    .unwrap();
+    root
+}
+
+#[test]
+fn report_compares_totals_with_all_local_charges() {
+    for (receipted, manual, linked) in [
+        (false, 0, false),
+        (true, 0, false),
+        (true, 2, false),
+        (false, 2, false),
+        (true, 2, true),
+    ] {
+        let run = finished_review();
+        if linked {
+            link_fix_run(&run, 5);
+        }
+        if receipted {
+            run.event(start("red", "hunter")).unwrap();
+            run.event(json!({"event":"dispatch","id":"red","turn":"review","actor":"host","reason":"Review sources"})).unwrap();
+            run.event(complete("red")).unwrap();
+        }
+        if manual > 0 {
+            omgs::budget::charge_calls(&run.0, manual).unwrap();
+        }
+        let local = manual + u64::from(receipted);
+        for total in [local, local + 1] {
+            let result = publish_report(&run, &["--agent-calls", &total.to_string()], &run.0);
+            assert!(result.status.success(), "{result:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&result.stderr).contains("warning: --agent-calls"),
+                local > 0 && total != local,
+                "{result:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn empty_review_allows_absent_evaluation_but_validates_supplied_records() {
     let run = finished_review();
@@ -3318,5 +3612,161 @@ fn partial_osv_requires_a_unit_but_filtered_packages_are_informational() {
         let output = cli(&run, args);
         assert!(output.status.success());
         assert!(String::from_utf8_lossy(&output.stdout).contains(notice));
+    }
+}
+
+#[test]
+fn required_handoff_fields_follow_the_schemas() {
+    let run = Run::new();
+    save_review_finding(&run, &finding(), false);
+    let read = |name| -> Value {
+        serde_json::from_slice(&std::fs::read(run.0.join(name)).unwrap()).unwrap()
+    };
+    let mut candidates = read("candidates-red.json");
+    candidates["candidates"][0]["missing_fact"] = Value::Null;
+    candidates["candidates"][0]["intent_question"] = Value::Null;
+    let mut evaluation = read("evaluation.json");
+    evaluation["leads"] = json!([{"unit_id":"new","reason":"Follow up"}]);
+    let dispositions = json!({"hunter":"red","units":[{"unit_id":"surface",
+        "disposition":"blocked","evidence":["source.rs"],"note":"Missing input",
+        "attempt_ref":"red","blocker_ref":"stop"}]});
+    for (flag, schema, file, paths) in [
+        (
+            "--candidates",
+            include_str!("../skill/schemas/candidates.schema.json"),
+            candidates,
+            &["", "/candidates/0", "/candidates/0/location"][..],
+        ),
+        (
+            "--evaluation",
+            include_str!("../skill/schemas/evaluation.schema.json"),
+            evaluation,
+            &["", "/decisions/0", "/decisions/0/upheld", "/leads/0"][..],
+        ),
+        (
+            "--dispositions",
+            include_str!("../skill/schemas/dispositions.schema.json"),
+            dispositions,
+            &["", "/units/0"][..],
+        ),
+    ] {
+        let schema: Value = serde_json::from_str(schema).unwrap();
+        let check = |value: &Value, code| {
+            run.put("input.json", value.clone());
+            let out = validate_artifact(&run, flag, "input.json");
+            assert_eq!(out.status.code(), Some(code), "{flag} {value}: {out:?}");
+        };
+        check(&file, 0);
+        for path in paths {
+            let shape = path.split('/').skip(1).fold(&schema, |s, part| {
+                if part == "0" {
+                    &s["items"]
+                } else {
+                    &s["properties"][part]
+                }
+            });
+            let mut required = shape["required"].as_array().unwrap().clone();
+            if *path == "/decisions/0" {
+                let rule = shape["allOf"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["if"]["properties"]["decision"]["const"] == "uphold")
+                    .unwrap();
+                assert_eq!(rule["then"]["required"], json!(["upheld"]));
+                required.extend_from_slice(rule["then"]["required"].as_array().unwrap());
+            }
+            for key in required {
+                let key = key.as_str().unwrap();
+                let prop = &shape["properties"][key];
+                if key == "note" {
+                    assert_eq!(
+                        shape["allOf"][0]["then"]["properties"]["note"]["pattern"],
+                        r"\S"
+                    );
+                } else if (prop["type"] == "string" || prop["type"] == json!(["string", "null"]))
+                    && !matches!(key, "attack_class" | "fingerprint")
+                {
+                    assert_eq!(prop["pattern"], r"\S", "{path}/{key}");
+                }
+                let mut bad = file.clone();
+                assert!(bad
+                    .pointer_mut(path)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(key)
+                    .is_some());
+                check(&bad, 2);
+                if key == "upheld" {
+                    run.put("evaluation.json", bad.clone());
+                    assert!(
+                        omgs::adjudication::load(&run.0).unwrap().unwrap().decisions[0]
+                            .upheld
+                            .is_none()
+                    );
+                }
+                bad.pointer_mut(path).unwrap()[key] = json!(" \t");
+                check(&bad, 2);
+                if matches!(key, "evidence" | "required_changes") {
+                    assert_eq!(prop["items"]["pattern"], r"\S");
+                    bad.pointer_mut(path).unwrap()[key] = json!([" "]);
+                    check(&bad, 2);
+                }
+            }
+        }
+        if flag == "--evaluation" {
+            for decision in ["adjust", "overturn"] {
+                let mut changed = file.clone();
+                changed["decisions"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("upheld");
+                changed["decisions"][0]["decision"] = json!(decision);
+                check(&changed, 2);
+                changed["decisions"][0]["required_changes"] = json!(["Correct trace"]);
+                check(&changed, 0);
+            }
+        } else if flag == "--dispositions" {
+            for key in ["attempt_ref", "blocker_ref"] {
+                assert_eq!(
+                    schema["properties"]["units"]["items"]["properties"][key]["pattern"],
+                    r"\S"
+                );
+                let mut bad = file.clone();
+                bad["units"][0][key] = json!(" ");
+                check(&bad, 2);
+            }
+            let rules = schema["properties"]["units"]["items"]["allOf"]
+                .as_array()
+                .unwrap();
+            let evidence_rule = rules
+                .iter()
+                .find(|r| r["then"]["properties"]["evidence"]["minItems"] == 1)
+                .unwrap();
+            let required = evidence_rule["if"]["properties"]["disposition"]["enum"]
+                .as_array()
+                .unwrap();
+            for disposition in [
+                "candidate",
+                "covered",
+                "blocked",
+                "deferred",
+                "out_of_scope",
+            ] {
+                let mut changed = file.clone();
+                changed["units"][0]["disposition"] = json!(disposition);
+                changed["units"][0]["note"] = json!(" ");
+                let needs_evidence = required.contains(&json!(disposition));
+                assert_eq!(
+                    needs_evidence,
+                    matches!(disposition, "candidate" | "covered")
+                );
+                check(&changed, if needs_evidence { 0 } else { 2 });
+                changed["units"][0]["note"] = json!("Reason");
+                changed["units"][0]["evidence"] = json!([]);
+                check(&changed, if needs_evidence { 2 } else { 0 });
+            }
+        }
     }
 }

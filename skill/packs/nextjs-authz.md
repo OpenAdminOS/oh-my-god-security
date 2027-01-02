@@ -34,7 +34,7 @@ Unclear sharing rules or missing external policies are exact `needs_validation` 
 
 ## Intent questions
 
-When a record turns on intent, set its `intent_id` to one of these library questions instead of writing a new one, so one recorded answer resolves every record that asks it (`omgs intent list` shows them all):
+Hunters copy the relevant question into `intent_question`. Only verifiers set `intent_id` on findings.
 
 - `web.public-resource`: Is this resource meant to be readable without signing in?
 - `web.admin-only-action`: Which roles are allowed to perform this action?
