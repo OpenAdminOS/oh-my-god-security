@@ -21,6 +21,8 @@ its staged location. Before execution the runner prints
 `proof harness: PATH (relative to workspace root WORKSPACE)`. Directory draft mappings are in
 [the proof contract](PROOF-CONTRACT.md).
 
+Avoid label words like `credential` or `token` that mask results. A redacted line is not evidence.
+
 Original outer exits: 0 clean success, 1 supported assertion, 2 harness/usage/execution error,
 3 blocked before command execution. Replay outer exits: 0 reproduced, 1 mismatch, 2 invalid input
 or setup error, 3 blocked. Read `record.exit_code` for the inner code. A recipe requires inner 1,

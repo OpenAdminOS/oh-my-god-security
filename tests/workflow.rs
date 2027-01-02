@@ -405,6 +405,7 @@ fn attest(dir: &std::path::Path, mut findings: FindingsFile) -> FindingsFile {
                 stream_bytes: [0; 2],
                 retained_stream_bytes: [0; 2],
                 redactions: vec![],
+                redacted_lines: None,
                 captured_text_bytes: 0,
                 decoded_capture_bytes: 0,
             }),
@@ -2005,6 +2006,7 @@ fn bind_contract(dir: &std::path::Path, record: &mut omgs::proof::ProofRecord) {
         stream_bytes: [offset, 0],
         retained_stream_bytes: [0; 2],
         redactions: vec![],
+        redacted_lines: None,
         captured_text_bytes: 0,
         decoded_capture_bytes: 0,
     });

@@ -1,0 +1,98 @@
+name: Recover unassigned CI jobs
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+  pull-requests: read
+
+jobs:
+  recover:
+    # Eligible failures get one automatic retry, at most two. Token-triggered
+    # reruns may not produce another workflow_run event.
+    # Never use a privileged rerun to cross the fork approval boundary.
+    if: >-
+      github.repository == 'OpenAdminOS/oh-my-god-security' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id &&
+      github.event.workflow_run.run_attempt < 3 &&
+      contains(fromJSON('["failure","cancelled"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Retry hosted runner acquisition failures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+        run: |
+          python3 -I - <<'PYTHON'
+          import json, os, subprocess
+
+          repo = "OpenAdminOS/oh-my-god-security"
+          root = f"repos/{repo}"
+          run = f"actions/runs/{int(os.environ['RUN_ID'])}"
+          attempt = int(os.environ["ATTEMPT"])
+          sha = os.environ["HEAD_SHA"]
+
+          def get(path):
+              return json.loads(subprocess.check_output(["gh", "api", f"{root}/{path}"]))
+
+          def unassigned(job):
+              if not (job["status"] == "completed" and job["conclusion"] == "cancelled"
+                      and job["runner_name"] == "" and job["runner_id"] == 0 and job["steps"] == []):
+                  return False
+              annotations = get(f"check-runs/{job['id']}/annotations")
+              message = "The job was not acquired by Runner of type hosted even after multiple attempts"
+              return any(a["annotation_level"] == "failure" and a["path"] == ".github"
+                         and a["message"] == message for a in annotations)
+
+          if not os.environ["PR_NUMBER"] or attempt >= 3:
+              raise SystemExit(0)
+
+          # Require evidence on the latest job ID. A carried-over cancellation
+          # without its own annotation is ambiguous and must be left alone.
+          result = get(f"{run}/jobs?filter=latest&per_page=100")
+          jobs = result["jobs"]
+          if result["total_count"] != len(jobs):
+              raise SystemExit("Incomplete job list")
+          if any(j["status"] != "completed" or j["head_sha"] != sha for j in jobs):
+              raise SystemExit(0)
+
+          # Both endpoints rerun dependents. In ci.yml only changes has
+          # dependents, and they may already have executed even if it failed.
+          unresolved = [j for j in jobs if j["conclusion"] not in ("success", "skipped")]
+          stranded = [j for j in unresolved if j["name"] != "changes" and unassigned(j)]
+          if not stranded:
+              raise SystemExit(0)
+          if len(stranded) == len(unresolved):
+              target = f"{run}/rerun-failed-jobs"
+          else:
+              # A run-wide retry would also repeat unrelated failures.
+              target = f"actions/jobs/{stranded[0]['id']}/rerun"
+
+          pr = get(f"pulls/{int(os.environ['PR_NUMBER'])}")
+          current = get(run)
+          if not (current["status"] == "completed" and current["run_attempt"] == attempt < 3
+                  and current["conclusion"] in ("failure", "cancelled")
+                  and current["repository"]["full_name"] == repo
+                  and current["path"] == ".github/workflows/ci.yml" and current["event"] == "pull_request"
+                  and current["head_sha"] == sha and current["head_repository"]["full_name"] == repo
+                  and pr["state"] == "open" and pr["head"]["sha"] == sha
+                  and pr["head"]["repo"]["full_name"] == repo and pr["head"]["ref"] == current["head_branch"]):
+              raise SystemExit(0)
+          subprocess.run(["gh", "api", "--method", "POST", f"{root}/{target}"], check=True)
+
+          # A push may have landed during the POST. Leave later attempts alone.
+          if get(f"pulls/{int(os.environ['PR_NUMBER'])}")["head"]["sha"] != sha:
+              restarted = get(run)
+              if restarted["run_attempt"] == attempt + 1 and restarted["status"] != "completed":
+                  subprocess.run(["gh", "api", "--method", "POST", f"{root}/{run}/cancel"], check=True)
+          PYTHON

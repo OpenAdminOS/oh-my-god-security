@@ -18,10 +18,10 @@ impl Default for Services {
             generator: None,
             verifier: Box::new(SandboxVerifier::default()),
             confirm: Box::new(|preview| {
-                if crate::out::err_lines(preview.lines().chain(["Type yes to approve:"])).is_err() {
-                    return false;
-                }
-                crate::approval::read_from_terminal()
+                crate::approval::Terminal::open()
+                    .and_then(|mut terminal| {
+                        terminal.ask(preview.lines().chain(["Type yes to approve:"]))
+                    })
                     .is_ok_and(|s| s.trim_end_matches(['\r', '\n']) == "yes")
             }),
             publisher: None,
@@ -179,11 +179,12 @@ impl<'a> Pipeline<'a> {
             Some(Action::Export(dir)) => r.export(dir)?,
             Some(Action::Apply) => r
                 .apply_local(Some(&|p| {
+                    let summary = format!(
+                        "Apply to {:?}\nFiles {:?}\nSHA-256 {}",
+                        p.target, p.files, p.sha256
+                    );
                     confirm(format!(
-                        "Apply to {:?}\nFiles {:?}\nSHA-256 {}\n{}",
-                        p.target,
-                        p.files,
-                        p.sha256,
+                        "{summary}\n{}\n{summary}",
                         p.patch
                             .split('\n')
                             .map(platform::escape_controls)
@@ -194,13 +195,16 @@ impl<'a> Pipeline<'a> {
                 .map_err(reason)?,
             Some(Action::Draft(repo, base)) => {
                 let approve = |p: &DraftPreview| {
-                    confirm(format!(
-                        "Draft for {} ({})\nBranch {} into {}\n{}\n{}",
+                    let summary = format!(
+                        "Draft for {} ({})\nBranch {} into {}\n{}",
                         platform::escape_controls(p.repository),
                         platform::escape_controls(p.visibility),
                         platform::escape_controls(p.branch),
                         platform::escape_controls(p.base),
-                        platform::escape_controls(p.title),
+                        platform::escape_controls(p.title)
+                    );
+                    confirm(format!(
+                        "{summary}\n{}\n{summary}",
                         platform::escape_controls(p.body)
                     ))
                 };
@@ -437,9 +441,19 @@ mod tests {
             confirm: Box::new(move |text| {
                 assert!(published.exists() && !sent.get());
                 if case.starts_with("draft") {
-                    assert!(text.contains("PRIVATE") && text.contains("owner/repo"));
+                    let header = text.lines().take(3).collect::<Vec<_>>().join("\n");
+                    assert!(header.starts_with("Draft for owner/repo (PRIVATE)\nBranch omgs/fix-"));
+                    assert!(header.ends_with(" into main\nfix: enforce expected behavior"));
+                    assert!(text.strip_prefix(&header).unwrap().ends_with(&header));
                 } else {
-                    assert!(text.contains("SHA-256") && text.contains("+return checked;"));
+                    let (summary, _) = text.split_once("\n+return checked;").unwrap();
+                    let header = summary.lines().take(3).collect::<Vec<_>>().join("\n");
+                    assert!(
+                        header.starts_with("Apply to ")
+                            && header.contains("\nFiles ")
+                            && header.contains("\nSHA-256 ")
+                    );
+                    assert!(text.ends_with(&header));
                 }
                 if case.ends_with("stale") {
                     runmeta::write_atomic(&confirm_inputs, "{}").unwrap();

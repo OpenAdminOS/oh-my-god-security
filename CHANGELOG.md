@@ -61,8 +61,11 @@
   separate and clarify contract routing and ledger help.
 - Recognize offline databases downloaded by current and older OSV-Scanner releases.
 - Keep scans running when temporary files disappear during scratch usage checks.
+- Prevent Windows scratch recovery from blocking metadata reads in another
+  active command.
 - Added a reminder to check for Gitleaks 8.23.0 or newer when scans fail
   or return malformed output. Removed duplicate storage migration hints.
+- Keep macOS commands starting when another launchd job disappears during recovery.
 - Fixed `scope read` to preserve line breaks and tabs while still escaping
   unsafe terminal controls.
 - Group OSV matches by file, package and installed version in reports, handoffs
@@ -71,6 +74,20 @@
   reason. Label withdrawn advisories and read package-specific severity.
 - List blocked and deferred units with their reasons in concise Markdown reports.
   Show omitted counts and point to the ledger for the complete list.
+- Preserve proof and replay verdicts when output readers close. Refuse tier 2
+  approval if the consent preview or prompt cannot be written.
+- Keep setup, tier 2, patch and draft pull request consent on the controlling
+  terminal even when standard output or error is redirected.
+  Discard queued input after each question appears and decline if the discard
+  fails. The rest of a large paste or delayed keystrokes arriving after the
+  discard can still count as an answer.
+- Report the number of redacted proof output lines on execution and replay
+  and retain the count in the output audit. Records written by this version
+  require this version or newer. Older binaries reject `output_audit.redacted_lines`.
+- Restore parseable JSON for cleanup and contract displays and mark each
+  captured line in proof, replay and live doctor diagnostics.
+- Explain when a host tool or its symlink target is outside the sandbox’s
+  readable folders in both doctor modes.
 - Fixed remediation exports without a patch to report the remediation status
   and point to the saved fix proposal.
 - Enforced target scope for `orchestrate --fix`. Repeat `--check-cmd` to verify

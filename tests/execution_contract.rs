@@ -331,7 +331,17 @@ fn cli_route_refusal_records_blocker_without_fallback() {
     assert!(!call(&["route", "--role", "hunter", "--model", "cloud"])
         .status
         .success());
-    assert!(call(&["contract", "show"]).status.success());
+    for command in ["contract", "cleanup"] {
+        let shown = call(&[command, "show"]);
+        assert!(
+            shown.status.success(),
+            "{}",
+            String::from_utf8_lossy(&shown.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+        assert!(value.is_object());
+        assert!(shown.stdout.starts_with(b"{\n  "));
+    }
     let before = omgs::runmeta::read(&r.0).unwrap()["blocker_events"].clone();
     assert!(!call(&["route", "--role", "hunter"]).status.success());
     assert_eq!(omgs::runmeta::read(&r.0).unwrap()["blocker_events"], before);
@@ -1620,4 +1630,210 @@ fn uncontracted_evidence_survives_checkout_removal_but_not_target_mismatch() {
     assert!(omgs::proof::runner_evidence(&r.0, &record).is_empty());
     record.target = Some(r.1.join("another").display().to_string());
     assert!(!omgs::proof::runner_evidence(&r.0, &record).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn result_commands_require_writable_stdout() {
+    let r = Run::new();
+    std::fs::write(r.1.join("target/file"), "contents").unwrap();
+    contract::lock(&r.0, r.contract()).unwrap();
+    for args in [
+        &["--version"][..],
+        &["identity"],
+        &[
+            "fingerprint",
+            "--attack-class",
+            "command_injection",
+            "--entry-point",
+            "entry",
+            "--sink",
+            "sink",
+            "--boundary",
+            "boundary",
+        ],
+        &["check", "--target", "target"],
+        &["scope", "hash", "--run", "run", "--path", "file"],
+        &[
+            "route", "--run", "run", "--role", "hunter", "--model", "local",
+        ],
+        &["providers", "--json"],
+        &["contract", "show", "--run", "run"],
+        &["cleanup", "show", "--run", "run"],
+    ] {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"));
+        command
+            .current_dir(&r.1)
+            .env("OMGS_HOME", r.1.join("home"))
+            .args(args);
+        if args[0] == "check" {
+            command.env("PATH", r.1.join("empty-path"));
+        }
+        let normal = command.output().unwrap();
+        assert!(
+            normal.status.success() && !normal.stdout.is_empty(),
+            "{args:?}: {normal:?}"
+        );
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let closed = command.stdout(writer).output().unwrap();
+        assert!(!closed.status.success(), "{args:?}: {closed:?}");
+    }
+}
+
+// Exercise the shared terminal on hosts where the CLI correctly refuses tier 2.
+#[cfg(all(unix, not(target_os = "linux")))]
+#[test]
+fn terminal_child() {
+    if std::env::var_os("OMGS_TEST_TERMINAL_CHILD").is_none() {
+        return;
+    }
+    let mut terminal = omgs::approval::Terminal::open().unwrap();
+    let answer = terminal
+        .ask(["Patch preview", "Type yes to approve:"])
+        .unwrap();
+    assert_eq!(answer.trim(), "yes");
+    terminal.notify_saved("saved");
+}
+
+#[cfg(unix)]
+#[test]
+fn approve_requires_visible_consent_even_with_a_controlling_terminal() {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+
+    fn expect(master: &mut std::fs::File, text: &str) -> String {
+        let mut shown = Vec::new();
+        let mut fd = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        while !shown.windows(text.len()).any(|w| w == text.as_bytes()) {
+            // SAFETY: fd holds one valid poll entry for the live master.
+            assert_eq!(unsafe { libc::poll(&mut fd, 1, 10000) }, 1, "{shown:?}");
+            let mut buf = [0; 4096];
+            let n = master.read(&mut buf).unwrap();
+            assert_ne!(n, 0);
+            shown.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8(shown).unwrap()
+    }
+
+    // The test harness itself needs stdout. Exercise broken pipes with the Linux CLI.
+    let cases = if cfg!(target_os = "linux") {
+        0..=2
+    } else {
+        0..=0
+    };
+    for closed in cases {
+        let r = Run::new();
+        let home = r.1.join("home");
+        omgs::platform::create_private_dir(&home).unwrap();
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: openpty initializes both descriptors and accepts null optional arguments.
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: each descriptor returned by openpty is owned exactly once.
+        let (mut master, slave) = unsafe {
+            (
+                std::fs::File::from_raw_fd(master),
+                std::fs::File::from_raw_fd(slave),
+            )
+        };
+        #[cfg(target_os = "linux")]
+        let (mut command, preview, question, answer, saved) = {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"));
+            cmd.args(["approve", "--target", "target"]);
+            (
+                cmd,
+                format!("Tier 2 builds and runs {}", r.1.join("target").display()),
+                "Type the folder name 'target' to approve tier 2 for this repository:",
+                "target\n",
+                "approved tier 2 for",
+            )
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (mut command, preview, question, answer, saved) = {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "terminal_child"])
+                .env("OMGS_TEST_TERMINAL_CHILD", "1");
+            (
+                cmd,
+                String::from("Patch preview"),
+                "Type yes to approve:",
+                "yes\n",
+                "saved",
+            )
+        };
+        master.write_all(answer.as_bytes()).unwrap();
+        command
+            .current_dir(&r.1)
+            .env("OMGS_HOME", &home)
+            .stdin(slave);
+        // SAFETY: only session and terminal syscalls run between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        if closed == 2 {
+            command.stderr(writer.try_clone().unwrap());
+        }
+        if closed >= 1 {
+            command.stdout(writer);
+        }
+        let mut child = command.spawn().unwrap();
+        drop(command);
+        let shown = expect(&mut master, question);
+        assert!(shown.contains(&preview), "{shown}");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(child.try_wait().unwrap().is_none(), "accepted queued input");
+        assert!(!home.join("tier2-approvals.json").exists());
+        master.write_all(answer.as_bytes()).unwrap();
+        expect(&mut master, saved);
+        assert!(child.wait().unwrap().success());
+        #[cfg(target_os = "linux")]
+        assert!(omgs::approval::is_approved(&home, &r.1.join("target")).unwrap());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn approve_refuses_without_a_controlling_terminal() {
+    use std::os::unix::process::CommandExt;
+    let r = Run::new();
+    let home = r.1.join("home");
+    omgs::platform::create_private_dir(&home).unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"));
+    cmd.current_dir(&r.1)
+        .env("OMGS_HOME", &home)
+        .args(["approve", "--target", "target"]);
+    // SAFETY: only setsid runs between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let result = cmd.output().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("interactive terminal"));
+    assert!(!home.join("tier2-approvals.json").exists());
 }

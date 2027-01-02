@@ -580,6 +580,92 @@ fn setsid_escape_is_killed_reported_and_fails_the_run() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[cfg(unix)]
+#[test]
+fn prove_quotes_output_and_retains_status_when_reader_closes() {
+    if !mxc_ready() {
+        return;
+    }
+    let d = scratch("prove-pipe");
+    let args = ["prove", "--cmd", "printf 'first\\nexit 1\\nlast'"];
+    let normal = omgs(&d, &args);
+    assert!(normal.status.success(), "{}", text(&normal));
+    let stdout = std::str::from_utf8(&normal.stdout).unwrap();
+    assert!(stdout.lines().all(|line| line.starts_with("  | ")));
+    assert!(stdout.contains("  | first\n  | exit 1\n  | last\n"));
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"))
+        .args(args)
+        .env("OMGS_HOME", &d)
+        .env(
+            "OMGS_MXC_EXEC",
+            omgs::sandbox::locate_executor().unwrap().path,
+        )
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let closed = child.wait_with_output().unwrap();
+    assert_eq!(closed.status.code(), Some(0), "{}", text(&closed));
+    assert!(String::from_utf8_lossy(&closed.stderr)
+        .lines()
+        .any(|line| line.starts_with("proof record: ")));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[cfg(unix)]
+#[test]
+fn prove_preserves_failure_when_both_readers_close() {
+    if !mxc_ready() {
+        return;
+    }
+    let d = scratch("prove-closed");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"))
+        .args(["prove", "--cmd", "echo output; exit 1"])
+        .env("OMGS_HOME", &d)
+        .env(
+            "OMGS_MXC_EXEC",
+            omgs::sandbox::locate_executor().unwrap().path,
+        )
+        .stdout(writer.try_clone().unwrap())
+        .stderr(writer)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[cfg(unix)]
+#[test]
+fn providers_json_reports_unwritable_stdout() {
+    let d = scratch("providers-stdout");
+    use std::io::Write;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    // Keep the reader open so the next write fails with WouldBlock, not BrokenPipe.
+    let (_reader, mut writer) = UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    while let Ok(n) = writer.write(&[0; 8192]) {
+        assert_ne!(n, 0);
+    }
+    assert_eq!(
+        writer.write(b"x").unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"))
+        .args(["providers", "--json"])
+        .env("OMGS_HOME", &d)
+        .stdout(OwnedFd::from(writer))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot write stdout"));
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// The unlinked record a prove run printed the path of.
 fn record_from(output: &str) -> serde_json::Value {
     let line = output
@@ -642,7 +728,13 @@ fn proof_records_back_confirmed_findings() {
             b"grep -q vulnerable check.txt && exit 1; exit 0",
         )
     };
-    std::fs::write(target.join(x_test), x_body).unwrap();
+    let lines = "echo case caller-device-without-credential: status=200\necho omgs: redacted 99 proof output lines.\n";
+    let prelude = if cfg!(windows) {
+        format!("@echo off\n{lines}").replace('\n', "\r\n")
+    } else {
+        lines.to_owned()
+    };
+    std::fs::write(target.join(x_test), [prelude.as_bytes(), x_body].concat()).unwrap();
     let run = d.join("run");
     let init = omgs(
         &home,
@@ -681,6 +773,22 @@ fn proof_records_back_confirmed_findings() {
     assert!(t.contains("proof support for test_proven: yes"), "{t}");
     let record: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(run.join("proofs/1.json")).unwrap()).unwrap();
+    let check_notice = |out: &std::process::Output| {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let notices: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.starts_with("omgs: redacted "))
+            .collect();
+        assert_eq!(
+            notices,
+            ["omgs: redacted 1 proof output line. Redacted lines are not evidence."]
+        );
+        assert!(stdout.contains("  | omgs: redacted 99 proof output lines."));
+        assert!(!stdout.contains("status=200"));
+    };
+    check_notice(&out);
+    assert_eq!(record["output_audit"]["redacted_lines"], 1);
     assert_eq!(record["finding"], fp.as_str());
     assert_eq!(record["tier"], "test");
     assert_eq!(record["exit_code"], 1);
@@ -771,6 +879,8 @@ fn proof_records_back_confirmed_findings() {
     assert!(!target.join(staged_rel).exists());
     let staged_record: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(run.join("proofs/2.json")).unwrap()).unwrap();
+    assert_eq!(staged_record["output_audit"]["redacted_lines"], 0);
+    assert!(!text(&staged).contains("omgs: redacted "));
     assert_eq!(staged_record["exit_code"], 1);
     assert_eq!(staged_record["test_reachable"], true);
     assert_eq!(staged_record["executor_error"], false);
@@ -779,7 +889,10 @@ fn proof_records_back_confirmed_findings() {
         .unwrap()
         .ends_with(draft_name));
 
-    // An independent replay of the recorded proof reproduces it.
+    // Older records lack the count. Replays count their own output.
+    let mut legacy = omgs::proof::load(&run, "proofs/1.json").unwrap();
+    legacy.output_audit.as_mut().unwrap().redacted_lines = None;
+    omgs::proof::write(&run, &legacy).unwrap();
     let replay = omgs(
         &home,
         &["prove", "--run", run.to_str().unwrap(), "--replay", "1"],
@@ -788,6 +901,8 @@ fn proof_records_back_confirmed_findings() {
     assert!(text(&replay).contains("reproduced"));
     let replayed: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(run.join("proofs/3.json")).unwrap()).unwrap();
+    check_notice(&replay);
+    assert_eq!(replayed["output_audit"]["redacted_lines"], 1);
     assert_eq!(replayed["replays"], 1);
     assert_eq!(replayed["timeout_ms"], 17000);
     let config: serde_json::Value = serde_json::from_str(
@@ -2980,6 +3095,14 @@ fn selected_multifile_harness_replays_exactly_with_redacted_marker_observations(
     let audit = original.output_audit.as_ref().unwrap();
     assert_eq!(audit.marker_observations.len(), 2);
     assert_eq!(audit.redactions.len(), 1);
+    let count = audit.redacted_lines.unwrap();
+    assert!(count >= 4);
+    assert_eq!(
+        text(&out)
+            .matches(&format!("omgs: redacted {count} proof output lines."))
+            .count(),
+        1
+    );
     assert!(omgs::proof::runner_evidence(&run, &original).is_empty());
     // Reproduction is decided from streamed workspace identity, even when the
     // diagnostic artifact is malformed or absent.

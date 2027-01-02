@@ -54,10 +54,23 @@ fn assert_gone(pid: i32) {
 #[cfg(unix)]
 fn output_pid(result: &omgs::supervise::Supervised) -> i32 {
     result
-        .output
+        .stdout
         .trim()
         .parse()
         .unwrap_or_else(|_| panic!("missing pid: {result:?}"))
+}
+
+#[cfg(unix)]
+#[test]
+fn output_pid_ignores_shell_diagnostics_on_stderr() {
+    let result = run(
+        shell("echo 12345; echo '/bin/sh: line 1: 62141 Terminated: 15 sleep 30' >&2"),
+        &limits(),
+        None,
+    );
+    assert!(result.success, "{result:?}");
+    assert!(result.output.contains("Terminated: 15"));
+    assert_eq!(output_pid(&result), 12345);
 }
 
 #[cfg(unix)]
@@ -70,7 +83,7 @@ fn rlimits_are_inherited() {
     let result = run(shell("ulimit -n; ulimit -f; ulimit -t"), &limits, None);
     assert!(result.success, "{result:?}");
     let values: Vec<u64> = result
-        .output
+        .stdout
         .lines()
         .map(|line| line.parse().unwrap())
         .collect();
