@@ -436,7 +436,7 @@ pub fn ledger_gaps(run: &Path, ledger: &crate::ledger::Ledger) -> Result<Vec<Str
     for unit in &ledger.units {
         let attempt = unit.extra.get("attempt_ref");
         let blocker = unit.extra.get("blocker_ref");
-        if unit.status == "blocked" && attempt.is_none() && blocker.is_none() {
+        if unit.status == "blocked" {
             if let Some(reason) = unit.blocked_reason() {
                 gaps.push(reason);
             }

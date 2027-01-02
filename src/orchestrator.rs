@@ -26,6 +26,7 @@ struct Snapshot {
     records: Vec<Finding>,
     totals: Value,
     secret_paths: BTreeSet<SecretPath>,
+    semgrep_results_dropped: bool,
     managed: bool,
     scope: Option<Scope>,
     locked_revision: Option<String>,
@@ -190,8 +191,10 @@ fn load(
         });
         records.sort_by_key(|f| (f.severity.map(|s| s as u8), f.fingerprint.clone()));
         let mut totals = Value::Null;
+        let mut semgrep_results_dropped = false;
         if let Some(s) = data.1 {
             let report = crate::shape::sensors(&s)?;
+            semgrep_results_dropped = report.semgrep_results_dropped();
             let mut counts: std::collections::BTreeMap<_, usize> =
                 report.tools_run.into_iter().map(|t| (t, 0)).collect();
             for hit in report.hits {
@@ -210,6 +213,7 @@ fn load(
             records,
             totals,
             secret_paths,
+            semgrep_results_dropped,
             managed,
             scope,
             locked_revision,
@@ -527,6 +531,11 @@ fn enrich(
             .is_some_and(|revision| initial_head.as_ref() != Some(revision))
         {
             return Err("fix target revision differs from locked source_ref".into());
+        }
+        // The discarded hits may include secret rules for any source file.
+        // Guard both direct proposals and the checked remediation pipeline.
+        if snapshot.semgrep_results_dropped && !sensitive(f) {
+            return Err("Semgrep reached its retained result limit. Secret locations may be missing. Refusing to send source to a provider until a new scan retains all results.".into());
         }
         if let Some(p) = pipeline.filter(|_| !sensitive(f)) {
             return p.execute(req, run, snapshot, f, target, initial_head.as_deref());

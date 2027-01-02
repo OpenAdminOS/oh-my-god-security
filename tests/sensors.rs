@@ -1,3 +1,4 @@
+mod common;
 // Valid run evidence uses the same ownership and ACL as runtime writers.
 fn write_private_fixture(
     path: impl AsRef<std::path::Path>,
@@ -100,7 +101,7 @@ impl Fixture {
     fn tool(&self, tool: &str, output: &str, exit: i32) {
         static LAUNCHER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         let launcher = LAUNCHER.get_or_init(|| {
-            let dir = fixture_parent().join(format!("omgs-sensor-fixture-{}", std::process::id()));
+            let dir = fixture_parent().join(format!("omgs-sensor-fixture-{}", common::suffix()));
             omgs::platform::create_private_dir(&dir).unwrap();
             let source = dir.join("sensor.rs");
             std::fs::write(&source, include_str!("fixtures/sensor.rs")).unwrap();
@@ -2569,7 +2570,7 @@ fn semgrep_lookup_failures() {
         let f = Fixture::new();
         f.tool("semgrep", r#"{"results":[]}"#, 0);
         std::fs::remove_file(f.target.join("large.csv")).unwrap();
-        let other = f.root.join("unusable");
+        let other = f.root.join("unusable\nentry");
         std::fs::create_dir(&other).unwrap();
         let entry = other.join("semgrep");
         let run = f.root.join("audit");
@@ -2646,9 +2647,17 @@ fn semgrep_lookup_failures() {
         );
         if !missing {
             let reason = if case.starts_with("rules") {
-                "configured Semgrep rules are inaccessible or not a file or directory"
+                "configured Semgrep rules are inaccessible or not a file or directory".to_string()
             } else {
-                "Semgrep on PATH is inaccessible or not executable"
+                let action = if case == "path-mode" {
+                    "use"
+                } else {
+                    "inspect"
+                };
+                format!(
+                    "could not {action} Semgrep PATH entry {}",
+                    omgs::platform::escape_controls(&entry.to_string_lossy())
+                )
             };
             assert!(
                 report.gaps.contains(&format!(
@@ -2727,4 +2736,95 @@ fn semgrep_retained_limit_keeps_earlier_batches_readable() {
     assert!(std::fs::read_to_string(run.join("REPORT.md"))
         .unwrap()
         .contains("retained result limit"));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn combined_artifact_limits_retain_other_tools_and_block_all_semgrep_input() {
+    if !ready() {
+        return;
+    }
+    let f = Fixture::new();
+    std::fs::remove_file(f.target.join("large.csv")).unwrap();
+    f.tool("trufflehog", &truffle("src/main.rs").to_string(), 0);
+    let results: Vec<_> = (1..=8)
+        .map(|line| json!({"check_id":"kept","path":"src/main.rs","start":{"line":line}}))
+        .collect();
+    f.tool("semgrep", &json!({"results":results}).to_string(), 0);
+    let full = f.init("full");
+    let bytes = |name| std::fs::metadata(full.join(name)).unwrap().len();
+    let summary = bytes("sensors.json");
+    let ledger = bytes("coverage-ledger.json");
+    assert!(ledger > summary, "{ledger} {summary}");
+    assert_eq!(
+        omgs::sensors::read_report(&full)
+            .unwrap()
+            .unwrap()
+            .hits
+            .len(),
+        9
+    );
+    for (name, limit) in [
+        ("ledger", ledger - 1),
+        ("export", summary - 1),
+        ("oversized", 1),
+    ] {
+        let run = f.root.join(name);
+        let mut args = if name == "ledger" {
+            vec!["audit", "init"]
+        } else {
+            vec!["check"]
+        };
+        args.extend([
+            "--target",
+            f.target.to_str().unwrap(),
+            "--out",
+            run.to_str().unwrap(),
+        ]);
+        let out = f
+            .command(&args)
+            .env("OMGS_TEST_SENSOR_ARTIFACT_BYTES", limit.to_string())
+            .output()
+            .unwrap();
+        if name == "oversized" {
+            assert_eq!(out.status.code(), Some(2));
+            assert!(String::from_utf8_lossy(&out.stderr).contains("sensor artifact byte limit"));
+            assert!(!run.join("sensors.json").exists());
+            continue;
+        }
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report = omgs::sensors::read_report(&run).unwrap().unwrap();
+        assert_eq!(report.hits.len(), 1, "{report:?}");
+        assert_eq!(report.hits[0].tool, "trufflehog");
+        let gap = "semgrep: partial results; whole input was not checked; retained result limit";
+        assert!(report.gaps.iter().any(|g| g == gap), "{report:?}");
+        if name == "ledger" {
+            let ledger = read(&run.join("coverage-ledger.json"));
+            let units = ledger["units"].as_array().unwrap();
+            assert!(units
+                .iter()
+                .any(|u| u["status"] == "blocked" && u["note"] == gap));
+            assert!(units
+                .iter()
+                .any(|u| u["id"].as_str().unwrap().starts_with("sensor:trufflehog:")));
+            assert!(!units
+                .iter()
+                .any(|u| u["id"].as_str().unwrap().starts_with("sensor:semgrep:")));
+            for flags in [vec![], vec!["--require-no-limits"]] {
+                let out = f
+                    .command(&["critic", "--run", run.to_str().unwrap()])
+                    .args(flags)
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(1));
+                assert!(String::from_utf8_lossy(&out.stderr).contains(gap));
+            }
+        } else {
+            assert!(String::from_utf8_lossy(&out.stdout).contains(gap));
+        }
+    }
 }

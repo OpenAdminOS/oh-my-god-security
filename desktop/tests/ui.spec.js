@@ -268,6 +268,7 @@ test('disclosures are visible as text separately from open work', async ({ page 
     }),
   )
   await load(page)
+  await expect(page.getByText('Complete with disclosed limits')).toBeVisible()
   await expect(page.getByText('Boundary <img> omitted')).toBeVisible()
   await expect(page.getByText(/tool: missing/)).toHaveCount(1)
   await expect(page.getByText(/Scanner unavailable: tool/)).toBeVisible()

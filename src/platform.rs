@@ -797,6 +797,11 @@ pub fn is_link(meta: &std::fs::Metadata) -> bool {
     }
 }
 #[cfg(test)]
+pub(crate) fn fixture_suffix() -> String {
+    random_nonce().unwrap()[..16].to_owned()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -823,9 +828,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn pinned_metadata_reader_allows_concurrent_atomic_publication() {
-        let dir = crate::platform::temp_root()
-            .unwrap()
-            .join(format!("omgs-share-delete-{}", std::process::id()));
+        let dir = crate::platform::temp_root().unwrap().join(format!(
+            "omgs-share-delete-{}",
+            crate::platform::fixture_suffix()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         create_private_dir(&dir).unwrap();
         let run = dir.join("run");
@@ -943,7 +949,7 @@ mod tests {
     fn single_link_open_refuses_hardlinks_and_accepts_plain_files() {
         let d = crate::platform::temp_root()
             .unwrap()
-            .join(format!("omgs-link-{}", std::process::id()));
+            .join(format!("omgs-link-{}", crate::platform::fixture_suffix()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let a = d.join("a");

@@ -91,7 +91,9 @@ for sensitive contents before sharing. Only the brief diagnostics are redacted.
 ## Remediation reports
 
 `omgs orchestrate --run RUN` reads the validated publication view under the archive
-lock. The snapshot contains confirmed remediation entries and optional unreviewed
+lock. With a blank title, entry point, sink or boundary, plain `orchestrate` omits the
+record and lists it under “Incomplete review · omitted findings”. With a provider or
+`--fix`, the command refuses to proceed. The snapshot contains confirmed remediation entries and optional unreviewed
 sensor aggregates. Fixes screen all locations before proof validation and read
 single-link files through the saved scope. `--check-cmd` selects isolated
 verification. A retry includes bounded, best-effort-redacted check output.
@@ -495,7 +497,12 @@ the standalone hit file. Semgrep can retain up to 8 MiB by this measure,
 reserving half of each 16 MiB artifact for inventory, other scanners,
 diagnostics and duplicate provenance. A batch that would exceed the budget
 adds a blocking retained result limit gap. Earlier batches remain available.
-Publication checks the combined artifact sizes as well. Unix limits
+If a combined scanner artifact or coverage ledger exceeds 16 MiB, OMGS drops
+only Semgrep hits, records a blocking gap for all Semgrep input and checks
+the sizes again. Publication fails if the reduced artifacts still exceed the
+limit. Either kind of retention gap prevents sending source to any provider
+because the discarded hits may include secret locations. Local reports remain
+available. Unix limits
 are 120 CPU seconds, 16 MiB per output file and 256 open files.
 `scratch::UsageMonitor` cancels on observed writable usage above 1 GiB or
 100,000 entries per launch. Sampling can overshoot and is not a disk quota.
@@ -591,6 +598,9 @@ Upgrade existing runs with care: older runs with automatic vendor exclusions now
 Budget guarantees require owner-private run storage that cannot change concurrently. The runs directory and every run directory must be owned by the current user, with mode 0700 on Unix and a Windows DACL whose write grants name only that user, SYSTEM, BUILTIN\Administrators or CREATOR OWNER (mapping to that user). This allowlist covers effective and inheritable grants, including files-only and inherit-only grants, and existing metadata and lock files. Existing profile subfolders carrying write grants for other principals are refused, even under a restrictive parent. Start fresh in a new private runs directory or secure the existing subfolders, metadata and lock files before reusing them. On Unix, existing storage directories must have mode 0700; metadata and lock files must be owned by the current user and must not be group- or world-writable. On macOS, extended ACL allow entries granting mutation rights to any principal other than the owner are refused, including inherited and inherit-only entries. Deny entries such as `everyone deny delete` and allow entries for the owner are admitted. New storage directories have their inherited macOS ACLs cleared immediately after exclusive creation, before creating children or publishing metadata. Existing directories and files are never repaired automatically. Refusals name the path and offending ACL entry or ownership and mode. Move to fresh private storage or have the owner review and secure the named object before retrying. OMGS checks every ancestor through the filesystem root, including ancestors above HOME or USERPROFILE. On Unix, each ancestor must be owned by the current user or root and must not be group- or world-writable, except for sticky ancestors whose checked child is owned by the user or root. The publication or run directory itself never gets the sticky exception. Symlink and reparse ancestors are refused; use the physical path (for example `/private/tmp` rather than `/tmp` on macOS). On Windows, ancestors may also be owned by TrustedInstaller, SYSTEM or Administrators. Inherit-only ancestor ACEs are ignored; effective rights to delete children, delete the ancestor, change its DACL or owner, or write its attributes are refused for untrusted principals. Creating new entries on an ancestor alone is allowed. Run and publication directories and leaf files retain the strict allowlist above. Do not rename or replace storage during a run. Sandboxed target code cannot write there. Metadata reads refuse links, but atomic publications use paths rather than retaining directory handles across validation and write.
 
 Inventory refuses symlink and reparse traversal and stops below depth 12. Skipped links, depth truncation, directory/entry read failures and the file limit produce blocked inventory units, architecture gaps and report coverage notes. Each records a reason, an omitted entry/subtree event count (not a file total) and at most 20 sorted path samples. Resolve every inventory gap explicitly before the critic can pass.
+Both critic modes fail if an omission saved by `audit init` lacks its original ledger unit.
+Restore it with `omgs ledger add --unit inventory:<reason> --ledger RUN/coverage-ledger.json --surface .`
+using the reported reason (`scope`, `depth`, `symlink`, `read` or `limit`), then review the unit.
 
 Role contracts live under `skill/agents/`: red-hunter, blue-verifier, evaluator and green-fixer. The host passes each brief verbatim with its scope. The identity-binding and fail-closed-semantics packs add reusable intent questions and minimal proof shapes.
 
@@ -831,8 +841,9 @@ selecting a fallback. Known identities can be supplied using repeatable report `
 
 Validate candidates, dispositions and evaluator handoffs through the corresponding `omgs validate`
 flags. New candidates include `missing_fact` and `intent_question` (null when absent). New
-evaluations name their `attempt`. Older artifacts remain readable. Missing or blank required
-fields are malformed input (exit 2). Candidates, dispositions and evaluations return only
+evaluations name their `attempt`. Older artifacts remain readable. Missing or blank fields required for every record
+are malformed input (exit 2). Verdict rules return exit 1 for findings. Confirmed findings
+require severity and evidence. Pending findings require a question or missing fact. Candidates, dispositions and evaluations return only
 0 or 2, including 2 for rule violations such as a mismatched candidate fingerprint.
 Only findings return 1 for evidence violations or 3 for otherwise valid records whose
 verifier attempt is still active. Only exit 0 passes.

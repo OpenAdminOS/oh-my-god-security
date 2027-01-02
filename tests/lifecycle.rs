@@ -155,7 +155,10 @@ fn t57_markdown_and_html_lead_with_incomplete_or_blocked_work() {
         assert!(text.contains("Incomplete review"));
         assert!(!text.contains("Nothing to fix"));
         meta.review_limits = vec!["attempt blue: stopped".into()];
+        assert!(render(&meta).contains("Incomplete review"));
+        meta.blocked_review = true;
         assert!(render(&meta).contains("Blocked review"));
+        meta.blocked_review = false;
         meta.review_limits.clear();
     }
 }
@@ -377,10 +380,15 @@ fn t74_recovery_requires_reconciliation_of_attempt_and_blocker_dispositions() {
         units: vec![unit],
         ..Default::default()
     };
-    assert!(attempts::ledger_gaps(&run.0, &ledger).unwrap().is_empty());
+    assert_eq!(
+        attempts::ledger_gaps(&run.0, &ledger).unwrap(),
+        ["blocked unit surface: Stopped"]
+    );
     run.event(start("next", "verifier")).unwrap();
     run.event(resolve("blue", "next")).unwrap();
-    assert!(attempts::ledger_gaps(&run.0, &ledger).unwrap()[0].contains("reconcile stale"));
+    let gaps = attempts::ledger_gaps(&run.0, &ledger).unwrap();
+    assert_eq!(gaps[0], "blocked unit surface: Stopped");
+    assert!(gaps[1].contains("reconcile stale"));
     ledger.units[0].extra.clear();
     ledger.units[0].status = "deferred".into();
     ledger.units[0].note = Some("Bounded scope deferred".into());
@@ -3000,6 +3008,16 @@ fn truncated_handoff_retains_all_work_without_a_report_for_every_persona() {
                 serde_json::from_slice(&std::fs::read(run.0.join("handoff.json")).unwrap())
                     .unwrap();
             let work = handoff["open_work"].as_array().unwrap();
+            for line in [
+                "critic: ",
+                "verifier completion not recorded",
+                "evaluator completion not recorded",
+                "Incomplete coverage:",
+                "deferred: surface-000",
+            ] {
+                assert!(markdown.contains(line), "{line}");
+            }
+            assert!(markdown.contains(&format!("{} more item(s)", work.len() - 100)));
             for i in 0..101 {
                 assert!(
                     work.iter().any(|v| v
@@ -3037,6 +3055,30 @@ fn required_finding_fields_follow_the_schema_before_attempt_checks() {
     let mut file = serde_json::to_value(finding()).unwrap();
     let f = &mut file["findings"][0];
     f["verification"] = json!({"state":"final","attempt":"blue"});
+    for key in [
+        "family",
+        "prerequisites",
+        "intent_id",
+        "intent_question",
+        "fix_brief",
+        "proof_ref",
+        "severity",
+    ] {
+        let options = if key == "severity" {
+            &props[key]["enum"]
+        } else {
+            &props[key]["type"]
+        };
+        assert!(
+            options.as_array().unwrap().contains(&if key == "severity" {
+                Value::Null
+            } else {
+                json!("null")
+            }),
+            "{key}"
+        );
+        f[key] = Value::Null;
+    }
     f["locations"] = json!([{"path":"other.rs"}]);
     f["trace"] = json!([{"location":{"path":"source.rs"},"note":"Read input"}]);
     for completed in [false, true] {
@@ -3588,6 +3630,8 @@ fn semgrep_batch_gaps_block_both_critics_and_are_published_once() {
         "whole input was not checked; invalid bundled scanner or unsafe private storage; PATH fallback refused",
         "scanner diagnostics capture incomplete",
         "retained result limit",
+        "whole input was not checked; retained result limit",
+        "whole input was not checked; could not inspect Semgrep PATH entry /tools/semgrep",
         "whole input was not checked; configured Semgrep rules are inaccessible or not a file or directory",
         "whole input was not checked; Semgrep on PATH is inaccessible or not executable",
         "whole input was not checked; sensor occurrence randomness unavailable",
@@ -3979,5 +4023,117 @@ fn required_handoff_fields_follow_the_schemas() {
                 check(&changed, if needs_evidence { 2 } else { 0 });
             }
         }
+    }
+}
+
+#[test]
+fn blocked_review_uses_structured_state_only() {
+    let run = finished_review();
+    let mut file = finding();
+    file.findings[0].title = "Service can be stopped by a local user".into();
+    file.findings[0].verdict = Verdict::NeedsValidation;
+    run.put("findings.json", json!(file));
+    let state = || omgs::review::View::load(&run.0).unwrap().state.unwrap();
+    assert!(state().starts_with("Incomplete review"), "{}", state());
+    run.event(start("other", "hunter")).unwrap();
+    assert!(state().starts_with("Incomplete review"));
+    run.event(stop("other", "policy")).unwrap();
+    assert!(state().starts_with("Blocked review"));
+    run.event(start("fresh", "hunter")).unwrap();
+    run.event(resolve("other", "fresh")).unwrap();
+    assert!(state().starts_with("Incomplete review"));
+    omgs::runmeta::update(&run.0, |m| {
+        attempts::blocker(m, "route", "active", "host", "Unavailable", None)
+    })
+    .unwrap();
+    assert!(state().starts_with("Blocked review"));
+    omgs::runmeta::update(&run.0, |m| {
+        attempts::blocker(m, "route", "resolved", "host", "Recovered", Some("fresh"))
+    })
+    .unwrap();
+    assert!(state().starts_with("Incomplete review"));
+    let mut meta = run.meta();
+    meta.insert("blockers".into(), json!(["legacy stop"]));
+    run.put(omgs::runmeta::FILE, json!(meta));
+    assert!(state().starts_with("Blocked review"));
+    meta.remove("blockers");
+    meta.insert("pilot_failure".into(), json!({}));
+    run.put(omgs::runmeta::FILE, json!(meta));
+    assert!(state().starts_with("Incomplete review"));
+    let scope = omgs::policy::Scope::whole(&run.1).unwrap();
+    let role = json!({"provider":"local","model":"fixture","location":"local"});
+    meta.insert("target".into(), json!(scope.target()));
+    meta.insert(
+        "execution_contract".into(),
+        json!({
+            "version":2,"scope":scope.spec(),"source_ref":"synthetic",
+            "roles":{"hunter":role,"verifier":role,"evaluator":role},
+            "verification":"sandbox_tests","retention":"reports_only",
+            "pilot_call_limit":3,"accepted_by":"owner"
+        }),
+    );
+    run.put(omgs::runmeta::FILE, json!(meta));
+    assert!(state().starts_with("Blocked review"));
+    assert!(state().contains("Pilot failed; further calls are stopped"));
+    meta.remove("pilot_failure");
+    run.put(omgs::runmeta::FILE, json!(meta));
+    assert!(state().starts_with("Incomplete review"));
+}
+
+#[test]
+fn visible_blocked_reasons_are_counted_once_even_with_a_live_reference() {
+    let run = finished_review();
+    omgs::runmeta::update(&run.0, |m| {
+        attempts::blocker(m, "route", "active", "host", "Unavailable", None)
+    })
+    .unwrap();
+    let units: Vec<_> = (0..101).map(|i|json!({"id":format!("u{i}"),"surface":"demo","attack_classes":[], "status":if i==1 {"deferred"} else {"blocked"},"note":format!("reason{i:03}"),"blocker_ref":"route"})).collect();
+    run.put("coverage-ledger.json", json!({"units":units}));
+    let out = cli(&run, &["critic"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("gap: blocked unit u0: reason000"));
+    assert!(stderr.contains("deferred: u1, note: reason001"));
+    assert!(!stderr.contains("reconcile"));
+    let view = omgs::review::View::load(&run.0).unwrap();
+    let mut meta = view.meta;
+    meta.persona = "builder".into();
+    let md = omgs::report::render_markdown(&view.findings, &meta);
+    let html = omgs::report::render_html(&view.findings, &meta);
+    for text in [&md, &html] {
+        assert_eq!(text.matches("reason000").count(), 1);
+        assert_eq!(text.matches("reason100").count(), 1);
+        assert!(text.contains("101 gap(s)"));
+    }
+    assert!(md
+        .split_once("### Coverage critic gaps")
+        .unwrap()
+        .1
+        .contains("reason100"));
+}
+
+#[test]
+fn coverage_reasons_are_visible_outside_collapsed_details_for_every_persona() {
+    let run = finished_review();
+    run.put("coverage-ledger.json",json!({"units":[
+        {"id":"done","surface":"src","status":"covered","attack_classes":[],"evidence":["src"]},
+        {"id":"first","surface":"a","status":"blocked","attack_classes":[],"note":"Missing source"},
+        {"id":"second","surface":"b","status":"deferred","attack_classes":[],"note":"Needs review"}
+    ]}));
+    let view = omgs::review::View::load(&run.0).unwrap();
+    let mut meta = view.meta;
+    for persona in ["builder", "inheritor", "team"] {
+        meta.persona = persona.into();
+        let html = omgs::report::render_html(&view.findings, &meta);
+        let md = omgs::report::render_markdown(&view.findings, &meta);
+        let visible = html.split("<details>").next().unwrap();
+        for reason in ["Missing source", "Needs review"] {
+            assert!(visible.contains(reason), "{persona}: {reason}");
+            assert_eq!(html.matches(reason).count(), 1);
+            assert_eq!(md.matches(reason).count(), 1);
+        }
+        assert!(!html.contains(r#"<ul class="gaps"></ul>"#));
+        assert!(html.contains("All gaps are listed with the blocked units above."));
+        assert!(html.contains("1 gap(s)"));
     }
 }

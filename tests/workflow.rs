@@ -1,3 +1,4 @@
+mod common;
 use omgs::critic::{critique, Candidate, SourcedCandidate};
 use omgs::ledger::{add_unit, set_status, validate_ledger, Ledger, Unit};
 use omgs::model::{validate, Finding, FindingsFile, Location, ProofTier, Severity, Verdict};
@@ -765,20 +766,9 @@ fn report_renders_critic_result() {
     assert!(render_html(&findings, &meta).contains("Coverage critic: not run"));
 }
 
-fn scratch(name: &str) -> std::path::PathBuf {
-    static BASE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-    let base = BASE.get_or_init(|| {
-        let base = omgs::platform::temp_root()
-            .unwrap()
-            .join(format!("omgs-private-fixtures-{}", std::process::id()));
-        omgs::platform::create_private_tree(&base).unwrap();
-        base
-    });
-    let dir = base.join(format!("omgs-wf-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    omgs::platform::private_dir(&dir).unwrap();
-    dir
-}
+#[path = "common/private.rs"]
+mod private;
+use private::scratch;
 
 fn cli_home() -> std::path::PathBuf {
     struct Home(std::path::PathBuf);
@@ -789,12 +779,7 @@ fn cli_home() -> std::path::PathBuf {
     }
     thread_local! {
         static HOME: Home = {
-            let base = omgs::platform::temp_root().unwrap()
-                .join(format!("omgs-private-fixtures-{}", std::process::id()));
-            omgs::platform::create_private_tree(&base).unwrap();
-            let home = base.join(format!("home-{}", omgs::platform::random_nonce().unwrap()));
-            omgs::platform::private_dir(&home).unwrap();
-            Home(home)
+            Home(scratch("home"))
         };
     }
     HOME.with(|home| home.0.clone())

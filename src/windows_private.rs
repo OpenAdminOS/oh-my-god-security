@@ -488,9 +488,10 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> std::path::PathBuf {
-        let path = crate::platform::temp_root()
-            .unwrap()
-            .join(format!("omgs-acl-{name}-{}", std::process::id()));
+        let path = crate::platform::temp_root().unwrap().join(format!(
+            "omgs-acl-{name}-{}",
+            crate::platform::fixture_suffix()
+        ));
         let _ = std::fs::remove_dir_all(&path);
         crate::platform::create_private_dir(&path).unwrap();
         path

@@ -1799,9 +1799,22 @@ fn approve_requires_visible_consent_even_with_a_controlling_terminal() {
         }
         let mut child = command.spawn().unwrap();
         drop(command);
-        let shown = expect(&mut master, question);
+        let shown = expect(&mut master, &format!("{question}\r\n"));
         assert!(shown.contains(&preview), "{shown}");
         std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(!shown.contains(saved), "accepted queued input: {shown}");
+        let mut fd = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: fd describes the live PTY master. A queued answer must
+        // produce neither a confirmation nor any further terminal output.
+        assert_eq!(
+            unsafe { libc::poll(&mut fd, 1, 0) },
+            0,
+            "unexpected terminal output after prompt"
+        );
         assert!(child.try_wait().unwrap().is_none(), "accepted queued input");
         assert!(!home.join("tier2-approvals.json").exists());
         master.write_all(answer.as_bytes()).unwrap();

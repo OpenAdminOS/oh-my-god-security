@@ -180,6 +180,30 @@ fn external() {
 echo '{"summary":"guard","test_idea":"reject invalid input","edits":[{"path":"app/api/a/route.ts","old_text":"return value;","new_text":"return checked;"}]}' > message"#);
     fs::remove_file(f.0.join("prompt-copy")).unwrap();
     let sensors = f.0.join("run/sensors.json");
+    for gap in [
+        "semgrep: partial results; retained result limit",
+        "semgrep: partial results; whole input was not checked; retained result limit",
+    ] {
+        let report = json!({"tools_run":["semgrep"],"tools_unavailable":[],"hits":[],"gaps":[gap]});
+        omgs::runmeta::write_atomic(&sensors, &report.to_string()).unwrap();
+        assert!(f.cmd().output().unwrap().status.success());
+        for checked in [false, true] {
+            let mut cmd = invoke("codex");
+            cmd.args(["--fix", "omgs-d7c7756a1f68ec92", "--target"])
+                .arg(&target);
+            if checked {
+                cmd.args(["--check-cmd", "test -f app/api/a/route.ts"]);
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                !out.status.success()
+                    && String::from_utf8_lossy(&out.stderr).contains("retained result limit"),
+                "{out:?}"
+            );
+            assert!(!f.0.join("prompt-copy").exists());
+            assert_eq!(f.read("run-metadata.json")["agent_calls_used"], 1);
+        }
+    }
     for (tool, rule) in [
         ("gitleaks", "test"),
         ("trufflehog", "test"),

@@ -259,6 +259,8 @@ function dashboard() {
     details.querySelector('summary').textContent = plural(reasons.length, 'open item')
     details.open = !reviewed
     content.append(reviewed ? box('review-state', note('Review incomplete: ' + first), details) : details)
+  } else if (reviewed && !state && report.disclosedLimits?.length) {
+    content.append(note(cap(report.stateLabel || 'complete with disclosed limits')))
   } else if (state) content.append(note(cap(state.replaceAll('_', ' '))))
   if (reviewed && !findingsError) content.append(breakdown())
   const next = el('ol')

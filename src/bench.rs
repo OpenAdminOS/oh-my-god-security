@@ -1157,9 +1157,10 @@ mod tests {
         }
         let mut run = original.clone();
         run["observations"] = json!(observations);
-        let source = crate::platform::temp_root()
-            .unwrap()
-            .join(format!("omgs-colon-score-{}", std::process::id()));
+        let source = crate::platform::temp_root().unwrap().join(format!(
+            "omgs-colon-score-{}",
+            crate::platform::fixture_suffix()
+        ));
         copy_private(
             &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("benchmark/fixtures/score/run-1"),
             &source,

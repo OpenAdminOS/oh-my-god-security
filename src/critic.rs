@@ -63,6 +63,7 @@ pub struct SourcedCandidate {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CriticReport {
     pub gaps: Vec<String>,
+    pub deferred: Vec<String>,
     pub disclosed_limits: Vec<String>,
     /// Evaluator and architecture disclosures subject to --require-no-limits.
     pub strict_limit_count: usize,
@@ -283,6 +284,12 @@ pub fn critique(
     }
     CriticReport {
         gaps,
+        deferred: ledger
+            .units
+            .iter()
+            .filter(|u| u.status == "deferred")
+            .map(crate::ledger::Unit::coverage_line)
+            .collect(),
         disclosed_limits: vec![],
         strict_limit_count: 0,
         units: ledger.units.len(),
@@ -431,6 +438,7 @@ fn critique_dir_inner(
     // audit init retains descriptions, while ledger notes can change on review.
     // Match only the fixed prefixes, never the sampled paths in the suffix.
     if let Some(inventory) = meta.get("inventory_gaps") {
+        use crate::ledger::inventory_prefix::*;
         let entries = inventory
             .as_array()
             .ok_or("inventory_gaps must be an array")?;
@@ -438,11 +446,11 @@ fn critique_dir_inner(
         for entry in entries {
             let description = entry.as_str().unwrap_or_default();
             let Some((_, id)) = [
-                ("outside target scope;", "inventory:scope"),
-                ("depth limit of ", "inventory:depth"),
-                ("symlinks or reparse points skipped;", "inventory:symlink"),
-                ("directory or entry read failed;", "inventory:read"),
-                ("inventory size limit of ", "inventory:limit"),
+                (SCOPE, "inventory:scope"),
+                (DEPTH, "inventory:depth"),
+                (SYMLINK, "inventory:symlink"),
+                (READ, "inventory:read"),
+                (LIMIT, "inventory:limit"),
             ]
             .into_iter()
             .find(|(prefix, _)| description.starts_with(prefix)) else {
@@ -453,7 +461,7 @@ fn critique_dir_inner(
             };
             if !ids.contains(id) {
                 report.gaps.push(format!(
-                    "inventory omission has no matching ledger unit '{id}'"
+                    "inventory omission has no matching ledger unit '{id}'. Restore it with omgs ledger add --unit {id} --ledger RUN/coverage-ledger.json --surface ."
                 ));
             }
         }
