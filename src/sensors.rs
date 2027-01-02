@@ -193,18 +193,11 @@ pub(crate) fn scan_with_inventory(
         hits: Vec::new(),
         gaps: Vec::new(),
     };
-    // A shared setup failure prevents all installed scanners from starting.
-    // Preserve the optional limit when Semgrep could not have run anyway.
     let setup_failure = |mut report: SensorsReport, reason: String| {
-        let configured = SCANNERS.iter().any(|scanner| {
-            scanner.name() == "semgrep"
-                && scanner.missing_prerequisite().is_none()
-                && matches!(scanner.resolve(), Ok(Some(_)))
-        });
-        report.gaps.push(if configured {
-            format!("{PARTIAL_SEMGREP}; whole input was not checked; {reason}")
-        } else {
-            reason
+        report.gaps.push(match resolve_for_scan(registry::SEMGREP) {
+            ScanSetup::Missing(_) => reason,
+            ScanSetup::Blocked(error) => unchecked_semgrep(&format!("{reason}; {error}")),
+            ScanSetup::Ready(..) => unchecked_semgrep(&reason),
         });
         report
     };
@@ -931,6 +924,37 @@ fn scanner_has_results(
     true
 }
 
+enum ScanSetup {
+    Ready(Installation, Option<std::path::PathBuf>),
+    Missing(&'static str),
+    Blocked(&'static str),
+}
+
+// Only a confirmed absence is optional for a configured Semgrep scan.
+// An unsafe installation must never enable PATH fallback or imply absence.
+fn resolve_for_scan(scanner: Scanner) -> ScanSetup {
+    let rules = if scanner.name() == "semgrep" {
+        let Some(config) = semgrep_config() else {
+            return ScanSetup::Missing(
+                "local rules required; registry fetching is disabled inside MXC",
+            );
+        };
+        Some(config)
+    } else {
+        None
+    };
+    match scanner.resolve() {
+        Ok(Some(installation)) => ScanSetup::Ready(installation, rules),
+        Ok(None) => ScanSetup::Missing("not present on PATH"),
+        Err(reason) if rules.is_some() => ScanSetup::Blocked(reason),
+        Err(reason) => ScanSetup::Missing(reason),
+    }
+}
+
+fn unchecked_semgrep(reason: &str) -> String {
+    format!("{PARTIAL_SEMGREP}; whole input was not checked; {reason}")
+}
+
 fn run_offline(
     scanner: Scanner,
     target: &crate::policy::Scope,
@@ -940,19 +964,22 @@ fn run_offline(
     osv_inventory: bool,
 ) {
     let tool = scanner.name();
-    let executable = match scanner.resolve() {
-        Ok(Some(installation)) => installation.path,
-        unavailable => {
+    let (executable, rules) = match resolve_for_scan(scanner) {
+        ScanSetup::Ready(installation, rules) => (installation.path, rules),
+        ScanSetup::Blocked(reason) => {
+            report.gaps.push(unchecked_semgrep(reason));
+            return;
+        }
+        ScanSetup::Missing(reason) => {
             report.tools_unavailable.push(tool.into());
-            let reason = unavailable.err().unwrap_or("not present on PATH");
             report.gaps.push(format!("{tool}: {reason}"));
             return;
         }
     };
     let mut readonly = Vec::new();
     let mut env = Vec::new();
-    let mut args: Vec<String> = match tool {
-        "osv-scanner" => {
+    let mut args: Vec<String> = match (tool, rules) {
+        ("osv-scanner", _) => {
             let Some(db) = osv_database() else {
                 report
                     .gaps
@@ -981,15 +1008,7 @@ fn run_offline(
             .map(str::to_string)
             .to_vec()
         }
-        "semgrep" => {
-            let Some(config) = semgrep_config() else {
-                report.tools_unavailable.push(tool.into());
-                report.gaps.push(
-                    "semgrep: local rules required; registry fetching is disabled inside MXC"
-                        .into(),
-                );
-                return;
-            };
+        (_, Some(config)) => {
             let mut args = [
                 "scan",
                 "--json",
@@ -1011,7 +1030,7 @@ fn run_offline(
             readonly.push(config);
             args
         }
-        "gitleaks" => [
+        ("gitleaks", _) => [
             "detect",
             "--source",
             "{target}",

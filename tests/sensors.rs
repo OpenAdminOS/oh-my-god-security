@@ -2321,24 +2321,52 @@ fn semgrep_single_failure_blocks_both_modes_and_publishes_original_gaps() {
 
 #[test]
 fn semgrep_shared_setup_failure_blocks_only_configured_scans() {
-    for linked in [false, true] {
+    for setup in [
+        "held",
+        "invalid-bundle",
+        #[cfg(unix)]
+        "linked",
+        #[cfg(unix)]
+        "unsafe-home",
+        #[cfg(unix)]
+        "unsafe-directory",
+        #[cfg(unix)]
+        "linked-bundle",
+    ] {
         let f = Fixture::new();
         let home = f.root.join("home");
         omgs::platform::create_private_dir_new(&home).unwrap();
         let lock = home.join(".omgs-scratch.lock");
-        let _held = if linked {
+        let mut held = None;
+        match setup {
+            "held" => {
+                omgs::platform::write_private_new(&lock, b"").unwrap();
+                let file = std::fs::OpenOptions::new().write(true).open(&lock).unwrap();
+                file.try_lock().unwrap();
+                held = Some(file);
+            }
+            "invalid-bundle" => std::fs::create_dir(bundled_tool(&f, "semgrep")).unwrap(),
             #[cfg(unix)]
-            std::os::unix::fs::symlink(f.root.join("outside"), &lock).unwrap();
-            #[cfg(not(unix))]
-            continue;
+            "linked" => std::os::unix::fs::symlink(f.root.join("outside"), &lock).unwrap(),
             #[cfg(unix)]
-            None
-        } else {
-            omgs::platform::write_private_new(&lock, b"").unwrap();
-            let held = std::fs::OpenOptions::new().write(true).open(&lock).unwrap();
-            held.try_lock().unwrap();
-            Some(held)
-        };
+            "unsafe-home" | "unsafe-directory" => {
+                use std::os::unix::fs::PermissionsExt;
+                let path = if setup == "unsafe-home" {
+                    home.clone()
+                } else {
+                    home.join("scanners")
+                };
+                omgs::platform::create_private_dir(&path).unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            #[cfg(unix)]
+            "linked-bundle" => {
+                std::os::unix::fs::symlink(f.bin.join("semgrep"), bundled_tool(&f, "semgrep"))
+                    .unwrap()
+            }
+            _ => unreachable!(),
+        }
+        let rejected = !matches!(setup, "held" | "linked");
         for mode in ["missing", "configured", "no-rules"] {
             if mode == "configured" {
                 f.tool("semgrep", r#"{"results":[]}"#, 0);
@@ -2369,17 +2397,31 @@ fn semgrep_shared_setup_failure_blocks_only_configured_scans() {
             );
             let report = omgs::sensors::read_report(&run).unwrap().unwrap();
             assert!(report.tools_run.is_empty());
-            assert_eq!(report.gaps.len(), 1, "{report:?}");
-            let gap = &report.gaps[0];
-            assert!(gap.contains("scratch recovery unavailable"), "{gap}");
-            assert!(
-                gap.contains(if linked {
-                    "open lock"
-                } else {
-                    "timed out waiting"
-                }),
-                "{gap}"
-            );
+            let gap = report
+                .gaps
+                .iter()
+                .find(|g| {
+                    g.starts_with("semgrep:") || g.starts_with("scratch recovery unavailable")
+                })
+                .unwrap_or_else(|| panic!("{setup} {mode}: {report:?}"));
+            let blocked = mode == "configured" || (mode == "missing" && rejected);
+            if rejected && blocked {
+                assert!(
+                    gap.contains(
+                        "invalid bundled scanner or unsafe private storage; PATH fallback refused"
+                    ),
+                    "{setup}: {gap}"
+                );
+            } else if !rejected {
+                assert!(
+                    gap.contains(if setup == "linked" {
+                        "open lock"
+                    } else {
+                        "timed out waiting"
+                    }),
+                    "{gap}"
+                );
+            }
             let id = format!(
                 "inventory:sensor-partial:semgrep:{}",
                 omgs::sha256::digest(gap.as_bytes())
@@ -2391,7 +2433,7 @@ fn semgrep_shared_setup_failure_blocks_only_configured_scans() {
                 .iter()
                 .filter(|u| u["id"] == id && u["status"] == "blocked")
                 .count();
-            if mode != "configured" {
+            if !blocked {
                 assert!(!report.semgrep_partial() && count == 0);
                 assert!(omgs::critic::critique_run(&run)
                     .unwrap()
@@ -2425,9 +2467,10 @@ fn semgrep_shared_setup_failure_blocks_only_configured_scans() {
             );
             for name in ["REPORT.md", "REPORT.html"] {
                 let text = std::fs::read_to_string(run.join(name)).unwrap();
-                assert_eq!(text.matches("Original scanner gap (see coverage ledger): semgrep: partial results; whole input was not checked; scratch recovery unavailable").count(),1);
+                assert_eq!(text.matches("Original scanner gap (see coverage ledger): semgrep: partial results; whole input was not checked;").count(),1);
             }
         }
+        drop(held);
     }
 }
 
@@ -2462,4 +2505,33 @@ fn semgrep_matching_warning_escapes_only_after_staged_path_lookup() {
             );
         }
     }
+}
+
+#[test]
+fn semgrep_incomplete_decoded_diagnostics_block_without_losing_hits() {
+    if !ready() {
+        return;
+    }
+    let f = Fixture::new();
+    f.tool(
+        "semgrep",
+        r#"{"results":[{"check_id":"kept","path":"src/main.rs","start":{"line":1}}]}"#,
+        0,
+    );
+    std::fs::write(
+        f.target.join(".sensor-fixture/semgrep.mode"),
+        "expanded-stderr",
+    )
+    .unwrap();
+    let run = f.init("expanded-stderr");
+    let report = omgs::sensors::read_report(&run).unwrap().unwrap();
+    assert_eq!(report.hits.len(), 1, "{report:?}");
+    assert!(
+        report
+            .gaps
+            .iter()
+            .any(|g| g == "semgrep: partial results; scanner diagnostics capture incomplete"),
+        "{report:?}"
+    );
+    assert!(!report.gaps.iter().any(|g| g.contains("raw-secret")));
 }

@@ -234,6 +234,12 @@ fn main() {
         // must remove the entire tree rather than leave an unreapable payload.
         std::thread::sleep(Duration::from_secs(120));
     }
+    if mode == "expanded-stderr" {
+        use std::io::Write;
+        // The raw capture fits, but lossy decoding expands each invalid byte.
+        std::io::stderr().write_all(&vec![0xff; 1_500_000]).unwrap();
+        eprintln!("skipped raw-secret-must-never-be-stored");
+    }
     if mode == "timeout" {
         std::thread::sleep(Duration::from_secs(30));
     }

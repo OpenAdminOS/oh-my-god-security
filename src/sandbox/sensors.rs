@@ -578,8 +578,13 @@ fn run_one(
     // prose or use an untrusted diagnostic as positive package evidence.
     // Semgrep stdout is validated structurally. Scanning matched source
     // for diagnostic words would manufacture duplicate or false gaps.
+    let stderr = run.output.strip_prefix(&run.stdout);
+    let incomplete = run.decoded_capture_bytes > run.output.len() as u64 || stderr.is_none();
+    if req.semgrep && incomplete {
+        gaps.push("partial results; scanner diagnostics capture incomplete".into());
+    }
     let diagnostics = if osv || req.semgrep {
-        run.output.strip_prefix(&run.stdout).unwrap_or_default()
+        stderr.unwrap_or_default()
     } else {
         &run.output
     };
@@ -588,8 +593,6 @@ fn run_one(
         if !inventory && lower.contains("local/unscannable package") {
             gaps.push("local or unscannable packages were filtered out, including possible unpinned dependencies".into());
         }
-        let incomplete = run.decoded_capture_bytes > run.output.len() as u64
-            || !run.output.starts_with(&run.stdout);
         if incomplete
             || [
                 "error running",

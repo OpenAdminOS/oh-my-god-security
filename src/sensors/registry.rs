@@ -6,9 +6,11 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy)]
 pub struct Scanner(&'static str);
 
+pub(super) const SEMGREP: Scanner = Scanner("semgrep");
+
 pub const SCANNERS: [Scanner; 4] = [
     Scanner("gitleaks"),
-    Scanner("semgrep"),
+    SEMGREP,
     Scanner("trufflehog"),
     Scanner("osv-scanner"),
 ];

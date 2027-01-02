@@ -3327,6 +3327,8 @@ fn semgrep_batch_gaps_block_both_critics_and_are_published_once() {
     let mut gaps:Vec<String>=[
         "whole input was not checked",
         "whole input was not checked; scratch recovery unavailable",
+        "whole input was not checked; invalid bundled scanner or unsafe private storage; PATH fallback refused",
+        "scanner diagnostics capture incomplete",
         "whole input was not checked; sensor occurrence randomness unavailable",
         "whole input was not checked; cannot install sensor interruption guard",
         "batch count limit",
