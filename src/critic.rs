@@ -453,6 +453,8 @@ fn critique_dir_inner(
             }
         }
     }
+    // Validate the stored ledger before enriching legacy descriptions for display.
+    crate::dependencies::recover_labels(&mut ledger.units, sensors);
     report
         .gaps
         .extend(crate::attempts::ledger_gaps(dir, &ledger)?);

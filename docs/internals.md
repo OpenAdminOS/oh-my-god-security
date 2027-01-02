@@ -489,6 +489,33 @@ Non-code hits remain visible and require the existing exclusion group review.
 Old sensor artifacts without class/fingerprint metadata or OSV package identity
 must be regenerated.
 
+OSV hits may also carry an optional `advisory` object in both sensor files.
+Its bounded summary, aliases, stated severity, explicit development-only flag,
+applicable fixed versions and optional next introduction are display metadata.
+When a summary is missing, the first nonblank line outside Markdown headings is bounded and
+escaped for display. Valid CVSS v3.0 and v3.1 vectors supply a labelled base
+score when no usable stated rating precedes them. The original vector stays
+visible. Unrated matches sort between medium and low, including unsupported
+vectors and legacy hits without severity. REPORT.md, REPORT.html,
+HANDOFF.md and desktop group matches by file, ecosystem, package and installed
+version. Each advisory keeps its fingerprint. Treat the table as untrusted
+leads, never proof or upgrade instructions. A common fix is the highest applicable
+fixed boundary only if every advisory has a supported range and none reopens
+at or below that boundary. Supported comparisons include SemVer and simple
+numeric PyPI releases. Commit ranges are ignored only alongside a usable
+release range in the same affected package entry. Unsupported or incomplete data yields “not stated”.
+A matching package entry can supply severity if the advisory has no usable
+rating. Withdrawn matches remain visible and labelled. The optional ledger
+`description` identifies the match and survives disposition. Use `note` for the
+reason when deferring, blocking or excluding that unit. Case and whitespace
+changes alone do not turn a description into a reason.
+
+The builder Markdown report lists the first 100 blocked or deferred ledger
+units and their reasons in ledger order, then counts omitted units. When
+sensor data is available, dependency units include package, version and advisory. Long
+labels and reasons are shortened with an ellipsis. See coverage-ledger.json
+for the full text.
+
 ## Persona defaults and accounting
 
 `omgs audit init --target <repo> --persona builder|inheritor|team` records the persona and selects presentation and spending defaults. Builder uses concise coverage detail and a budget of 24 calls/proofs, inheritor uses full detail and 64, and team uses full detail and 96. Without a committed base policy, every persona defaults to advisory and explicit `--mode` and `--budget` override the defaults. Without `--persona`, the existing budget behavior is unchanged. A committed base policy takes precedence and conflicting overrides fail before run creation. Proof rules, verdict semantics and the evidence required to confirm a finding are identical.

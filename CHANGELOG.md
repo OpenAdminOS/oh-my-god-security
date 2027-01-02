@@ -14,6 +14,12 @@
   For evaluations saved before this version, rerun the evaluator or use
   `--require-no-limits`. Older evaluations may record incomplete sampling only in `gaps`.
 
+- Rank dependency matches by stated severity or a labelled CVSS v3 base
+  score. Show unrated matches above low severity, skip headings and blank lines
+  for missing summaries and name unfinished dependency matches in concise reports.
+  Use supported release ranges alongside commit ranges and reject seeded
+  descriptions as disposition reasons even with case or whitespace changes.
+
 - Keep OSV matches when another lockfile fails extraction. Report partial
   dependency coverage in the ledger and reports. Ignore advisory prose and
   drop only entries with ambiguous identities. Audits flag filtered local or
@@ -53,6 +59,12 @@
 - Keep macOS commands starting when another launchd job disappears during recovery.
 - Fixed `scope read` to preserve line breaks and tabs while still escaping
   unsafe terminal controls.
+- Group OSV matches by file, package and installed version in reports, handoffs
+  and desktop. Show advisory details and common fixes where supported. Identify
+  each candidate in a separate ledger description and require a disposition
+  reason. Label withdrawn advisories and read package-specific severity.
+- List blocked and deferred units with their reasons in concise Markdown reports.
+  Show omitted counts and point to the ledger for the complete list.
 - Preserve proof and replay verdicts when output readers close. Refuse tier 2
   approval if the consent preview or prompt cannot be written.
 - Keep setup, tier 2, patch and draft pull request consent on the controlling

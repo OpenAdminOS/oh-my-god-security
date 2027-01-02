@@ -297,19 +297,11 @@ pub fn build_view(
     } else {
         "incomplete"
     };
-    let mut open_work = Vec::new();
-    if !view.complete() {
-        let mut seen = std::collections::BTreeSet::new();
-        open_work = view
-            .meta
-            .coverage
-            .iter()
-            .filter(|line| line.starts_with("blocked:") || line.starts_with("deferred:"))
-            .chain(&view.reasons)
-            .filter(|line| seen.insert(line.as_str()))
-            .cloned()
-            .collect();
-    }
+    let open_work = if view.complete() {
+        Vec::new()
+    } else {
+        view.open_items()
+    };
     Ok(Handoff {
         review_state: review_state.into(),
         disclosed_limits: view.meta.disclosed_limits.clone(),

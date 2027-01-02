@@ -1,7 +1,7 @@
 use omgs::architecture::{
     render_architecture_html, render_architecture_markdown, validate_architecture, ArchitectureFile,
 };
-use omgs::ledger::{add_unit, coverage_lines, set_status, validate_ledger, Ledger, Unit, STATUSES};
+use omgs::ledger::{add_unit, set_status, validate_ledger, Ledger, Unit, STATUSES};
 use omgs::model::{identity, FindingsFile};
 use omgs::policy::Scope;
 use omgs::report::{render_html, render_markdown, render_sarif, ReportMeta};
@@ -1950,7 +1950,10 @@ fn write_handoff(
     let mut writes = omgs::runmeta::Transaction::default();
     writes.text(
         dir.join("HANDOFF.md"),
-        omgs::handoff::markdown_at(handoff, artifact_base),
+        omgs::handoff::markdown_at(handoff, artifact_base)
+            + &omgs::sensors::read_report(dir)?
+                .map(|s| omgs::dependencies::table(&s, false))
+                .unwrap_or_default(),
     );
     writes.text(
         dir.join("handoff.json"),
@@ -2321,7 +2324,11 @@ fn cmd_report(args: &[String]) -> Result<(), String> {
             writes.text(dir.join("findings.sarif.json"), render_sarif(&file, &meta));
             writes.text(
                 dir.join("HANDOFF.md"),
-                omgs::handoff::markdown_at(&handoff, &meta.artifact_base),
+                omgs::handoff::markdown_at(&handoff, &meta.artifact_base)
+                    + &sensors
+                        .as_ref()
+                        .map(|s| omgs::dependencies::table(s, false))
+                        .unwrap_or_default(),
             );
             writes.text(
                 dir.join("handoff.json"),
@@ -3657,8 +3664,8 @@ fn ledger_locked(sub: &str, rest: &[String], path: &str) -> Result<(), String> {
             Ok(())
         }
         "list" => {
-            for line in coverage_lines(&ledger) {
-                omgs::out::line(&line);
+            for unit in &ledger.units {
+                omgs::out::line(&unit.coverage_line());
             }
             let errors = validate_ledger(&ledger);
             for e in &errors {

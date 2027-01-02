@@ -354,3 +354,39 @@ for (const [name, fields, headline] of [
       await shot(page, 'incomplete-scan')
     }
   })
+
+test('dependency groups count every advisory and keep markup inert', async ({ page }) => {
+  await page.evaluate(() => Object.assign(report, {
+    reviewed: false,
+    dependencies: [[['lock'], ['pkg'], ['1.0.0'], ['1.2.0'], ['HIGH <img>', 'LOW <script>']]],
+    dependencyUnits: ['deferred: OSV match · demo 1.0 · <img>, note: build only'],
+    dependencyHeaders: ['File', 'Package', 'Installed', 'Fix', 'Advisories'],
+    dependencyWarning: 'A dependency match is not a confirmed vulnerability.',
+  }))
+  await load(page)
+  await expect(page.getByText('Scanner signals (not verified) · 3')).toBeVisible()
+  await expect(page.locator('.dependencies tbody tr')).toHaveCount(1)
+  await expect(page.locator('.dependencies')).toContainText('HIGH <img>')
+  await expect(page.locator('.dependencies img, .dependencies script')).toHaveCount(0)
+  await page.locator('summary').filter({ hasText: 'Dependency coverage' }).click()
+  await expect(page.getByText('deferred: OSV match · demo 1.0 · <img>, note: build only')).toBeVisible()
+  await expect(page.locator('details img')).toHaveCount(0)
+})
+
+test('partial dependency scans separate scanner details, limits and blocked decisions', async ({ page }) => {
+  const blocked = 'blocked: demo 1.0.0 · TEST-1, note: Awaiting compatibility evidence'
+  const gap = 'osv-scanner: partial dependency coverage; omitted fixture manifest'
+  await page.evaluate(({ blocked, gap }) => Object.assign(report, {
+    reviewed: false, scan: 'incomplete', tools_run: ['osv-scanner'], reasons: [blocked], gaps: [gap], disclosedLimits: ['External service omitted'],
+    dependencyUnits: [blocked, 'covered: other 1.0.0 · TEST-2'],
+    dependencies: [[['lock'], ['demo'], ['1.0.0'], ['not stated'], ['HIGH · withdrawn · TEST-1']]],
+    dependencyHeaders: ['File', 'Package', 'Installed', 'Fix', 'Advisories'],
+  }), { blocked, gap })
+  await load(page)
+  await expect(page.getByText('External service omitted')).toBeVisible()
+  await expect(page.getByText(gap, { exact: true })).toBeVisible()
+  await expect(page.getByText(blocked, { exact: true })).toHaveCount(1)
+  await expect(page.locator('.dependencies')).toContainText('HIGH · withdrawn · TEST-1')
+  await page.locator('summary').filter({ hasText: 'Dependency coverage' }).click()
+  await expect(page.getByText('covered: other 1.0.0 · TEST-2')).toBeVisible()
+})
