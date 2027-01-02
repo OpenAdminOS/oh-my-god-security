@@ -98,6 +98,7 @@ pub fn detect_stacks(rel_paths: &[String]) -> Vec<&'static str> {
             .filter(|p| exts.iter().any(|e| p.to_lowercase().ends_with(e)))
             .count()
     };
+    let package = has(&|p| p.ends_with("package.json"));
     let mut stacks = Vec::new();
     if has(&|p| p.ends_with("/route.ts") || p.ends_with("/route.tsx")) {
         stacks.push("nextjs-app-router");
@@ -111,16 +112,27 @@ pub fn detect_stacks(rel_paths: &[String]) -> Vec<&'static str> {
     if has(&|p| p.ends_with("Package.swift")) || count_ext(&[".swift"]) > 0 {
         stacks.push("swift");
     }
-    if has(&|p| p.ends_with("index.html"))
-        && count_ext(&[".js"]) > 0
-        && !has(&|p| p.ends_with("package.json"))
-    {
+    if has(&|p| p.ends_with("index.html")) && count_ext(&[".js"]) > 0 && !package {
         stacks.push("static-web");
     }
     if count_ext(&[".py"]) > 0 {
         stacks.push("python");
     }
-    if stacks.is_empty() && has(&|p| p.ends_with("package.json")) {
+    let js_source = |p: &str| {
+        let path = p.to_ascii_lowercase();
+        [
+            ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte",
+            ".astro",
+        ]
+        .iter()
+        .any(|suffix| path.ends_with(suffix))
+            && ![".d.ts", ".d.mts", ".d.cts"]
+                .iter()
+                .any(|suffix| path.ends_with(suffix))
+    };
+    // Preserve the package fallback before shell, Rust and infrastructure.
+    if package && (stacks.is_empty() || (!stacks.contains(&"nextjs-app-router") && has(&js_source)))
+    {
         stacks.push("node");
     }
     if count_ext(&[".sh", ".bash", ".zsh", ".ksh", ".fish", ".cmd", ".bat"]) > 0 {
@@ -128,6 +140,9 @@ pub fn detect_stacks(rel_paths: &[String]) -> Vec<&'static str> {
     }
     if count_ext(&[".rs"]) > 0 || has(&|p| p.ends_with("Cargo.toml")) {
         stacks.push("rust");
+    }
+    if count_ext(&[".bicep", ".tf", ".tf.json"]) > 0 {
+        stacks.push("iac");
     }
     stacks
 }
@@ -169,6 +184,11 @@ pub fn stack_attack_classes(stack: &str) -> Vec<&'static str> {
             "unbounded_import_recursion",
         ],
         "shell" => vec!["shell_injection", "path_traversal", "download_integrity"],
+        "iac" => vec![
+            "identity_binding",
+            "secret_disclosure",
+            "fail_closed_semantics",
+        ],
         "browser-extension" => vec!["identity_binding", "missing_authz", "dom_injection"],
         "python" => vec!["command_injection", "deserialization", "path_traversal"],
         _ => vec!["missing_authz", "input_validation"],

@@ -35,6 +35,13 @@
   installations and report missing runtime dependencies as coverage gaps.
 - Report OSV-Scanner exit 128 as a coverage gap when no packages were extracted.
   Treat extraction errors as failures even on exit 128.
+- Seed Node coverage alongside other stacks when a package contains JavaScript
+  or TypeScript source, including Vue, Svelte and Astro components. Next.js
+  App Router retains its own coverage. A package manifest alone still seeds
+  Node alongside shell, Rust, infrastructure or browser extensions.
+- Seed one infrastructure as code (`iac`) checklist per subproject for Bicep
+  and Terraform (`.tf`, `.tf.json`), covering identity binding, secret disclosure and
+  policy failures. Existing generic coverage is preserved.
 - Classify remediation provider errors, record refusals as unfinished work and
   retry rate limits and outages once after three seconds if time and budget allow.
 - Recognize offline databases downloaded by current and older OSV-Scanner releases.
