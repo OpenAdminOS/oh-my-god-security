@@ -43,6 +43,13 @@
   installations and report missing runtime dependencies as coverage gaps.
 - Report OSV-Scanner exit 128 as a coverage gap when no packages were extracted.
   Treat extraction errors as failures even on exit 128.
+- Seed Node coverage alongside other stacks when a package contains JavaScript
+  or TypeScript source, including Vue, Svelte and Astro components. Next.js
+  App Router retains its own coverage. A package manifest alone still seeds
+  Node alongside shell, Rust, infrastructure or browser extensions.
+- Seed one infrastructure as code (`iac`) checklist per subproject for Bicep
+  and Terraform (`.tf`, `.tf.json`), covering identity binding, secret disclosure and
+  policy failures. Existing generic coverage is preserved.
 - Classify remediation provider errors, record refusals as unfinished work and
   retry rate limits and outages once after three seconds if time and budget allow.
 - Recognize offline databases downloaded by current and older OSV-Scanner releases.
@@ -50,8 +57,11 @@
   from completed batches and disclose failed files and limits in audit and
   remediation reports. Rules joining files can miss cross-batch matches.
 - Keep scans running when temporary files disappear during scratch usage checks.
+- Prevent Windows scratch recovery from blocking metadata reads in another
+  active command.
 - Added a reminder to check for Gitleaks 8.23.0 or newer when scans fail
   or return malformed output. Removed duplicate storage migration hints.
+- Keep macOS commands starting when another launchd job disappears during recovery.
 - Fixed `scope read` to preserve line breaks and tabs while still escaping
   unsafe terminal controls.
 - Group OSV matches by file, package and installed version in reports, handoffs
@@ -60,6 +70,20 @@
   reason. Label withdrawn advisories and read package-specific severity.
 - List blocked and deferred units with their reasons in concise Markdown reports.
   Show omitted counts and point to the ledger for the complete list.
+- Preserve proof and replay verdicts when output readers close. Refuse tier 2
+  approval if the consent preview or prompt cannot be written.
+- Keep setup, tier 2, patch and draft pull request consent on the controlling
+  terminal even when standard output or error is redirected.
+  Discard queued input after each question appears and decline if the discard
+  fails. The rest of a large paste or delayed keystrokes arriving after the
+  discard can still count as an answer.
+- Report the number of redacted proof output lines on execution and replay
+  and retain the count in the output audit. Records written by this version
+  require this version or newer. Older binaries reject `output_audit.redacted_lines`.
+- Restore parseable JSON for cleanup and contract displays and mark each
+  captured line in proof, replay and live doctor diagnostics.
+- Explain when a host tool or its symlink target is outside the sandbox’s
+  readable folders in both doctor modes.
 - Fixed remediation exports without a patch to report the remediation status
   and point to the saved fix proposal.
 - Enforced target scope for `orchestrate --fix`. Repeat `--check-cmd` to verify

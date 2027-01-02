@@ -218,7 +218,81 @@ fn stack_detection_matches_field_ecosystems() {
     let statik = omgs::detect_stacks(&["index.html".into(), "script.js".into()]);
     assert!(statik.contains(&"static-web"));
     let next = omgs::detect_stacks(&["app/api/x/route.ts".into(), "package.json".into()]);
-    assert!(next.contains(&"nextjs-app-router"));
+    assert_eq!(next, ["nextjs-app-router"]);
+}
+
+#[test]
+fn mixed_projects_keep_existing_stacks() {
+    type Case<'a> = (&'a [&'a str], &'a [&'a str]);
+    let cases: &[Case] = &[
+        (&["package.json"], &["node"]),
+        (&["src/main.ts"], &[]),
+        (&["App.csproj", "wwwroot/app.js"], &["aspnet"]),
+        (&["package.json", "build.sh"], &["node", "shell"]),
+        (&["package.json", "Cargo.toml"], &["node", "rust"]),
+        (&["package.json", "main.tf"], &["node", "iac"]),
+        (&["package.json", "build.sh", "App.vue"], &["node", "shell"]),
+        (
+            &["package.json", "src/main.rs", "App.svelte"],
+            &["node", "rust"],
+        ),
+        (
+            &["package.json", "main.BICEP", "Page.astro"],
+            &["node", "iac"],
+        ),
+        (
+            &[
+                "package.json",
+                "main.py",
+                "tests/app.ts",
+                "node_modules/lib/index.js",
+                "globals.d.ts",
+            ],
+            &["python"],
+        ),
+        (&["go.mod", "main.go", "infra/main.tf"], &["iac"]),
+        (&["pom.xml", "A.java", "infra/main.bicep"], &["iac"]),
+        (&["Gemfile", "app/a.rb", "main.tf"], &["iac"]),
+        (&["infra/main.TF.JSON"], &["iac"]),
+        (
+            &["deploy.ps1", "main.bicep", "main.TF"],
+            &["powershell", "iac"],
+        ),
+    ];
+    for &(files, expected) in cases {
+        let paths = files.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        assert_eq!(omgs::detect_stacks(&paths), expected, "{files:?}");
+    }
+    for source in [
+        "app.js",
+        "src/main.ts",
+        "ui/index.tsx",
+        "lib.mjs",
+        "App.VUE",
+        "Page.SVELTE",
+        "index.ASTRO",
+        "app.JS",
+        "app.TS",
+    ] {
+        assert_eq!(
+            omgs::detect_stacks(&[
+                "package.json".into(),
+                "deploy.ps1".into(),
+                "main.py".into(),
+                source.into()
+            ]),
+            ["powershell", "python", "node"],
+            "{source}"
+        );
+    }
+    assert_eq!(
+        omgs::stack_attack_classes("iac"),
+        [
+            "identity_binding",
+            "secret_disclosure",
+            "fail_closed_semantics"
+        ]
+    );
 }
 
 #[test]

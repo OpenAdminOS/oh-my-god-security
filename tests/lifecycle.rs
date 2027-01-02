@@ -3286,42 +3286,6 @@ fn dependency_dispositions_and_disclosed_limits_are_independent() {
 }
 
 #[test]
-fn partial_osv_requires_a_unit_but_filtered_packages_are_informational() {
-    let run = finished_review();
-    let mut sensors = json!({"tools_run":["osv-scanner"],"tools_unavailable":[],"hits":[],
-        "gaps":["osv-scanner: partial dependency coverage; possible package extraction failure"]});
-    run.put("sensors.json", sensors.clone());
-    let mut ledger = omgs::ledger::Ledger::default();
-    let report = omgs::shape::sensors(&sensors.to_string()).unwrap();
-    for seeded in [false, true] {
-        if seeded {
-            omgs::sensors::seed_units(&report, &mut ledger);
-            assert_eq!(ledger.units.len(), 1);
-            assert_eq!(ledger.units[0].status, "blocked");
-        }
-        run.put("coverage-ledger.json", json!(ledger));
-        for args in [&["critic"][..], &["critic", "--require-no-limits"]] {
-            assert_eq!(cli(&run, args).status.code(), Some(1));
-        }
-    }
-    let notice = "osv-scanner: local or unscannable packages were filtered out, including possible unpinned dependencies";
-    sensors["gaps"] = json!([notice]);
-    run.put("sensors.json", sensors.clone());
-    let mut ledger = omgs::ledger::Ledger::default();
-    omgs::sensors::seed_units(
-        &omgs::shape::sensors(&sensors.to_string()).unwrap(),
-        &mut ledger,
-    );
-    assert!(ledger.units.is_empty());
-    run.put("coverage-ledger.json", json!(ledger));
-    for args in [&["critic"][..], &["critic", "--require-no-limits"]] {
-        let output = cli(&run, args);
-        assert!(output.status.success());
-        assert!(String::from_utf8_lossy(&output.stdout).contains(notice));
-    }
-}
-
-#[test]
 fn semgrep_batch_gaps_block_both_critics_and_are_published_once() {
     let run = finished_review();
     let mut gaps:Vec<String>=[
@@ -3529,5 +3493,41 @@ fn semgrep_absence_and_other_scanner_failures_only_disclose() {
                 assert_eq!(text.matches(&value).count(), 1, "{name}: {gap}");
             }
         }
+    }
+}
+
+#[test]
+fn partial_osv_requires_a_unit_but_filtered_packages_are_informational() {
+    let run = finished_review();
+    let mut sensors = json!({"tools_run":["osv-scanner"],"tools_unavailable":[],"hits":[],
+        "gaps":["osv-scanner: partial dependency coverage; possible package extraction failure"]});
+    run.put("sensors.json", sensors.clone());
+    let mut ledger = omgs::ledger::Ledger::default();
+    let report = omgs::shape::sensors(&sensors.to_string()).unwrap();
+    for seeded in [false, true] {
+        if seeded {
+            omgs::sensors::seed_units(&report, &mut ledger);
+            assert_eq!(ledger.units.len(), 1);
+            assert_eq!(ledger.units[0].status, "blocked");
+        }
+        run.put("coverage-ledger.json", json!(ledger));
+        for args in [&["critic"][..], &["critic", "--require-no-limits"]] {
+            assert_eq!(cli(&run, args).status.code(), Some(1));
+        }
+    }
+    let notice = "osv-scanner: local or unscannable packages were filtered out, including possible unpinned dependencies";
+    sensors["gaps"] = json!([notice]);
+    run.put("sensors.json", sensors.clone());
+    let mut ledger = omgs::ledger::Ledger::default();
+    omgs::sensors::seed_units(
+        &omgs::shape::sensors(&sensors.to_string()).unwrap(),
+        &mut ledger,
+    );
+    assert!(ledger.units.is_empty());
+    run.put("coverage-ledger.json", json!(ledger));
+    for args in [&["critic"][..], &["critic", "--require-no-limits"]] {
+        let output = cli(&run, args);
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains(notice));
     }
 }

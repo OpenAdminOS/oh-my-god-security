@@ -130,6 +130,86 @@ fn classifier_table_covers_every_class_and_stack_conventions() {
 }
 
 #[test]
+fn package_fallback_is_scoped_to_each_project() {
+    let dir = scratch("package-fallback");
+    for (name, marker, source, expected) in [
+        ("aspnet", "App.csproj", "main.ts", json!(["aspnet"])),
+        (
+            "extension",
+            "manifest.json",
+            "main.js",
+            json!(["browser-extension"]),
+        ),
+        (
+            "package",
+            "manifest.json",
+            "",
+            json!(["node", "browser-extension"]),
+        ),
+        (
+            "js",
+            "manifest.json",
+            "main.js",
+            json!(["node", "browser-extension"]),
+        ),
+        (
+            "vue",
+            "manifest.json",
+            "App.vue",
+            json!(["node", "browser-extension"]),
+        ),
+    ] {
+        let target = dir.join(name);
+        let nested = target.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(target.join("package.json"), "{}").unwrap();
+        std::fs::write(target.join("build.sh"), "").unwrap();
+        std::fs::write(nested.join(marker), r#"{"manifest_version":3}"#).unwrap();
+        if !source.is_empty() {
+            std::fs::write(nested.join(source), "").unwrap();
+        }
+        if matches!(name, "package" | "js" | "vue") {
+            std::fs::write(nested.join("package.json"), "{}").unwrap();
+        }
+        let meta = init(&target, &dir.join(format!("run-{name}")), &[]);
+        assert_eq!(
+            meta["subprojects"],
+            json!([
+                {"root": ".", "stacks": ["node", "shell"]},
+                {"root": "nested", "stacks": expected}
+            ]),
+            "{name}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn infrastructure_preserves_generic_ledger_units() {
+    let dir = scratch("infrastructure");
+    for (name, files) in [
+        ("infra", &[][..]),
+        ("go", &["go.mod", "main.go"][..]),
+        ("unknown", &["main.exs"][..]),
+    ] {
+        let target = dir.join(name);
+        std::fs::create_dir_all(target.join("infra")).unwrap();
+        std::fs::write(target.join("infra/main.tf"), "").unwrap();
+        for file in files {
+            std::fs::write(target.join(file), "").unwrap();
+        }
+        let run = dir.join(format!("run-{name}"));
+        let meta = init(&target, &run, &[]);
+        assert_eq!(meta["detected_stacks"], json!(["iac"]));
+        let ledger = read(&run.join("coverage-ledger.json"));
+        let units = ledger["units"].as_array().unwrap();
+        let ids: Vec<_> = units.iter().map(|u| u["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["stack:iac", "project:.:generic"], "{name}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn monorepo_stacks_are_scoped_and_exclude_docs_tests_and_vendor() {
     let dir = scratch("monorepo");
     let target = dir.join("repo");
@@ -158,13 +238,13 @@ fn monorepo_stacks_are_scoped_and_exclude_docs_tests_and_vendor() {
     let meta = init(&target, &dir.join("run"), &[]);
     let projects = meta["subprojects"].as_array().unwrap();
     assert_eq!(projects.len(), 4, "{projects:?}");
-    for (root, stack) in [
-        ("apps/web", "nextjs-app-router"),
-        ("apps/addon", "browser-extension"),
-        ("scripts", "shell"),
+    for (root, stacks) in [
+        ("apps/web", json!(["nextjs-app-router"])),
+        ("apps/addon", json!(["browser-extension"])),
+        ("scripts", json!(["node", "shell"])),
     ] {
         let p = projects.iter().find(|p| p["root"] == root).unwrap();
-        assert!(p["stacks"].as_array().unwrap().contains(&json!(stack)));
+        assert_eq!(p["stacks"], stacks);
     }
     assert!(meta["detected_stacks"]
         .as_array()

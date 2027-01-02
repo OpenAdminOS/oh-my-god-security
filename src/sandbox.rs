@@ -321,6 +321,134 @@ fn parent_dirs(p: &str) -> Vec<String> {
         .collect()
 }
 
+/// Diagnostic only. Mirror MXC v1.0.1 seatbelt/profile_builder.rs and
+/// bubblewrap/bwrap_command.rs. Never feed these guesses into sandbox policy.
+pub fn doctor_roots(os: &str, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = toolchain_roots(os, home);
+    let system: &[&str] = match os {
+        "macos" => {
+            // Include possible selections conservatively. Only MXC decides
+            // whether a selection link is trusted enough to grant access.
+            for link in [
+                "/private/var/db/xcode_select_link",
+                "/private/var/select/developer_dir",
+            ] {
+                if let Ok(dir) = std::fs::read_link(link) {
+                    if dir.is_absolute() {
+                        roots.push(developer_root(&dir).to_owned());
+                    }
+                }
+            }
+            &[
+                "/bin",
+                "/sbin",
+                "/usr/bin",
+                "/usr/sbin",
+                "/usr/lib",
+                "/usr/libexec",
+                "/usr/share",
+                "/System",
+                "/Library",
+                "/private/var/db/timezone",
+                "/private/var/db/dyld",
+                "/private/var/select",
+                "/private/etc",
+            ]
+        }
+        "linux" => &[
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib32",
+            "/lib64",
+            "/libx32",
+            "/usr/bin",
+            "/usr/sbin",
+            "/usr/lib",
+            "/usr/lib32",
+            "/usr/lib64",
+            "/usr/libexec",
+            "/usr/share",
+            "/etc",
+            "/run/systemd/resolve",
+            "/run/NetworkManager",
+            "/run/resolvconf",
+        ],
+        "windows" => {
+            roots.push(
+                std::env::var_os("SYSTEMROOT")
+                    .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from),
+            );
+            &[]
+        }
+        _ => return Vec::new(),
+    };
+    roots.extend(system.iter().map(PathBuf::from));
+    roots
+}
+
+fn developer_root(dir: &Path) -> &Path {
+    if dir.ends_with("Contents/Developer") {
+        if let Some(app) = dir.ancestors().nth(2) {
+            if app
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+            {
+                return app;
+            }
+        }
+    }
+    dir
+}
+
+#[test]
+fn doctor_recognizes_system_tool_layouts() {
+    for (os, paths) in [
+        (
+            "macos",
+            &[
+                "/Library/Frameworks/Python.framework/bin/python3",
+                "/usr/libexec/java_home",
+                "/usr/share/dotnet/dotnet",
+                "/private/etc/tool",
+            ][..],
+        ),
+        (
+            "linux",
+            &[
+                "/usr/bin/npm",
+                "/usr/share/nodejs/npm/bin/npm-cli.js",
+                "/usr/share/dotnet/dotnet",
+                "/usr/libexec/tool",
+                "/etc/tool",
+                "/lib/tool",
+                "/lib32/tool",
+                "/lib64/tool",
+                "/libx32/tool",
+                "/usr/lib32/tool",
+            ][..],
+        ),
+    ] {
+        let roots = doctor_roots(os, None);
+        for path in paths {
+            assert!(
+                roots.iter().any(|root| Path::new(path).starts_with(root)),
+                "{os}: {path}"
+            );
+        }
+    }
+    for (dir, root) in [
+        (
+            "/Applications/Xcode Beta.app/Contents/Developer",
+            "/Applications/Xcode Beta.app",
+        ),
+        ("/Tools/Contents/Developer", "/Tools/Contents/Developer"),
+        ("/Tools/Developer", "/Tools/Developer"),
+    ] {
+        assert_eq!(developer_root(Path::new(dir)), Path::new(root));
+    }
+}
+
 /// Toolchain roots made readable inside the sandbox when they exist. System
 /// directories are already readable under every MXC backend.
 pub fn toolchain_roots(os: &str, home: Option<&Path>) -> Vec<PathBuf> {

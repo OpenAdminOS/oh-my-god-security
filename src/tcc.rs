@@ -291,7 +291,7 @@ fn inspect_with_home(
     if protected(&resolved, home, grant) {
         return Err(refuse("resolved path is protected"));
     }
-    volume(&canonical).map_err(|e| refuse(&e.to_string()))
+    volume(&canonical).map_err(|e| io::Error::new(e.kind(), refuse(&e.to_string())))
 }
 fn inspect(path: &Path, grant: bool) -> io::Result<()> {
     inspect_with_home(path, grant, &system_home()?, &mut local_internal_volume)

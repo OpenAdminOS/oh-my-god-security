@@ -215,7 +215,7 @@ fn cli(id: &str) -> &'static str {
     }
     "not found"
 }
-pub fn diagnostics(as_json: bool, doctor: bool) {
+pub fn diagnostics(as_json: bool, doctor: bool) -> Result<()> {
     let mut report = json!({});
     let mut lines = vec![];
     for id in ["claude", "codex"] {
@@ -245,13 +245,12 @@ pub fn diagnostics(as_json: bool, doctor: bool) {
     }
     if doctor {
         crate::out::line(&format!("Providers (optional)  {}", lines.join(" | ")));
-        return;
+        return Ok(());
     }
     let hw = crate::hardware::detect();
     if as_json {
         report["hardware"] = hw;
-        let _ = crate::out::json(&report);
-        return;
+        return crate::out::json(&report);
     }
     for line in lines {
         crate::out::line(&line)
@@ -281,6 +280,7 @@ pub fn diagnostics(as_json: bool, doctor: bool) {
     {
         crate::out::line(&format!("Suggested command: {cmd}"))
     }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]

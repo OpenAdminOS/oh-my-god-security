@@ -102,6 +102,9 @@ pub fn temp_root() -> std::io::Result<PathBuf> {
 /// Admit the internal scratch parent without consulting OS temporary storage.
 /// Callers must reserve each child exclusively with create_private_dir_new.
 pub fn scratch_root() -> std::io::Result<PathBuf> {
+    #[cfg(test)]
+    let root = crate::scratch::test_parent();
+    #[cfg(not(test))]
     let root =
         data_dir().ok_or_else(|| std::io::Error::other("OMGS data directory unavailable"))?;
     #[cfg(target_os = "macos")]
