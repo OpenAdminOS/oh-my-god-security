@@ -1338,6 +1338,17 @@ fn cmd_prove(args: &[String]) -> Result<(), String> {
         }
     }
     omgs::out::proof_output(&record.output);
+    if let Some(count) = record
+        .output_audit
+        .as_ref()
+        .and_then(|audit| audit.redacted_lines)
+        .filter(|&n| n > 0)
+    {
+        let noun = if count == 1 { "line" } else { "lines" };
+        omgs::out::err(&format!(
+            "omgs: redacted {count} proof output {noun}. Redacted lines are not evidence."
+        ));
+    }
     omgs::out::err(&format!(
         "sandbox: MXC {} ({}), executor {} sha256 {}",
         omgs::sandbox::MXC_VERSION,
@@ -1903,49 +1914,6 @@ fn cmd_doctor_inner(args: &[String], remaining: &mut Vec<String>) -> Result<(), 
     Ok(())
 }
 
-fn approval_prompt(
-    mut output: impl std::io::Write,
-    target: &Path,
-    name: &str,
-    read: impl FnOnce() -> Result<String, String>,
-) -> Result<String, String> {
-    let preview = format!("Tier 2 builds and runs {} as a local app inside MXC, on dummy data, with external network denied.", target.display());
-    let prompt = format!("Type the folder name '{name}' to approve tier 2 for this repository:");
-    for line in [preview, prompt] {
-        writeln!(output, "{}", omgs::platform::escape_controls(&line))
-            .map_err(|e| format!("cannot write approval prompt: {e}"))?;
-    }
-    output
-        .flush()
-        .map_err(|e| format!("cannot flush approval prompt: {e}"))?;
-    read()
-}
-
-#[test]
-fn approval_never_reads_after_output_failure() {
-    struct FailAfter(usize);
-    impl std::io::Write for FailAfter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if self.0 == 0 {
-                return Err(std::io::ErrorKind::BrokenPipe.into());
-            }
-            self.0 -= bytes.iter().filter(|&&b| b == b'\n').count();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Err(std::io::ErrorKind::Other.into())
-        }
-    }
-    for lines in 0..=2 {
-        assert!(
-            approval_prompt(FailAfter(lines), Path::new("repo"), "repo", || {
-                panic!("read before displaying consent")
-            })
-            .is_err()
-        );
-    }
-}
-
 fn cmd_approve(args: &[String]) -> Result<(), String> {
     let raw = flag(args, "--target").ok_or("approve requires --target <repo>")?;
     let target = std::fs::canonicalize(&raw).map_err(|e| format!("target {raw}: {e}"))?;
@@ -1962,17 +1930,15 @@ fn cmd_approve(args: &[String]) -> Result<(), String> {
         ));
         return Err("__EXIT3__".into());
     }
-    let typed = approval_prompt(
-        std::io::stdout().lock(),
-        &target,
-        &name,
-        omgs::approval::read_from_terminal,
-    )?;
+    let preview = format!("Tier 2 builds and runs {} as a local app inside MXC, on dummy data, with external network denied.", target.display());
+    let prompt = format!("Type the folder name '{name}' to approve tier 2 for this repository:");
+    let mut terminal = omgs::approval::Terminal::open()?;
+    let typed = terminal.ask([preview.as_str(), &prompt])?;
     if typed.trim() != name {
         return Err("not approved: the typed name did not match".into());
     }
     omgs::approval::approve(&data_dir(), &target)?;
-    omgs::out::line(&format!("approved tier 2 for {}", target.display()));
+    terminal.notify_saved(&format!("approved tier 2 for {}", target.display()));
     Ok(())
 }
 
@@ -3433,14 +3399,12 @@ fn audit_init_limited(rest: &[String], inventory_limit: usize) -> Result<PathBuf
     Ok(out_abs)
 }
 
-fn setup_prompt(prompt: &str, default: &str) -> Result<String, String> {
-    use std::io::Write;
-    omgs::out::text(&format!("{prompt} [{default}]: "));
-    std::io::stdout().flush().map_err(|e| e.to_string())?;
-    let mut answer = String::new();
-    std::io::stdin()
-        .read_line(&mut answer)
-        .map_err(|e| e.to_string())?;
+fn setup_prompt(
+    terminal: &mut omgs::approval::Terminal,
+    prompt: &str,
+    default: &str,
+) -> Result<String, String> {
+    let answer = terminal.ask([format!("{prompt} [{default}]:").as_str()])?;
     Ok(if answer.trim().is_empty() {
         default.into()
     } else {
@@ -3454,11 +3418,12 @@ fn cmd_setup(args: &[String]) -> Result<(), String> {
         return Err("choose --yes or --dry-run".into());
     }
     let targets = omgs::setup::detected(&home());
-    for target in &targets {
-        omgs::out::line(&format!("skill target: {}", target.display()));
-    }
-    if targets.is_empty() {
-        omgs::out::line("no installed coding agent directories detected");
+    let mut preview: Vec<_> = targets
+        .iter()
+        .map(|target| format!("skill target: {}", target.display()))
+        .collect();
+    if preview.is_empty() {
+        preview.push("no installed coding agent directories detected".to_string());
     }
     let explicit =
         has(args, "--install-skills") || has(args, "--verify-mxc") || has(args, "--write-policy");
@@ -3474,12 +3439,27 @@ fn cmd_setup(args: &[String]) -> Result<(), String> {
         return Err("--mode must be gate or advisory".into());
     }
     if wizard {
-        install = setup_prompt("Install skill into detected agents? yes/no", "yes")? == "yes";
-        verify = setup_prompt("Verify MXC with a live deny test? yes/no", "yes")? == "yes";
-        let chosen = setup_prompt("Repository for a new default policy (blank skips)", "")?;
+        let mut terminal = omgs::approval::Terminal::open()?;
+        preview.push("Install skill into detected agents? yes/no [yes]:".into());
+        let answer = terminal.ask(preview.iter().map(String::as_str))?;
+        install = matches!(answer.trim(), "" | "yes");
+        verify = setup_prompt(
+            &mut terminal,
+            "Verify MXC with a live deny test? yes/no",
+            "yes",
+        )? == "yes";
+        let chosen = setup_prompt(
+            &mut terminal,
+            "Repository for a new default policy (blank skips)",
+            "",
+        )?;
         if !chosen.is_empty() {
             repo = Some(chosen);
-            mode = setup_prompt("Policy mode: gate/advisory", "advisory")?;
+            mode = setup_prompt(&mut terminal, "Policy mode: gate/advisory", "advisory")?;
+        }
+    } else {
+        for line in preview {
+            omgs::out::line(&line);
         }
     }
     let policy_mode = match mode.as_str() {
