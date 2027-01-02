@@ -212,6 +212,14 @@ fn osv() -> Value {
     json!({"results":[{"source":{"path":"Cargo.lock","type":"lockfile"},"packages":[{"package":{"name":"fixture","version":"1.0","ecosystem":"crates.io"},"vulnerabilities":[{"id":"OSV-fixture","details":"Fixture advisory headline\nraw-secret-must-never-be-stored"}]}]}]})
 }
 
+fn session_advice() -> &'static str {
+    if omgs::sensors::windows_background_session() {
+        "; Windows background session cannot run this scanner. Run omgs from a signed-in desktop session."
+    } else {
+        ""
+    }
+}
+
 fn ready() -> bool {
     let Ok(located) = omgs::sandbox::locate_executor() else {
         assert!(
@@ -475,7 +483,8 @@ fn gitleaks_failure_gaps_include_version_requirement() {
         f.tool("trufflehog", "invalid", exit);
         let report = read(&f.init("run").join("sensors.json"));
         let gaps = report["gaps"].as_array().unwrap();
-        let expected = format!("gitleaks: {reason}; check the installed version (OMGS requires gitleaks 8.23.0 or newer)");
+        let advice = if exit != 0 { session_advice() } else { "" };
+        let expected = format!("gitleaks: {reason}; check the installed version (OMGS requires gitleaks 8.23.0 or newer){advice}");
         assert!(gaps.contains(&json!(expected)), "{gaps:?}");
         assert!(!gaps
             .iter()
@@ -1532,7 +1541,7 @@ fn invalid_backend_selection_prevents_sensor_execution() {
 }
 
 fn bundled_tool(f: &Fixture, name: &str) -> PathBuf {
-    let dir = f.root.join("home/scanners");
+    let dir = f.root.join("home").join("scanners");
     omgs::platform::create_private_tree(&dir).unwrap();
     dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
@@ -1554,6 +1563,10 @@ fn doctor_reports_optional_tools_and_local_prerequisites_without_running_them() 
         text
     };
     let text = doctor();
+    assert_eq!(
+        text.matches("session 0").count(),
+        usize::from(omgs::sensors::windows_background_session())
+    );
     for tool in omgs::sensors::SCANNERS {
         assert!(
             text.contains(&format!("sensor {}: not installed", tool.name())),
@@ -2173,10 +2186,10 @@ fn semgrep_batch_failures_keep_neighbors() {
         .unwrap()
         .unwrap();
     assert!(
-        report
-            .gaps
-            .iter()
-            .any(|g| g == "semgrep: partial results; scan failed (exit=7)"),
+        report.gaps.contains(&format!(
+            "semgrep: partial results; scan failed (exit=7){}",
+            session_advice()
+        )),
         "{report:?}"
     );
     assert_eq!(report.hits.len(), 3, "{report:?}");

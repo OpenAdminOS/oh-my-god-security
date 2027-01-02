@@ -1205,6 +1205,31 @@ impl SemgrepResults {
     }
 }
 
+pub fn windows_background_session() -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn ProcessIdToSessionId(process: u32, session: *mut u32) -> i32;
+        }
+        static BACKGROUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *BACKGROUND.get_or_init(|| {
+            let mut session = 0;
+            // SAFETY: session is writable for the duration of this synchronous call.
+            unsafe { ProcessIdToSessionId(std::process::id(), &mut session) != 0 && session == 0 }
+        })
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+fn scanner_failure(mut reason: String, background: bool) -> String {
+    if background {
+        reason.push_str("; Windows background session cannot run this scanner. Run omgs from a signed-in desktop session.");
+    }
+    reason
+}
+
 fn scanner_has_results(
     tool: &str,
     code: i32,
@@ -1220,8 +1245,11 @@ fn scanner_has_results(
         return false;
     }
     if code != 0 && !(matches!(tool, "osv-scanner" | "semgrep" | "gitleaks") && code == 1) {
-        report.gaps.push(format!(
-            "{tool}: scan failed, timed out, or output incomplete (exit={code}){version_hint}"
+        report.gaps.push(scanner_failure(
+            format!(
+                "{tool}: scan failed, timed out, or output incomplete (exit={code}){version_hint}"
+            ),
+            windows_background_session(),
         ));
         return false;
     }
@@ -1419,7 +1447,13 @@ fn run_offline(
                 if let Err(reason) = result.and_then(|(output, code)| {
                     merged.accept(paths, oversized, &output, code, target, identities)
                 }) {
-                    merged.fail(paths, reason);
+                    // Staging and batch limits can also reach this callback without a launch.
+                    let failed =
+                        reason.starts_with("scan failed") || reason.starts_with("malformed JSON");
+                    merged.fail(
+                        paths,
+                        scanner_failure(reason, failed && windows_background_session()),
+                    );
                 }
             },
         );
@@ -1447,7 +1481,11 @@ fn run_offline(
     let (output, code, gaps) = match result {
         Ok(result) => result,
         Err(reason) => {
-            report.gaps.push(format!("{tool}: {reason}"));
+            let failed = reason.starts_with("scan failed,");
+            report.gaps.push(scanner_failure(
+                format!("{tool}: {reason}"),
+                failed && windows_background_session(),
+            ));
             return;
         }
     };
@@ -2124,6 +2162,19 @@ mod offline_tests {
         seed_units(&report, &mut ledger);
         assert_eq!(ledger.units.len(), 2);
         assert_eq!(ledger.units[1].status, "blocked");
+    }
+
+    #[test]
+    fn background_session_advice_preserves_gap_classification() {
+        for gap in [
+            "semgrep: partial results; scan failed (exit=-1073741502)",
+            "trufflehog: scan failed, timed out, or output incomplete (exit=2)",
+        ] {
+            assert_eq!(scanner_failure(gap.into(), false), gap);
+            let warned = scanner_failure(gap.into(), true);
+            assert_eq!(warned, format!("{gap}; Windows background session cannot run this scanner. Run omgs from a signed-in desktop session."));
+            assert_eq!(ledger_gap(&warned), ledger_gap(gap));
+        }
     }
 
     #[test]

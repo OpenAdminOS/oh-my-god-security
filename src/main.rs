@@ -1623,6 +1623,9 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
 }
 
 fn doctor_sensors() {
+    if omgs::sensors::windows_background_session() {
+        omgs::out::line("Warning: Some scanners cannot run in Windows background session 0. Run omgs from a signed-in desktop session. See https://github.com/microsoft/mxc/issues/1465");
+    }
     let mut on_path = Vec::new();
     for scanner in omgs::sensors::SCANNERS {
         let name = scanner.name();
@@ -1763,9 +1766,6 @@ fn cmd_doctor_inner(args: &[String], remaining: &mut Vec<String>) -> Result<(), 
             .unwrap_or(false)
     {
         omgs::out::line("hint: this kernel restricts unprivileged user namespaces (Ubuntu 24.04 and later). MXC needs them; see the README section on Linux for the AppArmor profile.");
-    }
-    if os == "windows" {
-        omgs::out::line("note: upstream MXC issue https://github.com/microsoft/mxc/issues/1465 reports STATUS_DLL_INIT_FAILED for toolchains in Windows session 0; use an existing interactive desktop session when affected.");
     }
     if !ready {
         if has(args, "--live") {
