@@ -861,6 +861,7 @@ fn warning_files(
     targets: &[std::path::PathBuf],
     incomplete: &mut BTreeSet<String>,
     exit: i32,
+    reasons: &mut BTreeSet<String>,
     dropped: &mut usize,
 ) -> Result<std::collections::BTreeSet<String>, ()> {
     let mut matched_exit = false;
@@ -882,73 +883,74 @@ fn warning_files(
     for error in array(field(v, "errors")?)? {
         let path = text(field(error, "path")?)?;
         let kind = field(error, "type")?;
-        let matching = matches!(
-            kind.as_str(),
-            Some("Timeout" | "Out of memory" | "Stack overflow" | "Internal matching error")
-        );
-        let code = match kind.as_str() {
-            _ if matching => 2,
-            Some("Other syntax error" | "AST builder error") => 2,
-            Some("Syntax error" | "Lexical error") | None => 3,
-            _ => return Err(()),
-        };
-        matched_exit |= exit == code;
-        if error["code"].as_i64() != Some(code.into())
-            || error["level"] != "warn"
-            || !crate::paths::safe_relative(Path::new(path))
-            || (matching && path.contains(char::REPLACEMENT_CHARACTER))
-            || (!error["rule_id"].is_null()
-                && (!matching
-                    || text(&error["rule_id"])?
-                        .contains(|c: char| c.is_control() || c == char::REPLACEMENT_CHARACTER)))
+        let ambiguous = path.contains(char::REPLACEMENT_CHARACTER);
+        if !crate::paths::safe_relative(Path::new(path))
+            || (!ambiguous && !targets.iter().any(|p| p.as_os_str() == path))
         {
             return Err(());
         }
+        let code = field(error, "code")?.as_i64().ok_or(())?;
+        matched_exit |= code == i64::from(exit);
         text(field(error, "message")?)?;
-        if !kind.is_string() {
+        text(field(error, "level")?)?;
+        if !error["rule_id"].is_null()
+            && text(&error["rule_id"])?
+                .contains(|c: char| c.is_control() || c == char::REPLACEMENT_CHARACTER)
+        {
+            return Err(());
+        }
+        let display = crate::paths::display(Path::new(path));
+        let name = if kind.is_string() {
+            text(kind)?
+        } else {
             let [tag, locations] = array(kind)?.as_slice() else {
                 return Err(());
             };
             let locations = array(locations)?;
-            if tag != "PartialParsing" || locations.is_empty() {
+            if locations.is_empty() || locations.iter().any(|loc| loc["path"] != path) {
                 return Err(());
             }
-            for location in locations {
-                if location["path"] != path {
-                    return Err(());
-                }
-                for pos in [&location["start"], &location["end"]] {
-                    if pos["line"].as_u64().unwrap_or(0) == 0
-                        || pos["col"].as_u64().unwrap_or(0) == 0
-                        || pos["offset"].as_u64().is_none()
-                    {
-                        return Err(());
+            if text(tag)? == "PartialParsing" {
+                for location in locations {
+                    for pos in [&location["start"], &location["end"]] {
+                        if pos["line"].as_u64().unwrap_or(0) == 0
+                            || pos["col"].as_u64().unwrap_or(0) == 0
+                            || pos["offset"].as_u64().is_none()
+                        {
+                            return Err(());
+                        }
                     }
                 }
+                "PartialParsing"
+            } else {
+                // Unrecognized structured diagnostics may affect the entire batch.
+                ""
             }
-        }
-        if matching {
-            // Compare raw names before display escaping. A control-bearing
-            // name must match exactly, even across path normalization.
-            let exact = path.contains(char::is_control);
-            if !targets.iter().any(|p| {
-                if exact {
-                    p.as_os_str() == path
+        };
+        match name {
+            "PartialParsing" if kind.is_string() => return Err(()),
+            "PartialParsing" | "Other syntax error" | "AST builder error" | "Syntax error"
+            | "Lexical error" => {
+                if ambiguous {
+                    *dropped += 1;
                 } else {
-                    p == Path::new(path)
+                    files.insert(display);
                 }
-            }) {
-                return Err(());
             }
-            incomplete.insert(crate::paths::display(Path::new(path)));
-        } else if path.contains(char::REPLACEMENT_CHARACTER) {
-            *dropped += 1;
-        } else {
-            files.insert(crate::paths::display(Path::new(path)));
+            _ if ambiguous => return Err(()),
+            "Timeout" | "Out of memory" | "Stack overflow" | "Internal matching error" => {
+                incomplete.insert(display);
+            }
+            _ => {
+                reasons.insert("tool reported diagnostics that may affect the whole batch".into());
+            }
         }
     }
     if !matched_exit {
         return Err(());
+    }
+    if !reasons.is_empty() {
+        incomplete.extend(targets.iter().map(|p| crate::paths::display(p)));
     }
     files.retain(|p| !incomplete.contains(p));
     Ok(files)
@@ -1079,16 +1081,23 @@ impl SemgrepResults {
         let mut dropped = 0;
         let mut parsed = BTreeSet::new();
         let mut incomplete = BTreeSet::new();
+        let mut reasons = BTreeSet::new();
         if matches!(code, 2 | 3) {
-            parsed = warning_files(&doc, paths, &mut incomplete, code, &mut dropped)
-                .map_err(|_| format!("scan failed (exit={code})"))?;
+            parsed = warning_files(
+                &doc,
+                paths,
+                &mut incomplete,
+                code,
+                &mut reasons,
+                &mut dropped,
+            )
+            .map_err(|_| format!("scan failed (exit={code})"))?;
         }
         if doc.get("paths").is_some_and(|paths| !paths.is_object()) {
             return Err(malformed());
         }
         // Validate the entire document before publishing any reasons or hits.
         // On successful exits the scanner can still report incomplete coverage.
-        let mut reasons = BTreeSet::new();
         let mut size_reports = BTreeSet::new();
         for key in [
             "/errors",
@@ -1232,9 +1241,9 @@ fn scanner_has_results(
     // OSV-Scanner's documented ErrNoPackagesFound has no results to parse.
     if tool == "osv-scanner" && code == 128 {
         report.tools_run.push(tool.into());
-        report.gaps.push(
-            "osv-scanner: no packages extracted; dependency files may be absent, empty, unsupported or unreadable; no dependencies checked".into(),
-        );
+        report
+            .gaps
+            .push("osv-scanner: no package sources found; no dependencies checked".into());
         return false;
     }
     if code != 0 && !(matches!(tool, "osv-scanner" | "semgrep" | "gitleaks") && code == 1) {
@@ -1840,20 +1849,6 @@ mod offline_tests {
     use super::*;
     use serde_json::json;
 
-    fn parse_warning_files(
-        output: &str,
-        exit: i32,
-        dropped: &mut usize,
-    ) -> Result<BTreeSet<String>, ()> {
-        warning_files(
-            &crate::shape::strict_json(output).map_err(|_| ())?,
-            &[],
-            &mut BTreeSet::new(),
-            exit,
-            dropped,
-        )
-    }
-
     #[test]
     fn semgrep_root_does_not_enter_occurrence_or_fingerprint() {
         let mut ids = OccurrenceCoordinator::new().unwrap();
@@ -1947,7 +1942,15 @@ mod offline_tests {
             let accepted = |error| {
                 let v = json!({"results":[],"errors":[error]});
                 let mut failed = BTreeSet::new();
-                warning_files(&v, &["a.rs".into()], &mut failed, 2, &mut 0).is_ok()
+                warning_files(
+                    &v,
+                    &["a.rs".into()],
+                    &mut failed,
+                    2,
+                    &mut BTreeSet::new(),
+                    &mut 0,
+                )
+                .is_ok()
                     && failed.contains("a.rs")
             };
             assert!(accepted(warning.clone()));
@@ -1955,14 +1958,12 @@ mod offline_tests {
             absent.as_object_mut().unwrap().remove("rule_id");
             assert!(accepted(absent));
             for (key, bad) in [
-                ("level", json!("error")),
                 ("path", json!("../a.rs")),
                 ("path", json!("unknown.rs")),
                 ("rule_id", json!(false)),
                 ("rule_id", json!(" ")),
                 ("rule_id", json!("�")),
                 ("code", json!(3)),
-                ("type", json!("Unknown")),
             ] {
                 let mut error = warning.clone();
                 error[key] = bad;
@@ -1972,35 +1973,26 @@ mod offline_tests {
     }
 
     #[test]
-    fn only_structured_target_parse_warnings_can_salvage_exit_three() {
+    fn diagnostics_require_unambiguous_batch_paths() {
         let pos = json!({"line":1, "col":1, "offset":0});
         let loc = json!({"path":"broken.swift","start":pos,"end":pos});
-        let warning = json!({"code":3,"level":"warn","message":"omitted","path":"broken.swift","type":["PartialParsing",[loc]]});
-        let mut v = json!({"results":[],"errors":[warning,warning]});
-        let count = |v: &serde_json::Value| {
-            parse_warning_files(&v.to_string(), 3, &mut 0).map(|files| files.len())
+        let warning = json!({"code":3,"level":"warn","message":"discard","path":"broken.swift","type":["PartialParsing",[loc]]});
+        let other = json!({"code":2,"level":"error","message":"discard","path":"broken.swift","type":"Timeout"});
+        let mut doc = json!({"results":[],"errors":[warning,other]});
+        let check = |doc: &serde_json::Value| {
+            let mut incomplete = BTreeSet::new();
+            let mut reasons = BTreeSet::new();
+            warning_files(
+                doc,
+                &["broken.swift".into(), "other.swift".into()],
+                &mut incomplete,
+                3,
+                &mut reasons,
+                &mut 0,
+            )
+            .map(|parsed| (parsed.len(), incomplete.len(), reasons.len()))
         };
-        v["errors"][0]["message"] = json!("�\n".repeat(100_000));
-        assert_eq!(count(&v), Ok(1));
-        v["errors"][0] = warning.clone();
-        v["errors"][0]["type"][1][0]["path"] = json!("broken�.swift");
-        assert!(count(&v).is_err());
-        v["errors"][0] = warning.clone();
-        for kind in ["Lexical error", "Syntax error"] {
-            v["errors"][1]["type"] = json!(kind);
-            v["errors"][1]["path"] = json!("other.swift");
-            assert_eq!(count(&v), Ok(2));
-        }
-        for kind in ["Other syntax error", "AST builder error"] {
-            let yaml =
-                json!({"code":2,"level":"warn","message":"omitted","path":"helm.yaml","type":kind});
-            let single = json!({"results":[],"errors":[yaml]});
-            assert!(parse_warning_files(&single.to_string(), 2, &mut 0).is_ok());
-            assert!(count(&single).is_err());
-            v["errors"][1] = yaml;
-            assert_eq!(count(&v), Ok(2));
-            assert!(parse_warning_files(&v.to_string(), 2, &mut 0).is_ok());
-        }
+        assert_eq!(check(&doc), Ok((0, 1, 0)));
         for kind in [
             "Rule parse error",
             "SemgrepWarning",
@@ -2020,49 +2012,52 @@ mod offline_tests {
             "PatternParseError",
             "IncompatibleRule",
             "DependencyResolutionError",
+            "Unknown",
         ] {
             for tag in [json!(kind), json!([kind, [loc]])] {
-                v["errors"][1]["type"] = tag;
-                assert!(
-                    parse_warning_files(&v.to_string(), 2, &mut 0).is_err(),
-                    "{kind}"
-                );
-                assert!(count(&v).is_err());
+                doc["errors"][1]["type"] = tag;
+                assert_eq!(check(&doc), Ok((0, 2, 1)));
             }
         }
-        v["errors"][1]["code"] = json!(3);
         for kind in [
-            json!("Timeout"),
-            json!("Out of memory"),
-            json!("Fatal error"),
-            json!("Pattern parse error"),
-            json!("Invalid YAML"),
-            json!("Unknown"),
+            "Lexical error",
+            "Syntax error",
+            "Other syntax error",
+            "AST builder error",
+        ] {
+            doc["errors"][1]["type"] = json!(kind);
+            assert_eq!(check(&doc), Ok((1, 0, 0)));
+        }
+        doc["errors"][1]["path"] = json!("broken�.swift");
+        assert_eq!(check(&doc), Ok((1, 0, 0)));
+        for path in [
+            json!("outside.swift"),
+            json!("../other.swift"),
+            json!(null),
+            json!("/broken�.swift"),
+            json!("../broken�.swift"),
+        ] {
+            doc["errors"][1]["path"] = path;
+            assert!(check(&doc).is_err());
+        }
+        for key in ["level", "type", "path", "code", "message"] {
+            doc["errors"][1] = other.clone();
+            doc["errors"][1].as_object_mut().unwrap().remove(key);
+            assert!(check(&doc).is_err());
+        }
+        doc["errors"][1] = other;
+        for kind in [
             json!("PartialParsing"),
             json!(["PartialParsing", []]),
             json!(["PartialParsing", [{}]]),
-            json!(["PartialParsing", [loc]]),
+            json!(["PartialParsing",[{"path":"broken.swift"}]]),
         ] {
-            v["errors"][1]["type"] = kind;
-            assert!(count(&v).is_err());
+            doc["errors"][0]["type"] = kind;
+            assert!(check(&doc).is_err());
         }
-        for (key, bad) in [
-            ("level", json!("error")),
-            ("code", json!(2)),
-            ("rule_id", json!("rule")),
-            ("path", json!("../escape")),
-            ("path", json!("broken�.swift")),
-            ("message", json!("")),
-        ] {
-            v["errors"][1] = warning.clone();
-            v["errors"][1][key] = bad;
-            assert!(count(&v).is_err());
-        }
-        for key in ["level", "type", "path", "code", "message"] {
-            v["errors"][1] = warning.clone();
-            v["errors"][1].as_object_mut().unwrap().remove(key);
-            assert!(count(&v).is_err());
-        }
+        doc["errors"][0] = warning.clone();
+        doc["errors"][0]["type"][1][0]["path"] = json!("other.swift");
+        assert!(check(&doc).is_err());
         for invalid in [
             json!({"errors":[warning]}),
             json!({"results":[]}),
@@ -2070,9 +2065,8 @@ mod offline_tests {
             json!({"results":[],"errors":[warning],"skipped_rules":[{}]}),
             json!({"results":[],"errors":[warning],"paths":{"skipped":[{}]}}),
         ] {
-            assert!(count(&invalid).is_err());
+            assert!(check(&invalid).is_err());
         }
-        assert!(parse_warning_files("{", 3, &mut 0).is_err());
     }
 
     #[test]
@@ -2162,7 +2156,7 @@ mod offline_tests {
         assert_eq!(report.tools_run, ["osv-scanner"]);
         assert_eq!(
             report.gaps,
-            ["osv-scanner: no packages extracted; dependency files may be absent, empty, unsupported or unreadable; no dependencies checked"]
+            ["osv-scanner: no package sources found; no dependencies checked"]
         );
         for (tool, code) in [
             ("osv-scanner", 2),

@@ -6,6 +6,11 @@
   its virtual environment. In session 0, `omgs doctor` and gaps consistent with
   scanner startup failures recommend running from a signed-in desktop session.
 
+- Semgrep keeps validated hits when unfamiliar diagnostics identify staged files
+  and records those files as incomplete. OSV-Scanner distinguishes missing
+  package sources from extraction failures and reports missing offline databases
+  while retaining usable results.
+
 - `omgs critic` now exits 0 when only evaluator gaps or architecture omissions remain.
   Scripts that use its exit code to decide whether to merge must add `--require-no-limits`
   to keep the previous exit status of 1 in these cases. Reports and handoff retain these

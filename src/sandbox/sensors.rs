@@ -685,6 +685,41 @@ fn run_one(
         .collect::<Vec<_>>()
         .join("\n");
     let output = translate_paths(&output, &target);
+    if osv && run.exit_code == Some(127) && !incomplete {
+        // Only classify a known diagnostic. Never copy scanner text into a gap.
+        const ECOSYSTEMS: &[&str] = &[
+            "crates.io",
+            "Go",
+            "npm",
+            "PyPI",
+            "NuGet",
+            "Maven",
+            "RubyGems",
+            "Packagist",
+            "Pub",
+            "Hex",
+            "SwiftURL",
+            "GitHub Actions",
+        ];
+        let mut missing = BTreeSet::new();
+        for name in diagnostics.lines().filter_map(|line| {
+            line.strip_prefix("could not load db for ")?.strip_suffix(
+                " ecosystem: unable to fetch OSV database: no offline version of the OSV database is available",
+            )
+        }) {
+            missing.insert(ECOSYSTEMS.iter().copied().find(|&allowed| allowed == name).unwrap_or("unknown ecosystem"));
+        }
+        if !missing.is_empty() {
+            let names = missing.into_iter().collect::<Vec<_>>().join(", ");
+            let gap = format!("partial dependency coverage; missing offline database for {names}");
+            if output.trim().is_empty() {
+                return Err(gap);
+            }
+            gaps.push(gap);
+            // Allow normal strict OSV parsing while keeping verification blocked.
+            return Ok((output, 0, ""));
+        }
+    }
     Ok((output, code, advice))
 }
 
