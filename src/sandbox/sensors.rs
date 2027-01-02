@@ -735,6 +735,9 @@ fn session_advice(
         return "";
     }
     const STATUS_DLL_INIT_FAILED: i32 = 0xC0000142_u32 as i32;
+    // Python's platform.system() can fail delay-loading ole32 in session 0.
+    // The status alone does not identify which DLL failed.
+    const DELAY_LOAD_MODULE_NOT_FOUND: i32 = 0xC06D007E_u32 as i32;
     let user32 = osv_or_trufflehog
         && code == 2
         && stderr.is_some_and(|s| {
@@ -744,11 +747,11 @@ fn session_advice(
     if code == STATUS_DLL_INIT_FAILED || user32 {
         "; Windows background session cannot run this scanner. Run omgs from a signed-in desktop session."
     } else if semgrep
-        && code == 1
+        && code == DELAY_LOAD_MODULE_NOT_FOUND
         && stdout.trim().is_empty()
         && stderr.is_some_and(|s| s.trim().is_empty())
     {
-        "; Windows background session may prevent Semgrep from running. Run omgs from a signed-in desktop session."
+        "; Semgrep could not load a required DLL. The Windows background session may be the cause. Run omgs from a signed-in desktop session."
     } else {
         ""
     }
@@ -1082,6 +1085,19 @@ fn scanner_runtime_roots(executable: &Path, semgrep: bool) -> Result<ScannerRunt
                         .into(),
                 );
             }
+            // MXC can hide siblings of a file grant even inside a granted venv.
+            // The native launcher needs both files again after discovery.
+            for path in [&python, &prefix.join("pyvenv.cfg")] {
+                roots.push(
+                    std::fs::canonicalize(path)
+                        .map_err(|_| "cannot resolve scanner runtime file")?,
+                );
+            }
+            // The core can delegate back to this optional sibling launcher.
+            let fallback = executable.with_file_name("pysemgrep.exe");
+            if let Ok(Some(_)) = platform::open_single_link(&fallback) {
+                roots.push(fallback);
+            }
             interpreter = Some(python);
         }
     }
@@ -1193,21 +1209,16 @@ fn venv_version(config: &[u8], check_info: bool) -> Result<String, String> {
 
 // A per-user CPython needs its DLL and stdlib before it can report sys.base_prefix.
 #[cfg(any(windows, test))]
-fn windows_python_bootstrap(exe: &Path, config: Option<&[u8]>) -> Option<(PathBuf, String)> {
-    let base = if let Some(config) = config {
-        let mut homes = std::str::from_utf8(config)
-            .ok()?
-            .lines()
-            .filter_map(|line| line.split_once('='))
-            .filter(|(key, _)| key.trim().eq_ignore_ascii_case("home"));
-        let home = homes.next()?.1.trim();
-        if homes.next().is_some() {
-            return None;
-        }
-        Path::new(home)
-    } else {
-        exe.parent()?
-    };
+fn windows_python_bootstrap(config: &[u8]) -> Option<(PathBuf, String)> {
+    let mut homes = std::str::from_utf8(config)
+        .ok()?
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| key.trim().eq_ignore_ascii_case("home"));
+    let base = Path::new(homes.next()?.1.trim());
+    if homes.next().is_some() {
+        return None;
+    }
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
@@ -1224,10 +1235,8 @@ fn windows_python_bootstrap(exe: &Path, config: Option<&[u8]>) -> Option<(PathBu
         return None;
     }
     let version = format!("3.{minor}");
-    if let Some(config) = config {
-        if venv_version(config, true).ok()? != version {
-            return None;
-        }
+    if venv_version(config, true).ok()? != version {
+        return None;
     }
     // Check the Win32 spelling MXC receives, including its trailing-dot normalization.
     let canonical = std::fs::canonicalize(mxc_path(base)).ok()?;
@@ -1279,7 +1288,7 @@ fn python_runtime_grants(
     #[cfg(target_os = "macos")]
     let bootstrap = python_bootstrap(&interpreter);
     #[cfg(windows)]
-    let windows_base = windows_python_bootstrap(&interpreter, _config.as_deref());
+    let windows_base = _config.as_deref().and_then(windows_python_bootstrap);
     #[cfg(windows)]
     let bootstrap = windows_base
         .as_ref()
@@ -1578,7 +1587,7 @@ mod tests {
     fn session_advice_requires_specific_failure_evidence() {
         let panic = "panic: Failed to load user32: private details";
         let go = |code, stderr| session_advice(true, true, false, code, "", Some(stderr));
-        let semgrep = |out, err| session_advice(true, false, true, 1, out, err);
+        let semgrep = |out, err| session_advice(true, false, true, -1066598274, out, err);
         let definite = go(2, panic);
         assert!(definite.contains("cannot run this scanner"));
         assert!(!definite.contains("private details"));
@@ -1586,9 +1595,13 @@ mod tests {
             session_advice(true, false, true, -1073741502, "", None),
             definite
         );
-        assert!(semgrep("", Some("")).contains("may prevent Semgrep"));
+        assert!(semgrep("", Some("")).contains("may be the cause"));
+        assert_eq!(session_advice(true, false, true, 1, "", Some("")), "");
         assert_eq!(session_advice(false, true, false, 2, "", Some(panic)), "");
-        assert_eq!(session_advice(false, false, true, 1, "", Some("")), "");
+        assert_eq!(
+            session_advice(false, false, true, -1066598274, "", Some("")),
+            ""
+        );
         assert_eq!(
             session_advice(true, false, false, -1073741502, "", Some(panic)),
             ""
@@ -1599,6 +1612,31 @@ mod tests {
         assert_eq!(semgrep("malformed", Some("")), "");
         assert_eq!(semgrep("", Some("invalid rule")), "");
         assert_eq!(semgrep("", None), "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_launcher_keeps_interpreter_and_config_for_scan() {
+        use std::fs;
+        let root = std::env::temp_dir().join(platform::random_nonce().unwrap());
+        let _cleanup = Scratch(root.clone());
+        let scripts = root.join("Scripts");
+        fs::create_dir_all(&scripts).unwrap();
+        let exe = scripts.join("semgrep.exe");
+        let python = scripts.join("python.exe");
+        let config = root.join("pyvenv.cfg");
+        for file in [&exe, &python, &config] {
+            fs::write(file, "").unwrap();
+        }
+        let exe = fs::canonicalize(exe).unwrap();
+        let fallback = exe.with_file_name("pysemgrep.exe");
+        let runtime = scanner_runtime_roots(&exe, true).unwrap();
+        assert!(!runtime.roots.contains(&fallback));
+        fs::write(&fallback, "").unwrap();
+        let runtime = scanner_runtime_roots(&exe, true).unwrap();
+        for file in [exe, python, config, fallback] {
+            assert!(runtime.roots.contains(&fs::canonicalize(file).unwrap()));
+        }
     }
 
     #[test]
@@ -1614,8 +1652,7 @@ mod tests {
         fs::create_dir_all(&encodings).unwrap();
         let exe = base.join("python.exe");
         let config = format!("home = {}\nversion = 3.14.7", mxc_path(&base));
-        let bootstrap =
-            |cfg: &str| windows_python_bootstrap(&root.join("venv"), Some(cfg.as_bytes()));
+        let bootstrap = |cfg: &str| windows_python_bootstrap(cfg.as_bytes());
         let files = [
             exe.clone(),
             base.join("python314.dll"),
@@ -1628,7 +1665,6 @@ mod tests {
         }
         let expected = Some((base.clone(), "3.14".to_owned()));
         assert_eq!(bootstrap(&config), expected);
-        assert_eq!(windows_python_bootstrap(&exe, None), expected);
         #[cfg(windows)]
         {
             for unc in [
@@ -1646,7 +1682,6 @@ mod tests {
             fs::rename(&base, &dotted).unwrap();
             assert!(dotted.join("python.exe").is_file());
             assert!(home(&dotted).is_none());
-            assert!(windows_python_bootstrap(&dotted.join("python.exe"), None).is_none());
             fs::rename(&dotted, &base).unwrap();
             let spelling = mxc_path(&base).to_ascii_lowercase().replace('\\', "/");
             assert_eq!(
@@ -1686,7 +1721,7 @@ mod tests {
         }
         let shared = root.join("shared");
         fs::rename(base, &shared).unwrap();
-        assert!(windows_python_bootstrap(&shared.join("python.exe"), None).is_none());
+        assert!(bootstrap(&format!("home = {}\nversion = 3.14", shared.display())).is_none());
     }
 
     #[test]

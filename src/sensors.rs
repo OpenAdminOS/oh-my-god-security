@@ -884,8 +884,12 @@ fn warning_files(
         let path = text(field(error, "path")?)?;
         let kind = field(error, "type")?;
         let ambiguous = path.contains(char::REPLACEMENT_CHARACTER);
+        // Semgrep can emit slash-separated paths for Windows batches. Keep
+        // the raw comparison so dot components and repeated separators still fail.
+        let native = cfg!(windows).then(|| path.replace('/', "\\"));
+        let staged = native.as_deref().unwrap_or(path);
         if !crate::paths::safe_relative(Path::new(path))
-            || (!ambiguous && !targets.iter().any(|p| p.as_os_str() == path))
+            || (!ambiguous && !targets.iter().any(|p| p.as_os_str() == staged))
         {
             return Err(());
         }

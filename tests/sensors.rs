@@ -1709,6 +1709,7 @@ fn osv_empty_and_failed_extraction_are_distinct() {
         .join(" ")
         .contains("missing offline database for SwiftURL, npm, unknown ecosystem"));
     assert!(!partial.gaps.join(" ").contains("discard-this-diagnostic"));
+    assert!(!partial.gaps.join(" ").contains("background session"));
     f.tool("osv-scanner", "", 128);
     let report = read(&f.init("no-packages").join("sensors.json"));
     assert_eq!(report["tools_run"], json!(["osv-scanner"]), "{report}");
