@@ -2056,6 +2056,38 @@ fn data_files_do_not_hide_likely_azure_documents_or_create_gaps() {
 }
 
 #[test]
+fn azure_coverage_suppresses_only_its_own_project_gaps() {
+    let dir = scratch("azure-project-gaps");
+    let target = dir.join("project");
+    for name in ["covered", "unknown"] {
+        let project = target.join(name);
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("package.json"), "{}").unwrap();
+        std::fs::write(project.join("azuredeploy.json"), "{").unwrap();
+    }
+    std::fs::write(
+        target.join("covered/other.json"),
+        include_str!("fixtures/admin/safe/host-template.json"),
+    )
+    .unwrap();
+    let run = dir.join("run");
+    init(&target, &run, &[]);
+    let ledger = read(&run.join("coverage-ledger.json"));
+    let gap = ledger["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["id"] == "inventory:azure")
+        .unwrap();
+    assert_eq!(gap["inventory_gap_count"], 1);
+    assert_eq!(
+        gap["inventory_gap_samples"],
+        json!(["unknown/azuredeploy.json"])
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn azure_document_project_matrix() {
     let dir = scratch("azure-matrix");
     let arm = include_str!("fixtures/admin/safe/host-template.json");
@@ -2073,7 +2105,96 @@ fn azure_document_project_matrix() {
     let fragment = "<fragment><!-- note --><set-header name='x'/></fragment>";
     // Each row is an independent CLI project. Only the infrastructure unit
     // and its inspection gap are compared, ignoring unrelated stacks.
+    let schema = "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#";
+    let schema_only = json!({"$schema":schema}).to_string();
+    let mention = json!({"help":schema}).to_string();
+    let nested = json!({"example":{"$schema":schema}}).to_string();
+    let params = r#"{"contentVersion":"1.0.0.0","parameters":{}}"#;
+    let host = r#"{"version":"2.0"}"#;
+    let trigger = r#"{"bindings":[{"type":"httpTrigger"}]}"#;
+    let policy = "<policies><inbound/></policies>";
     let cases = [
+        (
+            "CloudFormation main",
+            "mainTemplate.json",
+            r#"{"AWSTemplateFormatVersion":"2010-09-09","Resources":{}}"#,
+            "none",
+        ),
+        ("UI layout", "MainTemplate.xml", "<layout/>", "none"),
+        (
+            "email main",
+            "mainTemplate.json",
+            r#"{"body":"Welcome"}"#,
+            "none",
+        ),
+        ("documentation URL", "docs.json", &mention, "none"),
+        ("editor URL", ".vscode/settings.json", &mention, "none"),
+        ("nested schema", "examples.json", &nested, "none"),
+        ("unrelated named", "azuredeploy.json", "{}", "none"),
+        ("XML name", "azuredeploy.xml", "<broken", "none"),
+        ("Node test host", "test/host.json", host, "none"),
+        ("Node test policy", "test/policy.xml", policy, "none"),
+        ("Node test function", "test/function.json", trigger, "none"),
+        ("Python test host", "test/host.json", host, "none"),
+        ("Python test policy", "test/policy.xml", policy, "none"),
+        (
+            "Python test function",
+            "test/function.json",
+            trigger,
+            "none",
+        ),
+        ("mixed case stage", "Test/azuredeploy.json", arm, "iac"),
+        ("schema only", "tests/custom.jsonc", &schema_only, "iac"),
+        (
+            "test parameters without schema",
+            "app/TeStS/main.parameters.json",
+            params,
+            "none",
+        ),
+        (
+            "test trigger nested",
+            "app/__Tests__/function.json",
+            trigger,
+            "none",
+        ),
+        ("oversize before match", "azuredeploy.json", &huge, "iac"),
+        ("oversize after match", "azuredeployZ.json", &huge, "iac"),
+        (
+            "parameters without schema",
+            "main.parameters.json",
+            params,
+            "iac",
+        ),
+        (
+            "resources without schema",
+            "infra.jsonc",
+            r#"{"contentVersion":"1.0.0.0","resources":[]}"#,
+            "iac",
+        ),
+        (
+            "legacy limit",
+            "rules.xml",
+            "<fragment><azure-openai-token-limit/></fragment>",
+            "iac",
+        ),
+        (
+            "legacy metric",
+            "rules.xml",
+            "<fragment><azure-openai-emit-token-metric/></fragment>",
+            "iac",
+        ),
+        (
+            "legacy lookup",
+            "rules.xml",
+            "<fragment><azure-openai-semantic-cache-lookup/></fragment>",
+            "iac",
+        ),
+        (
+            "legacy store",
+            "rules.xml",
+            "<fragment><azure-openai-semantic-cache-store/></fragment>",
+            "iac",
+        ),
         ("CycloneDX", "bom.json", sbom.as_str(), "none"),
         ("SARIF", "scan.sarif.json", sarif.as_str(), "none"),
         ("AWS Terraform", "catalog.json", &data, "iac"),
@@ -2197,12 +2318,7 @@ fn azure_document_project_matrix() {
         ("Functions host", "host.json", r#"{"version":"2.0"}"#, "iac"),
         ("malformed ARM", "other.json", &malformed, "unparsable"),
         ("malformed named", "azuredeploy.json", "{", "unparsable"),
-        (
-            "malformed main",
-            "mainTemplate.jsonc",
-            "/* broken",
-            "unparsable",
-        ),
+        ("malformed main", "mainTemplate.jsonc", "/* broken", "none"),
         ("oversize ARM", "other.json", &huge, "file too large"),
         (
             "oversize named",
@@ -2231,6 +2347,16 @@ fn azure_document_project_matrix() {
             std::fs::write(&file, text).unwrap();
         }
         match label {
+            label if label.starts_with("Node test") => {
+                std::fs::write(target.join("package.json"), "{}").unwrap()
+            }
+            label if label.starts_with("Python test") => {
+                std::fs::write(target.join("pyproject.toml"), "[project]").unwrap()
+            }
+            "oversize before match" => std::fs::write(target.join("other.json"), arm).unwrap(),
+            "oversize after match" => {
+                std::fs::write(target.join("azuredeployA.json"), arm).unwrap()
+            }
             "AWS Terraform" => {
                 std::fs::write(target.join("main.tf"), "provider \"aws\" {}").unwrap()
             }

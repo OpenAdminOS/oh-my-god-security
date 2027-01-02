@@ -31,24 +31,21 @@ pub fn detect_with_gaps(
     let eligible: Vec<_> = paths
         .iter()
         .take(INVENTORY_LIMIT)
-        .filter(|p| {
-            safe_relative(p)
-                && scope.permits(p)
-                && match scope.classify(p) {
-                    Class::Vendored | Class::Docs | Class::Asset => false,
-                    Class::Test => {
-                        p.starts_with("test")
-                            && crate::azure::priority(p, false)
-                                == Some(crate::azure::Priority::Named)
-                    }
-                    _ => true,
-                }
+        .filter(|p| safe_relative(p) && scope.permits(p))
+        .map(|p| (p, scope.classify(p)))
+        .filter(|(p, class)| match class {
+            Class::Vendored | Class::Docs | Class::Asset => false,
+            Class::Test => crate::azure::priority(p, false).is_some(),
+            _ => true,
         })
         .collect();
     let mut roots = BTreeSet::new();
     let mut extensions = BTreeSet::new();
     let mut azure_dirs = BTreeSet::new();
-    for path in &eligible {
+    for &(path, class) in &eligible {
+        if class == Class::Test {
+            continue;
+        }
         let parent = path.parent().unwrap_or(Path::new("")).to_path_buf();
         let file = path.file_name().unwrap().to_string_lossy();
         if crate::azure::directory_marker(&file) {
@@ -89,7 +86,7 @@ pub fn detect_with_gaps(
     let mut candidates = Vec::new();
     let mut groups: BTreeMap<PathBuf, Vec<(String, Class)>> =
         roots.iter().map(|r| (r.clone(), Vec::new())).collect();
-    for path in eligible {
+    for (path, class) in eligible {
         let root = path
             .parent()
             .into_iter()
@@ -100,10 +97,10 @@ pub fn detect_with_gaps(
         if let Some(priority) = crate::azure::priority(path, neighbor) {
             candidates.push((priority, path, root));
         }
-        groups
-            .entry(root.to_path_buf())
-            .or_default()
-            .push((display(path), scope.classify(path)));
+        let group = groups.entry(root.to_path_buf()).or_default();
+        if class != Class::Test {
+            group.push((display(path), class));
+        }
     }
     // A data directory visited first must not consume the shared document budget.
     candidates.sort_unstable();
@@ -115,6 +112,7 @@ pub fn detect_with_gaps(
             (root.as_path(), stacks)
         })
         .collect();
+    let mut pending = Vec::new();
     for (priority, path, root) in candidates {
         let stacks = stacks_by_root.get_mut(root).unwrap();
         if stacks.contains(&"iac") {
@@ -123,7 +121,12 @@ pub fn detect_with_gaps(
         match budget.matches(scope, path, priority) {
             Ok(true) => stacks.push("iac"),
             Ok(false) => {}
-            Err(cause) => omitted(path, cause),
+            Err(cause) => pending.push((root, path, cause)),
+        }
+    }
+    for (root, path, cause) in pending {
+        if !stacks_by_root[root].contains(&"iac") {
+            omitted(path, cause);
         }
     }
     stacks_by_root

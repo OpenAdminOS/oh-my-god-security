@@ -44,32 +44,22 @@ pub(crate) fn priority(path: &Path, neighbor: bool) -> Option<Priority> {
         || path.parent()?.iter().any(|dir| {
             matches!(
                 dir.to_string_lossy().to_ascii_lowercase().as_str(),
-                "node_modules"
-                    | "vendor"
-                    | "third_party"
-                    | "thirdparty"
-                    | "tests"
-                    | "__tests__"
-                    | "spec"
-                    | "specs"
+                "node_modules" | "vendor" | "third_party" | "thirdparty"
             )
         })
+        || name.ends_with(".xml") && test_folder(path)
     {
         return None;
     }
-    let named = specific(&name)
-        || name.ends_with(".parameters.json")
-        || name.ends_with(".parameters.jsonc")
-        || matches!(name.as_str(), "function.json" | "host.json")
-        || name.ends_with(".xml") && name.contains("policy");
-    if !named
-        && path
-            .parent()?
-            .iter()
-            .any(|d| d.eq_ignore_ascii_case("test"))
-    {
-        return None;
-    }
+    let named = if name.ends_with(".xml") {
+        name.contains("policy")
+    } else {
+        name.starts_with("azuredeploy")
+            || name.starts_with("maintemplate")
+            || name.ends_with(".parameters.json")
+            || name.ends_with(".parameters.jsonc")
+            || matches!(name.as_str(), "function.json" | "host.json")
+    };
     Some(if named {
         Priority::Named
     } else if neighbor {
@@ -79,8 +69,18 @@ pub(crate) fn priority(path: &Path, neighbor: bool) -> Option<Priority> {
     })
 }
 
-fn specific(name: &str) -> bool {
-    name.starts_with("azuredeploy") || name.starts_with("maintemplate")
+fn test_folder(path: &Path) -> bool {
+    path.parent().is_some_and(|parent| {
+        parent.iter().any(|dir| {
+            ["test", "tests", "__tests__", "spec", "specs"]
+                .iter()
+                .any(|name| dir.eq_ignore_ascii_case(name))
+        })
+    })
+}
+
+fn deployment_name(name: &str) -> bool {
+    !name.ends_with(".xml") && name.starts_with("azuredeploy")
 }
 
 // Decode only inventory data. The provider excerpt contract still requires UTF-8.
@@ -163,8 +163,8 @@ enum Hint {
 fn hint(name: &str, text: &str, priority: Priority, partial: bool) -> Hint {
     if name.ends_with(".xml") {
         let xml = skip_xml_comments(text);
-        if specific(name) || policy_start(xml) {
-            return Hint::Azure;
+        if policy_start(xml) {
+            return Hint::Possible;
         }
         if partial
             && (xml.is_empty() || xml.starts_with("<policies") || xml.starts_with("<fragment"))
@@ -173,20 +173,29 @@ fn hint(name: &str, text: &str, priority: Priority, partial: bool) -> Hint {
         }
         return Hint::Ignore;
     }
-    if text.contains("$schema") || text.contains("\\u") {
-        let cleaned = uncomment(text.as_bytes(), true);
-        if let Some(azure) = schema_hint(&cleaned) {
-            return if azure { Hint::Azure } else { Hint::Ignore };
-        }
-    }
-    if specific(name)
-        || text.contains("schema.management.azure.com/schemas/")
-        || name == "function.json" && text.contains("Trigger") && text.contains("bindings")
-    {
+    if deployment_name(name) {
         return Hint::Azure;
+    }
+    if text.contains("$schema") || text.contains(r"\u") {
+        let cleaned = uncomment(text.as_bytes(), true);
+        match schema_hint(&cleaned) {
+            Some(true) => return Hint::Azure,
+            Some(false)
+                if !text.contains("contentVersion")
+                    && !text.contains(r"\u")
+                    && !matches!(name, "function.json" | "host.json") =>
+            {
+                return Hint::Ignore
+            }
+            _ => {}
+        }
     }
     let trimmed = text.trim_start();
     if priority != Priority::Other
+        || text.contains("contentVersion")
+        || text.contains("resources")
+        || text.contains("parameters")
+        || text.contains(r"\u")
         || text.contains("$schema")
         || partial && (trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*"))
     {
@@ -222,7 +231,7 @@ impl Budget {
             Ok((file, size, n))
         };
         let Ok((mut file, size, n)) = read() else {
-            return failed(specific(&name), "unreadable");
+            return failed(deployment_name(&name), "unreadable");
         };
         let partial = n as u64 != size;
         let head = decode(&prefix[..n], true).unwrap();
@@ -253,13 +262,13 @@ impl Budget {
         let Some(text) = decode(contents, false) else {
             return failed(strong, "unparsable");
         };
-        if document(&name, &text) {
-            return Ok(true);
+        match document(&name, &text, test_folder(path)) {
+            Ok(found) => Ok(found),
+            Err(_) => failed(
+                strong || partial && hint(&name, &text, priority, false) == Hint::Azure,
+                "unparsable",
+            ),
         }
-        failed(
-            strong || partial && hint(&name, &text, priority, false) == Hint::Azure,
-            "unparsable",
-        )
     }
 }
 
@@ -271,7 +280,13 @@ pub(crate) fn source(path: &str, text: &str) -> bool {
     }
     name.ends_with(".bicep")
         || name.ends_with(".bicepparam")
-        || document_name(name) && document(name, text.trim_start_matches('\u{feff}'))
+        || priority(Path::new(&path), false).is_some()
+            && document(
+                name,
+                text.trim_start_matches('\u{feff}'),
+                test_folder(Path::new(&path)),
+            )
+            .unwrap_or(false)
 }
 
 // Keep comments out of strings (including schema URLs and escaped quotes).
@@ -317,8 +332,8 @@ fn uncomment(bytes: &[u8], partial: bool) -> Cow<'_, [u8]> {
 
 #[derive(Deserialize)]
 struct Template {
-    #[serde(rename = "$schema")]
-    schema: String,
+    #[serde(rename = "contentVersion")]
+    _version: String,
     #[serde(default, deserialize_with = "collection")]
     resources: bool,
     #[serde(default, deserialize_with = "collection")]
@@ -359,32 +374,40 @@ struct Host {
     version: String,
 }
 
-fn document(name: &str, text: &str) -> bool {
+fn document(name: &str, text: &str, schema_only: bool) -> serde_json::Result<bool> {
     if name.ends_with(".xml") {
         let xml = skip_xml_comments(text);
-        return policy_start(xml)
+        return Ok(!schema_only
+            && policy_start(xml)
             && if xml.starts_with("<fragment") {
                 xml.contains("</fragment>")
             } else {
                 xml.contains("</policies>")
-            };
+            });
     }
     let json = uncomment(text.as_bytes(), false);
-    if name == "function.json" {
-        return serde_json::from_slice::<Function>(&json)
-            .is_ok_and(|f| f.bindings.iter().any(|b| b.kind.ends_with("Trigger")));
+    // A readable schema is enough for a hint. Require the entire document to
+    // parse before adding coverage, even when the schema is the first key.
+    let azure_schema = schema_hint(&json) == Some(true);
+    if !schema_only && !azure_schema {
+        if name == "function.json"
+            && serde_json::from_slice::<Function>(&json)
+                .is_ok_and(|f| f.bindings.iter().any(|b| b.kind.ends_with("Trigger")))
+        {
+            return Ok(true);
+        }
+        if name == "host.json"
+            && serde_json::from_slice::<Host>(&json).is_ok_and(|h| h.version == "2.0")
+        {
+            return Ok(true);
+        }
+        if let Ok(t) = serde_json::from_slice::<Template>(&json) {
+            return Ok(t.resources || t.parameters);
+        }
     }
-    if name == "host.json" {
-        return serde_json::from_slice::<Host>(&json).is_ok_and(|h| h.version == "2.0");
-    }
-    let Ok(t) = serde_json::from_slice::<Template>(&json) else {
-        return false;
-    };
-    let schema = t.schema.to_ascii_lowercase();
-    let schema = schema.trim_end_matches('#');
-    deployment_schema(schema)
-        && (t.resources && schema.ends_with("deploymenttemplate.json")
-            || t.parameters && schema.ends_with("deploymentparameters.json"))
+    // A different JSON shape is not a parse failure.
+    serde_json::from_slice::<IgnoredAny>(&json)?;
+    Ok(azure_schema)
 }
 
 fn skip_xml_comments(mut xml: &str) -> &str {
@@ -427,6 +450,10 @@ const POLICY_ELEMENTS: &[&str] = &[
     "authentication-basic",
     "authentication-certificate",
     "authentication-managed-identity",
+    "azure-openai-emit-token-metric",
+    "azure-openai-semantic-cache-lookup",
+    "azure-openai-semantic-cache-store",
+    "azure-openai-token-limit",
     "cache-lookup",
     "cache-lookup-value",
     "cache-remove-value",
