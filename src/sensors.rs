@@ -884,8 +884,12 @@ fn warning_files(
         let path = text(field(error, "path")?)?;
         let kind = field(error, "type")?;
         let ambiguous = path.contains(char::REPLACEMENT_CHARACTER);
+        // Semgrep can emit slash-separated paths for Windows batches. Keep
+        // the raw comparison so dot components and repeated separators still fail.
+        let native = cfg!(windows).then(|| path.replace('/', "\\"));
+        let staged = native.as_deref().unwrap_or(path);
         if !crate::paths::safe_relative(Path::new(path))
-            || (!ambiguous && !targets.iter().any(|p| p.as_os_str() == path))
+            || (!ambiguous && !targets.iter().any(|p| p.as_os_str() == staged))
         {
             return Err(());
         }
@@ -1214,6 +1218,24 @@ impl SemgrepResults {
     }
 }
 
+pub fn windows_background_session() -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn ProcessIdToSessionId(process: u32, session: *mut u32) -> i32;
+        }
+        static BACKGROUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *BACKGROUND.get_or_init(|| {
+            let mut session = 0;
+            // SAFETY: session is writable for the duration of this synchronous call.
+            unsafe { ProcessIdToSessionId(std::process::id(), &mut session) != 0 && session == 0 }
+        })
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 fn scanner_has_results(
     tool: &str,
     code: i32,
@@ -1425,8 +1447,10 @@ fn run_offline(
             request,
             &mut gaps,
             &mut |paths, oversized, result| {
-                if let Err(reason) = result.and_then(|(output, code)| {
-                    merged.accept(paths, oversized, &output, code, target, identities)
+                if let Err(reason) = result.and_then(|(output, code, advice)| {
+                    merged
+                        .accept(paths, oversized, &output, code, target, identities)
+                        .map_err(|reason| reason + advice)
                 }) {
                     merged.fail(paths, reason);
                 }
@@ -1453,7 +1477,7 @@ fn run_offline(
         return;
     }
     let result = crate::sandbox::run_scoped_sensor(target, request);
-    let (output, code, gaps) = match result {
+    let ((output, code, advice), gaps) = match result {
         Ok(result) => result,
         Err(reason) => {
             report.gaps.push(format!("{tool}: {reason}"));
@@ -1466,7 +1490,7 @@ fn run_offline(
     let version_hint = if tool == "gitleaks" {
         "; check the installed version (OMGS requires gitleaks 8.23.0 or newer)"
     } else {
-        ""
+        advice
     };
     let mut dropped = 0;
     if !scanner_has_results(tool, code, report, version_hint) {

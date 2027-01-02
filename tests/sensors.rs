@@ -1532,7 +1532,7 @@ fn invalid_backend_selection_prevents_sensor_execution() {
 }
 
 fn bundled_tool(f: &Fixture, name: &str) -> PathBuf {
-    let dir = f.root.join("home/scanners");
+    let dir = f.root.join("home").join("scanners");
     omgs::platform::create_private_tree(&dir).unwrap();
     dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
@@ -1554,6 +1554,10 @@ fn doctor_reports_optional_tools_and_local_prerequisites_without_running_them() 
         text
     };
     let text = doctor();
+    assert_eq!(
+        text.matches("session 0").count(),
+        usize::from(omgs::sensors::windows_background_session())
+    );
     for tool in omgs::sensors::SCANNERS {
         assert!(
             text.contains(&format!("sensor {}: not installed", tool.name())),
@@ -1705,6 +1709,7 @@ fn osv_empty_and_failed_extraction_are_distinct() {
         .join(" ")
         .contains("missing offline database for SwiftURL, npm, unknown ecosystem"));
     assert!(!partial.gaps.join(" ").contains("discard-this-diagnostic"));
+    assert!(!partial.gaps.join(" ").contains("background session"));
     f.tool("osv-scanner", "", 128);
     let report = read(&f.init("no-packages").join("sensors.json"));
     assert_eq!(report["tools_run"], json!(["osv-scanner"]), "{report}");
@@ -2235,7 +2240,10 @@ fn semgrep_slow_batch_keeps_neighbors() {
     assert_eq!(report.hits.last().unwrap().file, "1024.rs");
     assert!(report.semgrep_partial());
     assert!(
-        report.gaps.iter().any(|g| g.contains("timeout=true")),
+        report
+            .gaps
+            .iter()
+            .any(|g| g.contains("timeout=true") && !g.contains("background session")),
         "{:?}",
         report.gaps
     );

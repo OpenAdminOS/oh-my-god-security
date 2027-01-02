@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- On Windows, Semgrep can now discover a per-user CPython installation from
+  its virtual environment. In session 0, `omgs doctor` and gaps consistent with
+  scanner startup failures recommend running from a signed-in desktop session.
+
 - Semgrep keeps validated hits when unfamiliar diagnostics identify staged files
   and records those files as incomplete. OSV-Scanner distinguishes missing
   package sources from extraction failures and reports missing offline databases
