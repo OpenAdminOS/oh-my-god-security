@@ -7,6 +7,8 @@
   to keep the previous exit status of 1 in these cases. Reports and handoff retain these
   limits and optional scanner limits.
   Scanner hits and omissions with ledger units still require dispositions.
+  Both critic modes fail when an inventory omission has lost its ledger unit.
+  Restore it with `omgs ledger add --unit inventory:<reason> --ledger RUN/coverage-ledger.json --surface .`.
   Blocked units still fail with a reason alone, without requiring a reference.
   Both modes disclose unavailable scanners and failures of other scanners
   without ledger units, including package extraction failures that checked
@@ -58,13 +60,22 @@
   evaluations, including the adjudicated fields for each uphold decision.
 - Validation and the critic reject blank required finding fields. Reports and handoffs
   disclose them as review limits. Scripts should handle exit 2 instead of 1 for missing
-  or blank required fields. Findings awaiting verifier completion return exit 3. Warn when a report total
+  or blank fields required for every finding. Verdict-specific rules still return exit 1.
+  Findings awaiting verifier completion return exit 3.
+- Plain `orchestrate` lists records with blank description fields under
+  “Incomplete review · omitted findings” and omits them from remediation.
+  With a provider or `--fix`, it refuses to proceed.
+- Warn when a report total
   differs from recorded local calls, even if all charges were manual. Keep the dispatch count
   separate and clarify contract routing and ledger help.
 - Recognize offline databases downloaded by current and older OSV-Scanner releases.
 - Split large Semgrep inputs into bounded sequential batches. Preserve hits
   from completed batches and disclose failed files and limits in audit and
-  remediation reports. Rules joining files can miss cross-batch matches.
+  remediation reports. Semgrep results have an 8 MiB retention budget.
+  If a combined scanner artifact or coverage ledger exceeds 16 MiB, keep
+  other scanners’ hits and flag all Semgrep input for review. Publication
+  fails if the reduced results still exceed the limit.
+  Rules joining files can miss cross-batch matches.
 - Keep scans running when temporary files disappear during scratch usage checks.
 - Prevent Windows scratch recovery from blocking metadata reads in another
   active command.

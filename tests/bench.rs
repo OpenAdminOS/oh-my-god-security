@@ -1,3 +1,4 @@
+mod common;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -222,7 +223,7 @@ impl SavedRuns {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = omgs::platform::temp_root().unwrap().join(format!(
             "omgs-score-{}-{}",
-            std::process::id(),
+            common::suffix(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         copy_private(

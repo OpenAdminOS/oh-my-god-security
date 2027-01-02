@@ -1,3 +1,4 @@
+mod common;
 use omgs::policy::{self, Mode, Policy};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ fn scratch(name: &str) -> PathBuf {
     } else {
         omgs::platform::temp_root().unwrap()
     };
-    let path = parent.join(format!("omgs-policy-{}-{name}", std::process::id()));
+    let path = parent.join(format!("omgs-policy-{}-{name}", common::suffix()));
     let _ = std::fs::remove_dir_all(&path);
     omgs::platform::create_private_tree(&path).unwrap();
     std::fs::canonicalize(path).unwrap()

@@ -639,9 +639,10 @@ mod tests {
         assert_eq!(out.len(), MAX_NOTES + 1);
         assert_eq!(out[MAX_NOTES], "and 24 more refused entries");
         // A flooded directory keeps its limit warning after the bounded notes.
-        let base = crate::platform::temp_root()
-            .unwrap()
-            .join(format!("omgs-shots-flood-{}", std::process::id()));
+        let base = crate::platform::temp_root().unwrap().join(format!(
+            "omgs-shots-flood-{}",
+            crate::platform::fixture_suffix()
+        ));
         let _ = std::fs::remove_dir_all(&base);
         crate::platform::private_dir(&base.join(DIR)).unwrap();
         for i in 0..=MAX_ENTRIES {
@@ -700,9 +701,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_non_executable_override_is_a_blocker() {
-        let base = crate::platform::temp_root()
-            .unwrap()
-            .join(format!("omgs-shots-exec-{}", std::process::id()));
+        let base = crate::platform::temp_root().unwrap().join(format!(
+            "omgs-shots-exec-{}",
+            crate::platform::fixture_suffix()
+        ));
         crate::platform::private_dir(&base).unwrap();
         let file = base.join("chrome");
         std::fs::write(&file, "not a browser").unwrap();
@@ -761,7 +763,7 @@ mod tests {
     fn collect_keeps_valid_files_and_names_every_refusal() {
         let base = crate::platform::temp_root()
             .unwrap()
-            .join(format!("omgs-shots-{}", std::process::id()))
+            .join(format!("omgs-shots-{}", crate::platform::fixture_suffix()))
             .join("case");
         let _ = std::fs::remove_dir_all(&base);
         crate::platform::private_dir(&base).unwrap();

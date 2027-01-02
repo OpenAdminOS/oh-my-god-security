@@ -23,6 +23,8 @@ pub struct Handoff {
     /// Stopped, blocked, deferred and unexamined work of an incomplete review.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub open_work: Vec<String>,
+    #[serde(skip)]
+    closing: Vec<usize>,
 }
 #[derive(Serialize)]
 pub struct Trust {
@@ -302,7 +304,28 @@ pub fn build_view(
     } else {
         view.open_items()
     };
+    let summary = view
+        .meta
+        .critic
+        .as_ref()
+        .map(|c| format!("critic: {}", c.summary()));
+    let closing = open_work
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            (Some(line) == view.state.as_ref()
+                || Some(line) == summary.as_ref()
+                || matches!(
+                    line.as_str(),
+                    "verifier completion not recorded"
+                        | "evaluator completion not recorded"
+                        | "coverage-ledger.json missing"
+                ))
+            .then_some(i)
+        })
+        .collect();
     Ok(Handoff {
+        closing,
         review_state: review_state.into(),
         disclosed_limits: view.meta.disclosed_limits.clone(),
         budget: view.budget.clone(),
@@ -442,7 +465,15 @@ pub fn markdown_at(h: &Handoff, artifact_base: &str) -> String {
     }
     if !h.open_work.is_empty() {
         out.push_str("## Unfinished work\n\nThis review is incomplete. A short or empty record list below is not evidence that the code is safe. These items were stopped, blocked, deferred or not examined.\n\n");
-        let visible = &h.open_work[..h.open_work.len().min(OPEN_WORK_ITEMS)];
+        let visible: Vec<_> = h
+            .open_work
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !h.closing.contains(i))
+            .take(OPEN_WORK_ITEMS.saturating_sub(h.closing.len()))
+            .map(|(_, line)| line.as_str())
+            .chain(h.closing.iter().map(|&i| h.open_work[i].as_str()))
+            .collect();
         out.push_str(&markdown_data("Unfinished work", &visible.join("\n")));
         if h.open_work.len() > OPEN_WORK_ITEMS {
             out.push_str(&format!(

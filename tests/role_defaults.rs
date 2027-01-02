@@ -1,3 +1,4 @@
+mod common;
 // Valid run evidence uses the same ownership and ACL as runtime writers.
 fn write_private_fixture(
     path: impl AsRef<std::path::Path>,
@@ -10,20 +11,9 @@ use omgs::paths::{classify, classify_with_size, Class};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-fn scratch(name: &str) -> PathBuf {
-    static BASE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-    let base = BASE.get_or_init(|| {
-        let base = omgs::platform::temp_root()
-            .unwrap()
-            .join(format!("omgs-private-fixtures-{}", std::process::id()));
-        omgs::platform::create_private_tree(&base).unwrap();
-        base
-    });
-    let path = base.join(format!("omgs-roles-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&path);
-    omgs::platform::private_dir(&path).unwrap();
-    path
-}
+#[path = "common/private.rs"]
+mod private;
+use private::scratch;
 
 fn cli_home() -> std::path::PathBuf {
     struct Home(std::path::PathBuf);
@@ -34,12 +24,7 @@ fn cli_home() -> std::path::PathBuf {
     }
     thread_local! {
         static HOME: Home = {
-            let base = omgs::platform::temp_root().unwrap()
-                .join(format!("omgs-private-fixtures-{}", std::process::id()));
-            omgs::platform::create_private_tree(&base).unwrap();
-            let home = base.join(format!("home-{}", omgs::platform::random_nonce().unwrap()));
-            omgs::platform::private_dir(&home).unwrap();
-            Home(home)
+            Home(scratch("home"))
         };
     }
     HOME.with(|home| home.0.clone())

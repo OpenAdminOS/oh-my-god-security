@@ -57,7 +57,7 @@ defect, not as an attack:
   boundary, for example "another user's process is accepted as the helper's client".
 - The minimal proof plan describes a local synthetic test with dummy principals and data that fails
   while the defect exists and passes once fixed.
-- Add a short fix direction in the evidence where it is clear.
+- Add a short fix direction at the end of `proof_plan` where it is clear.
 
 Do include the minimal synthetic input and the external test draft the verifier needs, such as the
 exact string a local fixture receives, with dummy principals and data. That is the regression test.

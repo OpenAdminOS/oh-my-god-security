@@ -227,27 +227,85 @@ pub(crate) fn scan_with_inventory(
     report
 }
 
+// The per-batch allowance cannot predict the final inventory and other tools.
+// Only tests can lower the combined limit, independently of the batch limit.
+fn artifact_limit(limit: u64) -> usize {
+    #[cfg(debug_assertions)]
+    let limit = std::env::var("OMGS_TEST_SENSOR_ARTIFACT_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(limit, |n| limit.min(n));
+    limit as usize
+}
+
 impl SensorsReport {
-    /// Check the final combined projections too. Other scanners can consume
-    /// more than the space reserved for them, independently of Semgrep.
-    pub fn artifact_json(&self) -> Result<(String, String), String> {
+    fn prepare(
+        &self,
+        mut inventory: Option<&mut crate::ledger::Ledger>,
+    ) -> Result<std::borrow::Cow<'_, Self>, String> {
+        use crate::run_artifact::{LEDGER_BYTES, SENSORS_BYTES, SENSOR_HITS_BYTES};
+        let mut report = std::borrow::Cow::Borrowed(self);
+        loop {
+            let error = if projection_size(report.as_ref(), artifact_limit(SENSORS_BYTES)).is_err()
+                || projection_size(&report.hits, artifact_limit(SENSOR_HITS_BYTES)).is_err()
+            {
+                "combined scanner results exceed the sensor artifact byte limit"
+            } else if let Some(ledger) = inventory.as_deref_mut() {
+                // Seeding only appends. Roll back the entire projection before
+                // retrying so no discarded hit or exclusion group survives.
+                let original = ledger.units.len();
+                seed_units(&report, ledger);
+                if projection_size(ledger, artifact_limit(LEDGER_BYTES)).is_ok() {
+                    return Ok(report);
+                }
+                ledger.units.truncate(original);
+                "combined inventory and scanner results exceed the coverage ledger byte limit"
+            } else {
+                return Ok(report);
+            };
+            if !report.hits.iter().any(|hit| hit.tool == "semgrep") {
+                return Err(error.into());
+            }
+            let reduced = report.to_mut();
+            reduced.hits.retain(|hit| hit.tool != "semgrep");
+            reduced.gaps.push(unchecked_semgrep(RETAINED_LIMIT));
+        }
+    }
+
+    fn serialize_artifacts(&self) -> Result<(String, String), String> {
         let summary = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         let hits = serde_json::to_string_pretty(&self.hits).map_err(|e| e.to_string())?;
-        if summary.len() as u64 > crate::run_artifact::SENSORS_BYTES
-            || hits.len() as u64 > crate::run_artifact::SENSOR_HITS_BYTES
-        {
-            return Err("combined scanner results exceed the sensor artifact byte limit".into());
-        }
         Ok((summary, hits))
+    }
+
+    pub fn artifact_json(&self) -> Result<(String, String), String> {
+        self.prepare(None)?.serialize_artifacts()
+    }
+
+    pub fn audit_json(
+        &self,
+        ledger: &mut crate::ledger::Ledger,
+    ) -> Result<(String, String), String> {
+        self.prepare(Some(ledger))?.serialize_artifacts()
     }
 }
 
 /// Publish both sensor projections together and reopen any saved completion.
 /// Scanning must finish before this function acquires family/run locks.
 pub fn publish_report(dir: &Path, report: &SensorsReport) -> Result<(), String> {
+    publish_retained(dir, report).map(drop)
+}
+
+/// Return the exact scan shown in the published files, including any
+/// retention gap, so the CLI can present the same result.
+pub fn publish_retained<'a>(
+    dir: &Path,
+    report: &'a SensorsReport,
+) -> Result<std::borrow::Cow<'a, SensorsReport>, String> {
+    let report = report.prepare(None)?;
     let publish = || {
         let mut writes = crate::runmeta::Transaction::default();
-        let (summary, hits) = report.artifact_json()?;
+        let (summary, hits) = report.serialize_artifacts()?;
         writes.text(dir.join("sensor-hits.json"), hits);
         writes.text(dir.join("sensors.json"), summary);
         let mut saved = crate::runmeta::read_optional(dir)?.unwrap_or_default();
@@ -268,7 +326,7 @@ pub fn publish_report(dir: &Path, report: &SensorsReport) -> Result<(), String> 
             },
             &[],
         )?;
-        let view = crate::review::View::for_sensors_locked(dir, &saved, &progress, report)?;
+        let view = crate::review::View::for_sensors_locked(dir, &saved, &progress, &report)?;
         writes.text(
             dir.join(crate::status::FILE),
             serde_json::to_string_pretty(&view.progress).map_err(|e| e.to_string())?,
@@ -279,7 +337,8 @@ pub fn publish_report(dir: &Path, report: &SensorsReport) -> Result<(), String> 
         crate::budget::with_family_lock(dir, publish)
     } else {
         crate::runmeta::with_lock(dir, publish)
-    }
+    }?;
+    Ok(report)
 }
 
 /// Extract rule/file/line metadata from a semgrep JSON report. Split out so the
@@ -607,19 +666,22 @@ fn semgrep_config() -> Result<Option<std::path::PathBuf>, &'static str> {
 }
 
 // Diagnostic only. Only the normal registry lookup can select an executable.
-fn semgrep_path_obstructed() -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
+fn semgrep_path_obstructed() -> Option<String> {
+    let path = std::env::var_os("PATH")?;
     let extensions = crate::platform::path_extensions("semgrep");
-    std::env::split_paths(&path)
-        .filter(|dir| dir.is_absolute())
-        .any(|dir| {
-            extensions.iter().any(|ext| {
-                let result = std::fs::metadata(dir.join(format!("semgrep{ext}")));
-                !matches!(result, Err(e) if absent(&e))
-            })
-        })
+    for dir in std::env::split_paths(&path).filter(|dir| dir.is_absolute()) {
+        for ext in &extensions {
+            let candidate = dir.join(format!("semgrep{ext}"));
+            let reason = match std::fs::metadata(&candidate) {
+                Err(e) if absent(&e) => continue,
+                Err(_) => "could not inspect",
+                Ok(_) => "could not use",
+            };
+            let name = crate::platform::bounded_label(&candidate.to_string_lossy(), 512);
+            return Some(format!("{reason} Semgrep PATH entry {name}"));
+        }
+    }
+    None
 }
 
 fn osv_database() -> Option<std::path::PathBuf> {
@@ -663,11 +725,18 @@ pub(crate) const SEMGREP_MAX_TARGET_BYTES: usize = 1_000_000;
 
 const PARTIAL_OSV: &str = "osv-scanner: partial dependency coverage";
 const PARTIAL_SEMGREP: &str = "semgrep: partial results";
+const RETAINED_LIMIT: &str = "retained result limit";
 
 impl SensorsReport {
     pub fn osv_partial(&self) -> bool {
         self.gaps.iter().any(|gap| gap.starts_with(PARTIAL_OSV))
     }
+    pub(crate) fn semgrep_results_dropped(&self) -> bool {
+        self.gaps
+            .iter()
+            .any(|gap| gap.starts_with(PARTIAL_SEMGREP) && gap.contains(RETAINED_LIMIT))
+    }
+
     pub fn semgrep_partial(&self) -> bool {
         self.gaps.iter().any(|gap| gap.starts_with(PARTIAL_SEMGREP))
     }
@@ -838,8 +907,7 @@ impl std::io::Write for RemainingBytes {
 
 fn projection_size(value: &impl serde::Serialize, remaining: usize) -> Result<usize, String> {
     let mut budget = RemainingBytes(remaining);
-    serde_json::to_writer_pretty(&mut budget, value)
-        .map_err(|_| "retained result limit".to_owned())?;
+    serde_json::to_writer_pretty(&mut budget, value).map_err(|_| RETAINED_LIMIT.to_owned())?;
     Ok(remaining - budget.0)
 }
 
@@ -1043,7 +1111,7 @@ fn scanner_has_results(
 enum ScanSetup {
     Ready(Installation, Option<std::path::PathBuf>),
     Missing(&'static str),
-    Blocked(&'static str),
+    Blocked(String),
 }
 
 // Only a confirmed absence is optional for a configured Semgrep scan.
@@ -1057,18 +1125,19 @@ fn resolve_for_scan(scanner: Scanner) -> ScanSetup {
                     "local rules required; registry fetching is disabled inside MXC",
                 )
             }
-            Err(reason) => return ScanSetup::Blocked(reason),
+            Err(reason) => return ScanSetup::Blocked(reason.into()),
         }
     } else {
         None
     };
     match scanner.resolve() {
         Ok(Some(installation)) => ScanSetup::Ready(installation, rules),
-        Ok(None) if rules.is_some() && semgrep_path_obstructed() => {
-            ScanSetup::Blocked("Semgrep on PATH is inaccessible or not executable")
-        }
+        Ok(None) if rules.is_some() => semgrep_path_obstructed().map_or(
+            ScanSetup::Missing("not present on PATH"),
+            ScanSetup::Blocked,
+        ),
         Ok(None) => ScanSetup::Missing("not present on PATH"),
-        Err(reason) if rules.is_some() => ScanSetup::Blocked(reason),
+        Err(reason) if rules.is_some() => ScanSetup::Blocked(reason.into()),
         Err(reason) => ScanSetup::Missing(reason),
     }
 }
@@ -1089,7 +1158,7 @@ fn run_offline(
     let (executable, rules) = match resolve_for_scan(scanner) {
         ScanSetup::Ready(installation, rules) => (installation.path, rules),
         ScanSetup::Blocked(reason) => {
-            report.gaps.push(unchecked_semgrep(reason));
+            report.gaps.push(unchecked_semgrep(&reason));
             return;
         }
         ScanSetup::Missing(reason) => {

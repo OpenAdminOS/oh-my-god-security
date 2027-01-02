@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod common;
 use omgs::supervise::{run, Limits};
 use std::process::Command;
 
@@ -106,6 +108,19 @@ fn invalid_rlimit_fails_without_panicking() {
     assert!(result.output.contains("not a finite rlimit"));
 }
 
+// These descendants sleep for 30 seconds. Allow for process startup and
+// scheduling under load, but require cleanup within a third of their lifetime.
+#[cfg(unix)]
+const EARLY_RETURN_MS: u64 = 10_000;
+
+#[cfg(unix)]
+fn background_limits() -> Limits {
+    Limits {
+        wall_ms: 15_000,
+        ..limits()
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn timeout_kills_background_tree() {
@@ -116,17 +131,21 @@ fn timeout_kills_background_tree() {
     assert_eq!(result.exit_code, None);
     assert!(!result.success);
     assert!(result.capture_complete, "{result:?}");
-    assert!(result.duration_ms < 4000, "{result:?}");
+    assert!(result.duration_ms < EARLY_RETURN_MS, "{result:?}");
     assert_gone(output_pid(&result));
 }
 
 #[cfg(unix)]
 #[test]
 fn normal_exit_kills_background_tree_before_reaping_leader() {
-    let result = run(shell("sleep 30 & echo $!; exit 0"), &limits(), None);
+    let result = run(
+        shell("sleep 30 & echo $!; exit 0"),
+        &background_limits(),
+        None,
+    );
     assert!(result.success, "{result:?}");
     assert_eq!(result.exit_code, Some(0));
-    assert!(result.duration_ms < 4000, "{result:?}");
+    assert!(result.duration_ms < EARLY_RETURN_MS, "{result:?}");
     assert_gone(output_pid(&result));
 }
 
@@ -200,7 +219,7 @@ fn sweep_kills_detached_sandbox_process_and_spares_unrelated_process() {
         eprintln!("skipping survivor sweep: neither python3 nor perl is available");
         return;
     }
-    let path = std::env::temp_dir().join(format!("omgs-supervise-{}", std::process::id()));
+    let path = std::env::temp_dir().join(format!("omgs-supervise-{}", common::suffix()));
     std::fs::create_dir_all(&path).unwrap();
     let path = path.canonicalize().unwrap();
     let denied = path.join("denied");
@@ -263,14 +282,15 @@ fn inherited_pipe_from_detached_process_has_a_bounded_drain() {
         "-e",
         "$|=1; pipe(R,W) or die; my $pid=fork(); defined($pid) or die; if($pid==0){close R; defined(POSIX::setsid()) or die; print W 'x'; close W; sleep 30; POSIX::_exit(0);} close W; read(R,my $x,1); print \"$pid\\n\"; POSIX::_exit(0);",
     ]);
-    let result = run(detached, &limits(), None);
+    let result = run(detached, &background_limits(), None);
     let pid = output_pid(&result);
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    let killed = unsafe { libc::kill(pid, libc::SIGKILL) };
+    assert!(result.duration_ms < EARLY_RETURN_MS, "{result:?}");
+    assert_eq!(killed, 0);
     assert_gone(pid);
     assert!(!result.capture_complete, "{result:?}");
     assert!(!result.success);
     assert!(!result.timed_out);
-    assert!(result.duration_ms < 4000, "{result:?}");
 }
 
 #[cfg(target_os = "linux")]

@@ -274,7 +274,7 @@ pub fn load(job: &Job, r: &Request) -> Result<Value> {
             .collect::<Vec<_>>();
         let mut data = json!({
             "disclosedLimits":v.meta.disclosed_limits,
-            "state":v.state,"reasons":reasons,"counts":counts,"confirmed":v.confirmed,
+            "state":v.state,"stateLabel":v.state_label(),"reasons":reasons,"counts":counts,"confirmed":v.confirmed,
             "needs":v.needs_validation,"rejected":v.rejected,"reviewed":reviewed,
             "findingsError":findings_error,"scan":scan,
             "tools_run":sensors.as_ref().map(|s|s.tools_run.as_slice()).unwrap_or_default(),

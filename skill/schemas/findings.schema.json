@@ -46,7 +46,8 @@
               "high",
               "medium",
               "low",
-              "informational"
+              "informational",
+              null
             ]
           },
           "proof_tier": {
@@ -114,21 +115,21 @@
             "type": "string"
           },
           "fix_brief": {
-            "type": "string"
+            "type": ["string", "null"]
           },
           "intent_question": {
-            "type": "string"
+            "type": ["string", "null"]
           },
           "intent_id": {
-            "type": "string",
+            "type": ["string", "null"],
             "pattern": "\\S",
             "description": "Intent library question this record asks (omgs intent list)."
           },
           "family": {
-            "type": "string"
+            "type": ["string", "null"]
           },
           "prerequisites": {
-            "type": "string"
+            "type": ["string", "null"]
           },
           "hunted_by": {
             "type": "string",
@@ -152,7 +153,7 @@
             }
           },
           "proof_ref": {
-            "type": "string",
+            "type": ["string", "null"],
             "pattern": "^proofs/[1-9][0-9]*\\.json$",
             "description": "The proof record omgs prove wrote beside this findings file. Required when proof_tier is test_proven or sandbox_exploited."
           },

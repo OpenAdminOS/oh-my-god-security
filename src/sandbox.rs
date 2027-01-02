@@ -2458,8 +2458,7 @@ mod tests {
     fn restored_source_writes_and_membership_changes_refuse_staging() {
         for membership in [false, true] {
             let base = crate::platform::scratch_root().unwrap().join(format!(
-                "staging-restored-{}-{}",
-                std::process::id(),
+                "staging-restored-{}",
                 crate::platform::random_nonce().unwrap()
             ));
             crate::platform::create_private_dir_new(&base).unwrap();
@@ -2571,9 +2570,10 @@ mod tests {
     fn rust_layouts_round_trip_staging_and_proof_validation_without_host_discovery() {
         const CHILD: &str = "OMGS_TEST_RUST_LAYOUT_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let absolute = platform::temp_root()
-                .unwrap()
-                .join(format!("omgs-rust-layouts-home-{}", std::process::id()));
+            let absolute = platform::temp_root().unwrap().join(format!(
+                "omgs-rust-layouts-home-{}",
+                crate::platform::fixture_suffix()
+            ));
             let absolute_home = absolute.join("host-home");
             for (home, discovered) in [
                 (None, "0"),
@@ -2609,9 +2609,10 @@ mod tests {
             std::env::var(CHILD).unwrap() == "1",
             "{discovered:?}"
         );
-        let dir = platform::temp_root()
-            .unwrap()
-            .join(format!("omgs-rust-layouts-{}", std::process::id()));
+        let dir = platform::temp_root().unwrap().join(format!(
+            "omgs-rust-layouts-{}",
+            crate::platform::fixture_suffix()
+        ));
         platform::create_private_tree(&dir).unwrap();
         let home = discovered.clone().unwrap_or_else(|| dir.join("host-home"));
         for sub in ["bin", "registry", "git"] {
@@ -2825,9 +2826,10 @@ mod tests {
 
     #[test]
     fn harness_modes_are_fixed_or_identity_bound_on_every_platform() {
-        let base = crate::platform::temp_root()
-            .unwrap()
-            .join(format!("omgs-harness-modes-{}", std::process::id()));
+        let base = crate::platform::temp_root().unwrap().join(format!(
+            "omgs-harness-modes-{}",
+            crate::platform::fixture_suffix()
+        ));
         platform::create_private_tree(&base).unwrap();
         for directory in [false, true] {
             let run = base.join(if directory { "directory" } else { "single" });
@@ -2924,9 +2926,10 @@ mod tests {
 
     #[test]
     fn blocked_proofs_remove_their_staging_directory() {
-        let d = crate::platform::temp_root()
-            .unwrap()
-            .join(format!("omgs-blocked-{}", std::process::id()));
+        let d = crate::platform::temp_root().unwrap().join(format!(
+            "omgs-blocked-{}",
+            crate::platform::fixture_suffix()
+        ));
         let req = |command: &str| ProveRequest {
             screenshots: false,
             expect_marker: None,
@@ -3320,7 +3323,7 @@ mod tests {
     fn copies_content_and_skips_sockets_and_fifos() {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::MetadataExt;
-        let d = PathBuf::from("/tmp").join(format!("omgs-c-{}", std::process::id()));
+        let d = PathBuf::from("/tmp").join(format!("omgs-c-{}", crate::platform::fixture_suffix()));
         let _ = std::fs::remove_dir_all(&d);
         let src = d.join("target");
         let dst = d.join("copy");
@@ -3399,9 +3402,10 @@ mod tests {
     #[test]
     fn copied_absolute_reentering_and_chained_links_disclose_live_target_access() {
         use std::os::unix::fs::symlink;
-        let d = crate::platform::temp_root()
-            .unwrap()
-            .join(format!("omgs-live-links-{}", std::process::id()));
+        let d = crate::platform::temp_root().unwrap().join(format!(
+            "omgs-live-links-{}",
+            crate::platform::fixture_suffix()
+        ));
         let src = d.join("target");
         std::fs::create_dir_all(&src).unwrap();
         let src = std::fs::canonicalize(src).unwrap();
@@ -3439,9 +3443,10 @@ mod tests {
     #[test]
     fn special_file_gaps_list_twenty_paths_then_the_remaining_count() {
         use std::os::unix::ffi::OsStrExt;
-        let d = crate::platform::temp_root()
-            .unwrap()
-            .join(format!("omgs-gap-cap-{}", std::process::id()));
+        let d = crate::platform::temp_root().unwrap().join(format!(
+            "omgs-gap-cap-{}",
+            crate::platform::fixture_suffix()
+        ));
         let src = d.join("target");
         std::fs::create_dir_all(&src).unwrap();
         for n in (0..27).rev() {
@@ -3467,9 +3472,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn live_target_link_gaps_are_sorted_and_capped() {
-        let d = crate::platform::temp_root()
-            .unwrap()
-            .join(format!("omgs-live-link-cap-{}", std::process::id()));
+        let d = crate::platform::temp_root().unwrap().join(format!(
+            "omgs-live-link-cap-{}",
+            crate::platform::fixture_suffix()
+        ));
         let root = d.join("target");
         let copy = d.join("copy");
         std::fs::create_dir_all(&root).unwrap();
@@ -3564,9 +3570,10 @@ mod tests {
         if probe.needs_dacl_augmentation != Some(true) {
             return;
         }
-        let d = crate::platform::temp_root()
-            .unwrap()
-            .join(format!("omgs-refusal-no-config-{}", std::process::id()));
+        let d = crate::platform::temp_root().unwrap().join(format!(
+            "omgs-refusal-no-config-{}",
+            crate::platform::fixture_suffix()
+        ));
         let before = preflight::config_invocations();
         let request = ProveRequest {
             screenshots: false,
@@ -3594,9 +3601,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn readable_root_overlap_uses_canonical_case_insensitive_paths() {
-        let d = crate::platform::temp_root()
-            .unwrap()
-            .join(format!("OmGs-Overlap-{}", std::process::id()));
+        let d = crate::platform::temp_root().unwrap().join(format!(
+            "OmGs-Overlap-{}",
+            crate::platform::fixture_suffix()
+        ));
         let root = d.join("Toolchain");
         let run = root.join("proofs/1");
         std::fs::create_dir_all(&run).unwrap();
@@ -3609,9 +3617,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn junctions_accept_metacharacters_without_a_shell_and_staging_refuses_them() {
-        let d = crate::platform::temp_root()
-            .unwrap()
-            .join(format!("omgs-junction-{}", std::process::id()));
+        let d = crate::platform::temp_root().unwrap().join(format!(
+            "omgs-junction-{}",
+            crate::platform::fixture_suffix()
+        ));
         let _ = std::fs::remove_dir_all(&d);
         let to = d.join("cache & echo injected ^ % ! (x)");
         let link = d.join("link & echo injected ^ % ! (x)");
@@ -3637,7 +3646,7 @@ mod tests {
     fn staging_never_writes_through_a_link_in_the_target() {
         let d = crate::platform::temp_root()
             .unwrap()
-            .join(format!("omgs-stage-{}", std::process::id()));
+            .join(format!("omgs-stage-{}", crate::platform::fixture_suffix()));
         let _ = std::fs::remove_dir_all(&d);
         let (ws, outside) = (d.join("ws"), d.join("outside"));
         std::fs::create_dir_all(&ws).unwrap();

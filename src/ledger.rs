@@ -16,6 +16,15 @@ pub const STATUSES: [&str; 6] = [
 /// Statuses that close a unit without examining it, so each needs a reason.
 const NEEDS_NOTE: [&str; 3] = ["deferred", "blocked", "out_of_scope"];
 
+/// Stable prefixes persisted by audit init in run-metadata.json.
+pub mod inventory_prefix {
+    pub const SCOPE: &str = "outside target scope;";
+    pub const DEPTH: &str = "depth limit of ";
+    pub const SYMLINK: &str = "symlinks or reparse points skipped;";
+    pub const READ: &str = "directory or entry read failed;";
+    pub const LIMIT: &str = "inventory size limit of ";
+}
+
 /// `units` is required, so a misspelled key fails to parse instead of reading
 /// as an empty ledger that would pass every coverage check.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

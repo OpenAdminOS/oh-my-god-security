@@ -1,5 +1,6 @@
 //! Tiny target pairs and invariant harnesses. No fixture is executed on the
 //! host: runtime checks, compilation and both variants go through the CLI.
+mod common;
 use serde_json::json;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -57,7 +58,7 @@ fn ready(runtime: &str) -> bool {
         );
         let d = omgs::platform::temp_root()
             .unwrap()
-            .join(format!("omgs-recipe-refusal-{}", std::process::id()));
+            .join(format!("omgs-recipe-refusal-{}", common::suffix()));
         for args in [vec!["prove", "--cmd", "exit 0"], vec!["doctor", "--live"]] {
             let out = cli(&d, &args);
             assert_eq!(out.status.code(), Some(3), "{}", text(&out));
@@ -161,7 +162,7 @@ fn check(recipe: Recipe) -> bool {
     let d = omgs::platform::temp_root().unwrap().join(format!(
         "omgs-recipe-{}-{}",
         recipe.runtime,
-        std::process::id()
+        common::suffix()
     ));
     let _ = std::fs::remove_dir_all(&d);
     omgs::platform::create_private_dir(&d).unwrap();
@@ -551,7 +552,7 @@ fn windows_toolchains_launch_inside_mxc() {
     }
     let d = omgs::platform::temp_root()
         .unwrap()
-        .join(format!("omgs-windows-tools-{}", std::process::id()));
+        .join(format!("omgs-windows-tools-{}", common::suffix()));
     for (name, command, expected) in [
         ("cargo", "cargo --version", "cargo "),
         (
@@ -659,7 +660,7 @@ fn child_node_inherits_sandbox_environment() {
     }
     let d = omgs::platform::temp_root()
         .unwrap()
-        .join(format!("omgs-child-node-{}", std::process::id()));
+        .join(format!("omgs-child-node-{}", common::suffix()));
     std::fs::create_dir_all(&d).unwrap();
     let target = d.join("target");
     std::fs::create_dir_all(&target).unwrap();
@@ -700,7 +701,7 @@ fn foundation_temporary_directory_resolves_to_redirected_scratch() {
     }
     let d = omgs::platform::temp_root()
         .unwrap()
-        .join(format!("omgs-temp-recipe-{}", std::process::id()));
+        .join(format!("omgs-temp-recipe-{}", common::suffix()));
     let target = d.join("target");
     std::fs::create_dir_all(&target).unwrap();
     std::fs::write(target.join("temp.swift"), r#"

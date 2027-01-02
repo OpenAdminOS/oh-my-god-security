@@ -1866,7 +1866,10 @@ mod tests {
                 check_interrupted().unwrap_err().kind(),
                 io::ErrorKind::TimedOut
             );
-            let path = std::env::temp_dir().join(format!("omgs-deadline-{}", std::process::id()));
+            let path = std::env::temp_dir().join(format!(
+                "omgs-deadline-{}",
+                crate::platform::fixture_suffix()
+            ));
             std::fs::write(&path, b"preparation input").unwrap();
             let error = crate::sha256::digest_file(&path).unwrap_err();
             std::fs::remove_file(path).unwrap();

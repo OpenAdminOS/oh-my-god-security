@@ -2,6 +2,7 @@
 //! skips with a printed reason when no pinned executor is found; CI installs
 //! one so they run there.
 
+mod common;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -14,22 +15,9 @@ fn write_private_fixture(
     omgs::runmeta::write_atomic_bytes(path.as_ref(), bytes.as_ref())
 }
 
-fn scratch(name: &str) -> PathBuf {
-    let base = omgs::platform::temp_root()
-        .unwrap()
-        .canonicalize()
-        .unwrap_or_else(|_| omgs::platform::temp_root().unwrap());
-    static BASE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    let base = BASE.get_or_init(|| {
-        let base = base.join(format!("omgs-private-fixtures-{}", std::process::id()));
-        omgs::platform::create_private_tree(&base).unwrap();
-        base
-    });
-    let d = base.join(format!("omgs-sbx-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    omgs::platform::private_dir(&d).unwrap();
-    d
-}
+#[path = "common/private.rs"]
+mod private;
+use private::scratch;
 
 // Explicit sparse admission avoids allocating the 8 GiB regression on Windows.
 fn sparse_fixture(path: &Path, size: u64) {
@@ -2364,7 +2352,7 @@ fn socket_and_fifo_gaps_survive_validation_and_replay() {
     }
     let d = std::fs::canonicalize("/tmp")
         .unwrap()
-        .join(format!("omgs-s-{}", std::process::id()));
+        .join(format!("omgs-s-{}", common::suffix()));
     let _ = std::fs::remove_dir_all(&d);
     omgs::platform::create_private_dir(&d).unwrap();
     let target = d.join("t");
@@ -2464,7 +2452,7 @@ fn symlink_proofs_replay_when_sockets_appear_or_disappear() {
     }
     let d = std::fs::canonicalize("/tmp")
         .unwrap()
-        .join(format!("omgs-sl-{}", std::process::id()));
+        .join(format!("omgs-sl-{}", common::suffix()));
     let _ = std::fs::remove_dir_all(&d);
     omgs::platform::create_private_dir(&d).unwrap();
     let target = d.join("target");

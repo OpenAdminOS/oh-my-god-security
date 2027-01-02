@@ -234,6 +234,12 @@ impl View {
         let attempt_gaps = crate::attempts::gaps(&saved)?;
         let mut meta = ReportMeta {
             review_limits: attempt_gaps.clone(),
+            blocked_review: attempts
+                .values()
+                .any(|a| a.state == "stopped" && a.replacement.is_none())
+                || !crate::attempts::active_blockers(&saved)?.is_empty()
+                || (saved.contains_key("pilot_failure")
+                    && crate::contract::load(&saved)?.is_some()),
             execution_contract: crate::contract::describe(&saved)?,
             timeline: read(
                 crate::report::timeline_document(&progress),
@@ -491,6 +497,7 @@ impl View {
             .clone_from(&self.meta.execution_contract);
         meta.disclosed_limits
             .clone_from(&self.meta.disclosed_limits);
+        meta.blocked_review = self.meta.blocked_review;
         meta.review_limits.clone_from(&self.meta.review_limits);
         meta.timeline = self.meta.timeline.clone();
         meta.coverage.clone_from(&self.meta.coverage);
@@ -499,12 +506,9 @@ impl View {
 }
 
 pub(crate) fn completion_state(file: &FindingsFile, meta: &ReportMeta) -> Option<String> {
-    let blocked = meta
-        .review_limits
-        .iter()
-        .any(|s| s.contains("stopped") || s.starts_with("blocker "))
-        || meta.coverage.iter().any(|s| s.status == "blocked");
-    let unfinished = meta.critic.as_ref().is_none_or(|c| !c.passed())
+    let blocked = meta.blocked_review || meta.coverage.iter().any(|s| s.status == "blocked");
+    let unfinished = blocked
+        || meta.critic.as_ref().is_none_or(|c| !c.passed())
         || !meta.review_limits.is_empty()
         || meta.coverage.iter().any(|s| {
             matches!(

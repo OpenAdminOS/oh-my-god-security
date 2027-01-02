@@ -1,3 +1,4 @@
+mod common;
 use omgs::{
     classes,
     model::{Finding, Location, TraceStep},
@@ -67,7 +68,7 @@ fn all_locations_count() {
 fn magic_overrides_manifest() {
     let dir = omgs::platform::temp_root()
         .unwrap()
-        .join(format!("omgs risk {}", std::process::id()));
+        .join(format!("omgs risk {}", common::suffix()));
     fs::create_dir(&dir).unwrap();
     let f = finding("download_integrity", "Cargo.toml");
     for header in [

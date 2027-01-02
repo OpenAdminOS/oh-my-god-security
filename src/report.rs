@@ -11,6 +11,7 @@ pub struct ReportMeta {
     pub accounting: crate::accounting::Accounting,
     pub artifact_base: String,
     pub disclosed_limits: Vec<String>,
+    pub blocked_review: bool,
     pub review_limits: Vec<String>,
     pub timeline: Vec<TimelineRow>,
     pub persona: String,
@@ -307,6 +308,31 @@ fn critic_gaps(file: &FindingsFile, meta: &ReportMeta) -> Option<Vec<String>> {
         gaps.extend(review_state(file, meta));
     }
     Some(gaps)
+}
+
+const UNFINISHED_LIMIT: usize = 100;
+
+// Keep the full count in critic_text, even when the ledger already shows a gap.
+fn remaining_gaps(meta: &ReportMeta, gaps: Vec<String>, compact: bool) -> Vec<String> {
+    let shown: std::collections::BTreeSet<_> = meta
+        .coverage
+        .iter()
+        .filter(|u| matches!(u.status.as_str(), "blocked" | "deferred"))
+        .take(if compact {
+            UNFINISHED_LIMIT
+        } else {
+            usize::MAX
+        })
+        .filter(|u| u.status == "blocked")
+        .filter(|u| {
+            !compact
+                || [u.coverage_label(), u.note.clone().unwrap_or_default()]
+                    .iter()
+                    .all(|s| crate::platform::bounded_label(s, 1024) == *s)
+        })
+        .filter_map(crate::ledger::Unit::blocked_reason)
+        .collect();
+    gaps.into_iter().filter(|g| !shown.contains(g)).collect()
 }
 
 impl ReportMeta {
@@ -626,7 +652,7 @@ pub fn render_markdown(file: &FindingsFile, meta: &ReportMeta) -> String {
     }
     out.push_str("## Coverage\n\n");
     if short(meta) {
-        const LIMIT: usize = 100;
+        const LIMIT: usize = UNFINISHED_LIMIT;
         let unfinished = meta
             .coverage
             .iter()
@@ -657,7 +683,10 @@ pub fn render_markdown(file: &FindingsFile, meta: &ReportMeta) -> String {
         }
         out.push('\n');
     }
-    if let Some(gaps) = critic_gaps(file, meta).filter(|g| !g.is_empty()) {
+    if let Some(gaps) = critic_gaps(file, meta)
+        .map(|g| remaining_gaps(meta, g, short(meta)))
+        .filter(|g| !g.is_empty())
+    {
         out.push_str("### Coverage critic gaps\n\n");
         for gap in &gaps {
             out.push_str(&format!("- {}\n", markdown_inline(gap)));
@@ -1418,19 +1447,35 @@ pub fn render_html(file: &FindingsFile, meta: &ReportMeta) -> String {
         &render_cards(&rejected, "No candidates were rejected in this run.", meta),
     );
 
-    let mut coverage_body = if meta.coverage.is_empty() {
-        "<p class=\"empty\">No coverage ledger was supplied for this report.</p>".to_string()
-    } else {
-        let mut items = String::from("<ul class=\"coverage\">");
-        for unit in &meta.coverage {
-            items.push_str(&format!("<li>{}</li>", html_escape(&unit.coverage_line())));
+    let mut unfinished = String::new();
+    let mut details = String::new();
+    for unit in &meta.coverage {
+        let list = if short(meta) && matches!(unit.status.as_str(), "blocked" | "deferred") {
+            &mut unfinished
+        } else {
+            &mut details
+        };
+        list.push_str(&format!("<li>{}</li>", html_escape(&unit.coverage_line())));
+    }
+    let mut coverage_body = String::new();
+    if meta.coverage.is_empty() {
+        coverage_body
+            .push_str(r#"<p class="empty">No coverage ledger was supplied for this report.</p>"#);
+    }
+    if !unfinished.is_empty() {
+        coverage_body.push_str(&format!(
+            r#"<h3>Unfinished work</h3><ul class="coverage">{unfinished}</ul>"#
+        ));
+    }
+    if !details.is_empty() {
+        let list = format!(r#"<ul class="coverage">{details}</ul>"#);
+        if short(meta) {
+            coverage_body.push_str(&format!(
+                "<details><summary>Coverage details</summary>{list}</details>"
+            ));
+        } else {
+            coverage_body.push_str(&list);
         }
-        items.push_str("</ul>");
-        items
-    };
-    if short(meta) {
-        coverage_body =
-            format!("<details><summary>Coverage details</summary>{coverage_body}</details>");
     }
     let critic_body = match critic_gaps(file, meta) {
         None => format!("<p class=\"note\">Coverage critic: {}.</p>", html_escape(&critic_text(file, meta))),
@@ -1440,13 +1485,20 @@ pub fn render_html(file: &FindingsFile, meta: &ReportMeta) -> String {
         ),
         Some(gaps) => {
             let mut items = format!(
-                "<div class=\"callout c-missing\"><h4>Coverage critic: {}</h4><ul class=\"gaps\">",
+                r#"<div class="callout c-missing"><h4>Coverage critic: {}</h4>"#,
                 html_escape(&critic_text(file, meta))
             );
-            for gap in &gaps {
-                items.push_str(&format!("<li>{}</li>", html_escape(gap)));
+            let remaining = remaining_gaps(meta, gaps, false);
+            if remaining.is_empty() {
+                items.push_str("<p>All gaps are listed with the blocked units above.</p>");
+            } else {
+                items.push_str(r#"<ul class="gaps">"#);
+                for gap in remaining {
+                    items.push_str(&format!("<li>{}</li>", html_escape(&gap)));
+                }
+                items.push_str("</ul>");
             }
-            items.push_str("</ul></div>");
+            items.push_str("</div>");
             items
         }
     };

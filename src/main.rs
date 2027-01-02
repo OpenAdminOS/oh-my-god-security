@@ -2285,6 +2285,7 @@ fn cmd_report(args: &[String]) -> Result<(), String> {
                 sandbox: defaulted(None, "sandbox", "not recorded"),
                 execution_contract: omgs::contract::describe(&saved)?,
                 artifact_base: String::new(),
+                blocked_review: false,
                 review_limits: Vec::new(),
                 disclosed_limits: Vec::new(),
                 timeline: Vec::new(),
@@ -2661,14 +2662,13 @@ impl InventoryGaps {
     }
 
     fn description(reason: &str, gap: &InventoryGap, limit: usize) -> String {
+        use omgs::ledger::inventory_prefix::*;
         let reason = match reason {
-            "scope" => "outside target scope; content not inventoried".into(),
-            "depth" => "depth limit of 12 exceeded; subtrees not traversed".into(),
-            "symlink" => "symlinks or reparse points skipped; targets not traversed".into(),
-            "read" => "directory or entry read failed; content not inventoried".into(),
-            _ => format!(
-                "inventory size limit of {limit} files reached; remaining paths not inventoried"
-            ),
+            "scope" => format!("{SCOPE} content not inventoried"),
+            "depth" => format!("{DEPTH}12 exceeded; subtrees not traversed"),
+            "symlink" => format!("{SYMLINK} targets not traversed"),
+            "read" => format!("{READ} content not inventoried"),
+            _ => format!("{LIMIT}{limit} files reached; remaining paths not inventoried"),
         };
         format!(
             "{reason}; {} omitted entry/subtree event(s); first {} sorted samples: {}",
@@ -3388,15 +3388,8 @@ fn audit_init_limited(rest: &[String], inventory_limit: usize) -> Result<PathBuf
     .map_err(|e| e.to_string())?;
     if !has(rest, "--no-sensors") {
         let sensors = run_sensors(&scope, &out_abs)?;
-        omgs::sensors::seed_units(&sensors, &mut ledger);
-        let (summary, hits) = sensors.artifact_json()?;
+        let (summary, hits) = sensors.audit_json(&mut ledger)?;
         let coverage = serde_json::to_string_pretty(&ledger).map_err(|e| e.to_string())?;
-        if coverage.len() as u64 > omgs::run_artifact::LEDGER_BYTES {
-            return Err(
-                "combined inventory and scanner results exceed the coverage ledger byte limit"
-                    .into(),
-            );
-        }
         write_out(out_abs.join("coverage-ledger.json"), coverage).map_err(|e| e.to_string())?;
         write_out(out_abs.join("sensor-hits.json"), hits).map_err(|e| e.to_string())?;
         write_out(out_abs.join("sensors.json"), summary).map_err(|e| e.to_string())?;
@@ -3556,7 +3549,16 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     let artifacts = flag(args, "--out")
         .map(PathBuf::from)
         .unwrap_or_else(|| data_dir().join("prove-scratch"));
-    let sensors = run_sensors(&scope, &artifacts)?;
+    let scanned = run_sensors(&scope, &artifacts)?;
+    let publication = if flag(args, "--out").is_some() {
+        std::fs::create_dir_all(&artifacts)
+            .map_err(|e| e.to_string())
+            .and_then(|()| omgs::sensors::publish_retained(&artifacts, &scanned))
+    } else {
+        Ok(std::borrow::Cow::Borrowed(&scanned))
+    };
+    // Preserve scan diagnostics even when the export itself failed.
+    let sensors = publication.as_deref().unwrap_or(&scanned);
     for tool in &sensors.tools_run {
         let hits: Vec<_> = sensors.hits.iter().filter(|h| &h.tool == tool).collect();
         let vendored = hits.iter().filter(|h| h.vendored).count();
@@ -3578,11 +3580,7 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     for gap in &sensors.gaps {
         omgs::out::line(&format!("sensor gap: {gap}"));
     }
-    if let Some(out) = flag(args, "--out") {
-        let dir = PathBuf::from(out);
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        omgs::sensors::publish_report(&dir, &sensors)?;
-    }
+    publication?;
     omgs::out::line("check is deterministic and executes no target code. Run proof tests through: omgs prove --cmd <test command>");
     Ok(())
 }
@@ -3776,6 +3774,9 @@ fn cmd_critic(args: &[String]) -> Result<(), String> {
                 "disclosed limit: {}",
                 omgs::platform::escape_controls(limit)
             ));
+        }
+        for line in &report.deferred {
+            omgs::out::err(&omgs::platform::escape_controls(line));
         }
         for gap in &report.gaps {
             omgs::out::err(&format!("gap: {}", omgs::platform::escape_controls(gap)));
@@ -5436,6 +5437,51 @@ mod cli_tests {
 
 #[cfg(test)]
 mod inventory_regressions {
+    #[test]
+    fn every_saved_inventory_description_requires_its_own_unit() {
+        let dir = omgs::platform::temp_root()
+            .unwrap()
+            .join(omgs::platform::random_nonce().unwrap());
+        omgs::platform::create_private_dir(&dir).unwrap();
+        let write = |name: &str, value: serde_json::Value| {
+            omgs::runmeta::write_atomic(&dir.join(name), &value.to_string()).unwrap()
+        };
+        write("findings.json", serde_json::json!({"findings":[]}));
+        write(
+            "candidates-empty.json",
+            serde_json::json!({"candidates":[]}),
+        );
+        for reason in ["scope", "depth", "symlink", "read", "limit"] {
+            let mut gaps = super::InventoryGaps::default();
+            gaps.record(reason, &dir.join("sample"), &dir);
+            let description = super::InventoryGaps::description(reason, &gaps.0[reason], 3);
+            write(
+                omgs::runmeta::FILE,
+                serde_json::json!({"inventory_gaps":[description]}),
+            );
+            let id = format!("inventory:{reason}");
+            write("coverage-ledger.json", serde_json::json!({"units":[]}));
+            let report = omgs::critic::critique_run(&dir).unwrap();
+            assert!(
+                report
+                    .gaps
+                    .iter()
+                    .any(|g| g.contains(&format!("omgs ledger add --unit {id} "))),
+                "{report:?}"
+            );
+            write(
+                "coverage-ledger.json",
+                serde_json::json!({"units":[{"id":id,"surface":".","status":"covered","attack_classes":[],"evidence":["sample"]}]}),
+            );
+            let report = omgs::critic::critique_run(&dir).unwrap();
+            assert!(
+                !report.gaps.iter().any(|g| g.contains("inventory")),
+                "{report:?}"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn size_limit_is_persisted_as_a_coverage_gap() {
         let dir = omgs::platform::temp_root().unwrap().join(format!(
