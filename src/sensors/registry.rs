@@ -27,9 +27,11 @@ impl Scanner {
 
     pub fn missing_prerequisite(self) -> Option<&'static str> {
         match self.0 {
-            "semgrep" if super::semgrep_config().is_none() => {
-                Some("local rules in OMGS_SEMGREP_CONFIG")
-            }
+            "semgrep" => match super::semgrep_config() {
+                Ok(Some(_)) => None,
+                Ok(None) => Some("local rules in OMGS_SEMGREP_CONFIG"),
+                Err(reason) => Some(reason),
+            },
             "osv-scanner" if super::osv_database().is_none() => {
                 Some("offline OSV database (OMGS_OSV_DB or the default osv-db directory)")
             }

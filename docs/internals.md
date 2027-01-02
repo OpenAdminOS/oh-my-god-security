@@ -480,7 +480,14 @@ and staging. `run_in_scratch` allows 12 sequential scanner invocations
 `sensor_limits` and `run_one`. Preflight and Python discovery are separate
 supervised helpers. Cleanup retains its own grace and can outlast the deadline.
 The combined scanner capture budget is at most 48 MiB across 12 batches.
-Each capture is parsed and discarded before the next launch. Unix limits
+Each capture is parsed and discarded before the next launch. Before accepting
+a batch, OMGS counts its pretty-printed sensor report and seeded ledger,
+charging the larger size before deduplication. The nested hit list also bounds
+the standalone hit file. Semgrep can retain up to 8 MiB by this measure,
+reserving half of each 16 MiB artifact for inventory, other scanners,
+diagnostics and duplicate provenance. A batch that would exceed the budget
+adds a blocking retained result limit gap. Earlier batches remain available.
+Publication checks the combined artifact sizes as well. Unix limits
 are 120 CPU seconds, 16 MiB per output file and 256 open files.
 `scratch::UsageMonitor` cancels on observed writable usage above 1 GiB or
 100,000 entries per launch. Sampling can overshoot and is not a disk quota.
@@ -832,7 +839,12 @@ a failure before any batch starts, failure of a single process, malformed output
 capture overflow and incomplete cleanup. With local rules configured, a
 rejected scanner installation or unsafe private storage blocks review even
 when scanner presence cannot be established. OMGS never falls back to PATH
-after a rejected installation. Failures in scratch recovery, occurrence
+after a rejected installation. Only unset rules and confirmed missing paths
+(including dangling links and non-directory ancestors) count as absent.
+Inaccessible or invalid rules block review. A usable executable anywhere on
+the normal absolute PATH search wins. If none is found, any inaccessible
+or unusable candidate blocks review. The second lookup is diagnostic only.
+Failures in scratch recovery, occurrence
 randomness or interruption setup mark the entire input unchecked unless
 Semgrep or its rules are missing. Incomplete decoded diagnostics block
 coverage while preserving validated hits. Files over Semgrep's target limit

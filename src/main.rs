@@ -3314,21 +3314,17 @@ fn audit_init_limited(rest: &[String], inventory_limit: usize) -> Result<PathBuf
     if !has(rest, "--no-sensors") {
         let sensors = run_sensors(&scope, &out_abs)?;
         omgs::sensors::seed_units(&sensors, &mut ledger);
-        write_out(
-            out_abs.join("coverage-ledger.json"),
-            serde_json::to_string_pretty(&ledger).unwrap(),
-        )
-        .map_err(|e| e.to_string())?;
-        write_out(
-            out_abs.join("sensor-hits.json"),
-            serde_json::to_string_pretty(&sensors.hits).unwrap(),
-        )
-        .map_err(|e| e.to_string())?;
-        write_out(
-            out_abs.join("sensors.json"),
-            serde_json::to_string_pretty(&sensors).unwrap_or_default(),
-        )
-        .map_err(|e| e.to_string())?;
+        let (summary, hits) = sensors.artifact_json()?;
+        let coverage = serde_json::to_string_pretty(&ledger).map_err(|e| e.to_string())?;
+        if coverage.len() as u64 > omgs::run_artifact::LEDGER_BYTES {
+            return Err(
+                "combined inventory and scanner results exceed the coverage ledger byte limit"
+                    .into(),
+            );
+        }
+        write_out(out_abs.join("coverage-ledger.json"), coverage).map_err(|e| e.to_string())?;
+        write_out(out_abs.join("sensor-hits.json"), hits).map_err(|e| e.to_string())?;
+        write_out(out_abs.join("sensors.json"), summary).map_err(|e| e.to_string())?;
     }
     // Bring the reviewer's recorded intent answers for this exact target into
     // the run, so earlier answers resolve matching questions in the report.

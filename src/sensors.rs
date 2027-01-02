@@ -227,19 +227,29 @@ pub(crate) fn scan_with_inventory(
     report
 }
 
+impl SensorsReport {
+    /// Check the final combined projections too. Other scanners can consume
+    /// more than the space reserved for them, independently of Semgrep.
+    pub fn artifact_json(&self) -> Result<(String, String), String> {
+        let summary = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let hits = serde_json::to_string_pretty(&self.hits).map_err(|e| e.to_string())?;
+        if summary.len() as u64 > crate::run_artifact::SENSORS_BYTES
+            || hits.len() as u64 > crate::run_artifact::SENSOR_HITS_BYTES
+        {
+            return Err("combined scanner results exceed the sensor artifact byte limit".into());
+        }
+        Ok((summary, hits))
+    }
+}
+
 /// Publish both sensor projections together and reopen any saved completion.
 /// Scanning must finish before this function acquires family/run locks.
 pub fn publish_report(dir: &Path, report: &SensorsReport) -> Result<(), String> {
     let publish = || {
         let mut writes = crate::runmeta::Transaction::default();
-        writes.text(
-            dir.join("sensor-hits.json"),
-            serde_json::to_string_pretty(&report.hits).map_err(|e| e.to_string())?,
-        );
-        writes.text(
-            dir.join("sensors.json"),
-            serde_json::to_string_pretty(report).map_err(|e| e.to_string())?,
-        );
+        let (summary, hits) = report.artifact_json()?;
+        writes.text(dir.join("sensor-hits.json"), hits);
+        writes.text(dir.join("sensors.json"), summary);
         let mut saved = crate::runmeta::read_optional(dir)?.unwrap_or_default();
         saved.insert("run_status".into(), serde_json::json!("in_progress"));
         if crate::runmeta::read_optional(dir)?.is_some() {
@@ -569,9 +579,47 @@ fn parse_osv(
     Ok(hits)
 }
 
-fn semgrep_config() -> Option<std::path::PathBuf> {
-    let path = std::fs::canonicalize(std::env::var_os("OMGS_SEMGREP_CONFIG")?).ok()?;
-    (path.is_file() || path.is_dir()).then_some(path)
+fn absent(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+fn semgrep_config() -> Result<Option<std::path::PathBuf>, &'static str> {
+    let Some(config) = std::env::var_os("OMGS_SEMGREP_CONFIG") else {
+        return Ok(None);
+    };
+    let resolved = std::fs::canonicalize(config).and_then(|path| {
+        let meta = path.metadata()?;
+        if meta.is_dir() {
+            std::fs::read_dir(&path)?;
+        } else if !meta.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        Ok(path)
+    });
+    match resolved {
+        Ok(path) => Ok(Some(path)),
+        Err(e) if absent(&e) => Ok(None),
+        Err(_) => Err("configured Semgrep rules are inaccessible or not a file or directory"),
+    }
+}
+
+// Diagnostic only. Only the normal registry lookup can select an executable.
+fn semgrep_path_obstructed() -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    let extensions = crate::platform::path_extensions("semgrep");
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .any(|dir| {
+            extensions.iter().any(|ext| {
+                let result = std::fs::metadata(dir.join(format!("semgrep{ext}")));
+                !matches!(result, Err(e) if absent(&e))
+            })
+        })
 }
 
 fn osv_database() -> Option<std::path::PathBuf> {
@@ -756,8 +804,72 @@ fn coverage_gap(files: &BTreeSet<String>, action: &str) -> String {
     gap
 }
 
+// Reserve half of each artifact for inventory, other scanners, gap metadata
+// and duplicate provenance. Tests may lower the budget, never increase it.
+fn retained_limit() -> usize {
+    use crate::run_artifact::{LEDGER_BYTES, SENSORS_BYTES, SENSOR_HITS_BYTES};
+    let limit = LEDGER_BYTES.min(SENSORS_BYTES).min(SENSOR_HITS_BYTES) as usize / 2;
+    #[cfg(debug_assertions)]
+    if let Some(bytes) = std::env::var("OMGS_TEST_SEMGREP_RETAINED_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return limit.min(bytes);
+    }
+    limit
+}
+
+// Count the actual pretty-printed bytes without allocating a second copy
+// of a potentially oversized scanner response.
+struct RemainingBytes(usize);
+
+impl std::io::Write for RemainingBytes {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(buf.len())
+            .ok_or(std::io::ErrorKind::WriteZero)?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn projection_size(value: &impl serde::Serialize, remaining: usize) -> Result<usize, String> {
+    let mut budget = RemainingBytes(remaining);
+    serde_json::to_writer_pretty(&mut budget, value)
+        .map_err(|_| "retained result limit".to_owned())?;
+    Ok(remaining - budget.0)
+}
+
+// Measure each batch before committing it. The nested hit array also bounds
+// the standalone hit file (less indentation). Charge the larger projection
+// before deduplication so each running total is conservative.
+fn retained_batch(
+    hits: Vec<SensorHit>,
+    remaining: usize,
+) -> Result<(Vec<SensorHit>, usize), String> {
+    if hits.is_empty() {
+        return Ok((hits, 0));
+    }
+    let batch = SensorsReport {
+        osv_extracted: Default::default(),
+        tools_run: vec![],
+        tools_unavailable: vec![],
+        hits,
+        gaps: vec![],
+    };
+    let hit_bytes = projection_size(&batch, remaining)?;
+    let mut ledger = crate::ledger::Ledger::default();
+    seed_units(&batch, &mut ledger);
+    let bytes = hit_bytes.max(projection_size(&ledger, remaining)?);
+    Ok((batch.hits, bytes))
+}
+
 #[derive(Default)]
 struct SemgrepResults {
+    retained_bytes: usize,
     parsed: BTreeSet<String>,
     incomplete: BTreeSet<String>,
     diagnostics: BTreeSet<String>,
@@ -778,6 +890,9 @@ impl SemgrepResults {
         target: &impl HitTarget,
         identities: &mut OccurrenceCoordinator,
     ) -> Result<(), String> {
+        if !(0..=3).contains(&code) {
+            return Err(format!("scan failed (exit={code})"));
+        }
         let malformed = || "malformed JSON output or missing required metadata".to_owned();
         let doc = crate::shape::strict_json(output).map_err(|_| malformed())?;
         let mut dropped = 0;
@@ -786,8 +901,6 @@ impl SemgrepResults {
         if matches!(code, 2 | 3) {
             parsed = warning_files(&doc, paths, &mut incomplete, code, &mut dropped)
                 .map_err(|_| format!("scan failed (exit={code})"))?;
-        } else if !matches!(code, 0 | 1) {
-            return Err(format!("scan failed (exit={code})"));
         }
         if doc.get("paths").is_some_and(|paths| !paths.is_object()) {
             return Err(malformed());
@@ -842,6 +955,9 @@ impl SemgrepResults {
         }
         let hits = simple_hits_from_value("semgrep", &doc, target, identities, &mut dropped)
             .map_err(|_| malformed())?;
+        let (hits, bytes) =
+            retained_batch(hits, retained_limit().saturating_sub(self.retained_bytes))?;
+        self.retained_bytes += bytes;
         self.size_reports.extend(size_reports);
         self.diagnostics.extend(reasons);
         self.ran = true;
@@ -934,17 +1050,23 @@ enum ScanSetup {
 // An unsafe installation must never enable PATH fallback or imply absence.
 fn resolve_for_scan(scanner: Scanner) -> ScanSetup {
     let rules = if scanner.name() == "semgrep" {
-        let Some(config) = semgrep_config() else {
-            return ScanSetup::Missing(
-                "local rules required; registry fetching is disabled inside MXC",
-            );
-        };
-        Some(config)
+        match semgrep_config() {
+            Ok(Some(config)) => Some(config),
+            Ok(None) => {
+                return ScanSetup::Missing(
+                    "local rules required; registry fetching is disabled inside MXC",
+                )
+            }
+            Err(reason) => return ScanSetup::Blocked(reason),
+        }
     } else {
         None
     };
     match scanner.resolve() {
         Ok(Some(installation)) => ScanSetup::Ready(installation, rules),
+        Ok(None) if rules.is_some() && semgrep_path_obstructed() => {
+            ScanSetup::Blocked("Semgrep on PATH is inaccessible or not executable")
+        }
         Ok(None) => ScanSetup::Missing("not present on PATH"),
         Err(reason) if rules.is_some() => ScanSetup::Blocked(reason),
         Err(reason) => ScanSetup::Missing(reason),
@@ -1365,13 +1487,14 @@ pub fn seed_units(report: &SensorsReport, ledger: &mut crate::ledger::Ledger) {
             ledger.units.push(unit);
         }
     }
+    let mut ids: BTreeSet<_> = ledger.units.iter().map(|u| u.id.clone()).collect();
     for hit in report
         .hits
         .iter()
         .filter(|h| h.class == crate::paths::Class::Code)
     {
         let id = format!("sensor:{}:{}", hit.tool, hit.fingerprint);
-        if !ledger.units.iter().any(|u| u.id == id) {
+        if ids.insert(id.clone()) {
             let mut unit = crate::ledger::Unit::new(&id, &hit.file, &["sensor_hit"], "candidate");
             if let Some(p) = &hit.package {
                 use crate::platform::bounded_label as bounded;
