@@ -20,8 +20,12 @@ Use only trusted local runtime endpoints and coding CLI installations. Selecting
 external remediation provider with `--allow-external` can disclose finding details
 and scoped source excerpts. With `--check-cmd`, a retry may also send bounded
 check output. Redaction is best effort. Protect patches and exports as source.
-Treat proposals as untrusted. Applying or publishing a draft requires passing
-the selected checks and terminal approval. Review the destination before sharing.
+Treat proposals as untrusted. In `omgs orchestrate`, applying a patch or opening
+a draft pull request requires passing the selected checks and terminal approval.
+In the desktop app, you approve the exact patch to apply locally or submit as
+a draft pull request. The app does not test the patch and shows
+“Fix re-tested” as “not available”. Test the change yourself. Review the
+destination before sharing.
 
 ## Verifying a release
 
