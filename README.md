@@ -173,11 +173,19 @@ the whole supplied target.
 Credential, secret and generic sensor findings get deterministic briefs without
 sending source. Other proposals use bounded excerpts with best-effort redaction.
 Gitleaks and TruffleHog hits in any scoped file block sending source. Semgrep
-hits block it when the rule name indicates a secret. If a batch exceeds the
-Semgrep retention budget or the combined results exceed an artifact limit,
+hits block it when the original rule name, including its folders, indicates
+a possible secret. The displayed name omits the local rules directory, so
+the reason may be hidden. A missing classification also blocks sharing.
+Run a new audit with the current version to restore missing classifications.
+
+An `opaque:` name means OMGS could not safely remove the rules path and
+displays a digest instead. Check your Semgrep version (tested with 1.190.0)
+and rerun the audit before verifying an affected fix.
+
+If a batch exceeds the Semgrep retention budget or the combined results exceed an artifact limit,
 missing hits may hide secret locations. OMGS refuses to send source to any
 provider until a fresh scan retains the results. Local reports remain available.
-Rotate and remove the secret first. Model output cannot change verdicts or apply itself.
+Rotate and remove confirmed secrets first. Model output cannot change verdicts or apply itself.
 
 By default, `--fix` only proposes edits. Add `--check-cmd "project test"` with your
 project command, repeating the option for additional checks. Git workspaces start

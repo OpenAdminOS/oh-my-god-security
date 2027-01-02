@@ -204,14 +204,41 @@ echo '{"summary":"guard","test_idea":"reject invalid input","edits":[{"path":"ap
             assert_eq!(f.read("run-metadata.json")["agent_calls_used"], 1);
         }
     }
+    for (rule, null) in [
+        ("sink", false),
+        ("sink", true),
+        ("private.fixture.secrets.sink", false),
+        ("opaque:abc", false),
+    ] {
+        let mut hit = json!({"tool":"semgrep","file":"app/api/a/route.ts","class":"code","rule":rule,
+            "vendored":false,"fingerprint":"synthetic","occurrence":"a".repeat(64),"semgrep_secret":false});
+        if null {
+            hit["semgrep_secret"] = Value::Null;
+        } else {
+            hit.as_object_mut().unwrap().remove("semgrep_secret");
+        }
+        let report = json!({"tools_run":["semgrep"],"tools_unavailable":[],"hits":[hit]});
+        omgs::runmeta::write_atomic(&sensors, &report.to_string()).unwrap();
+        let out = fix();
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success()
+                && message.contains("older version")
+                && message.contains("new audit"),
+            "{out:?}"
+        );
+        assert!(!f.0.join("prompt-copy").exists());
+        assert_eq!(f.read("run-metadata.json")["agent_calls_used"], 1);
+    }
     for (tool, rule) in [
         ("gitleaks", "test"),
         ("trufflehog", "test"),
         ("semgrep", "generic.secrets.detected-aws-access-key"),
+        ("semgrep", "sink"),
         ("semgrep", "clientSecret"),
     ] {
         let report = json!({"tools_run":[tool],"tools_unavailable":[],"hits":[{
-            "tool":tool,"file":"./app\\api/a/route.ts","class":"code","rule":rule,"vendored":false,
+            "tool":tool,"file":"./app\\api/a/route.ts","class":"code","rule":rule,"vendored":false,"semgrep_secret":rule=="sink",
             "fingerprint":"synthetic","occurrence":"a".repeat(64)
         }]});
         omgs::runmeta::write_atomic(&sensors, &report.to_string()).unwrap();

@@ -266,7 +266,10 @@ fn inspect_with_home(
         ));
     }
     if protected(&path, home, grant) {
-        return Err(refuse("protected location"));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            refuse("protected location"),
+        ));
     }
     let mut ancestor = path.as_path();
     let mut suffix = Vec::new();
@@ -289,7 +292,10 @@ fn inspect_with_home(
         resolved.push(part);
     }
     if protected(&resolved, home, grant) {
-        return Err(refuse("resolved path is protected"));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            refuse("resolved path is protected"),
+        ));
     }
     volume(&canonical).map_err(|e| io::Error::new(e.kind(), refuse(&e.to_string())))
 }
@@ -882,7 +888,9 @@ mod tests {
             .to_string()
             .contains("parent traversal"));
         let path = system_home().unwrap().join("Desktop/omgs-tcc-refusal");
-        let error = admit_path(&path).unwrap_err().to_string();
+        let error = admit_path(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let error = error.to_string();
         assert!(error.contains(&path.display().to_string()) && error.contains("OMGS_HOME"));
         assert!(protected(&path, &system_home().unwrap(), false));
     }

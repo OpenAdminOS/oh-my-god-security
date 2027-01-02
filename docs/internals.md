@@ -368,6 +368,16 @@ supported OS. Offline flags do not substitute for this enforcement.
   `.gitleaksignore` for Gitleaks), and `--no-git-ignore --disable-nosem`
   disables repository ignores and inline `nosemgrep` comments. Scanner defaults
   may still skip unsupported inputs; reported skips remain gaps.
+  OMGS strips Semgrep’s dotted prefix for the canonical rules directory
+  (the parent for a single file), keeping subdirectories and the rule ID.
+  It saves the secret classification from the original ID. Unexpected IDs
+  become `opaque:` plus a SHA-256 digest so they cannot expose the path or
+  collide with a stripped name. OMGS cannot separate IDs already identical
+  in scanner output. Names and fingerprints differ from older runs. Compare
+  names and locations across runs because occurrence keys remain run-specific.
+  Legacy hits still load. Verification refuses legacy and opaque originals,
+  opaque matches in the affected file and new opaque matches elsewhere that
+  could indicate a relocated issue.
   Strict exit 2 or 3 retains validated hits only when every diagnostic is a per-file
   warning with code 3 and type `Syntax error`, `Lexical error` or structured
   `PartialParsing`, or code 2 and type `Other syntax error` or `AST builder error`.
@@ -533,9 +543,12 @@ explicit gaps. No sensor is a successful zero-hit scan merely because it failed.
 hits; `sensor-hits.json` lists the same hits separately. Each hit keeps the tool,
 detector or advisory ID, relative file, line when supplied, shared path class and
 a SHA-256 fingerprint of that metadata plus a per run keyed occurrence identity for
-non-package hits, keeping distinct matches separate without storing match text. OSV hits also
-retain package name, version and ecosystem in JSON, fingerprints and reports, so distinct affected versions
-require separate ledger resolutions. Raw secrets and scanner output are never
+non-package hits, keeping distinct matches separate without storing match text.
+Semgrep hits store `semgrep_secret` for source sharing and `semgrep_credential`
+when the original rule indicates credential rotation. A missing or null
+`semgrep_secret` blocks sharing the affected file until a fresh audit.
+OSV hits also retain package name, version and ecosystem in JSON, fingerprints
+and reports, so distinct affected versions require separate ledger resolutions. Raw secrets and scanner output are never
 saved by the sensors. Both reports list hits from every class and all gaps.
 Each code hit seeds a `sensor:<tool>:<fingerprint>` candidate ledger unit. Hunt it
 with `covered` and evidence, or resolve it with a reason using `deferred`,

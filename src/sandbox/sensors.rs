@@ -502,13 +502,28 @@ fn run_one(
     let env = config["process"]["env"].as_array_mut().unwrap();
     env.extend(req.env.into_iter().map(serde_json::Value::String));
     #[cfg(target_os = "macos")]
-    crate::tcc::admit_config(&config).map_err(|e| e.to_string())?;
+    crate::tcc::admit_config(&config).map_err(|e| {
+        if !req.semgrep {
+            e.to_string()
+        } else if e.kind() == std::io::ErrorKind::PermissionDenied {
+            "macOS denied access to a Semgrep sandbox path; check privacy protections and folder permissions".to_owned()
+        } else {
+            "cannot validate Semgrep sandbox configuration on macOS; check paths and local storage".to_owned()
+        }
+    })?;
     let path = root.join("mxc-config.json");
     std::fs::write(&path, serde_json::to_vec(&config).unwrap())
         .map_err(|_| "cannot write sensor config")?;
     #[cfg(windows)]
     let acl =
-        preflight::WindowsAclSnapshot::capture([&work].into_iter().chain(input.readonly.iter()))?;
+        preflight::WindowsAclSnapshot::capture([&work].into_iter().chain(input.readonly.iter()))
+            .map_err(|e| {
+                if req.semgrep {
+                    "cannot verify Semgrep sandbox ACLs".to_owned()
+                } else {
+                    e
+                }
+            })?;
     let usage = crate::scratch::UsageMonitor::start(work.clone());
     #[allow(unused_mut)]
     let mut validation = preflight::dry_run(executor, &path, root);

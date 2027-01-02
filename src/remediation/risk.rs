@@ -64,15 +64,9 @@ pub(super) fn assess(
         let hits = matches(f, sensors);
         result.batch = !hits.is_empty() && hits.iter().all(|h| identifies(f, h));
         result.secret = location_hits(f, sensors).iter().any(|h| {
-            let rule = h.rule.to_ascii_lowercase().replace('_', "-");
             matches!(h.tool.as_str(), "gitleaks" | "trufflehog")
                 || (h.tool == "semgrep"
-                    && (rule.rsplit('.').next().unwrap().starts_with("detected-")
-                        || (rule.contains("detected-") && (rule.contains("-token") || rule.contains("-key")))
-                        || ((rule.contains("hardcoded") || rule.contains("hard-coded"))
-                            && ["key", "token", "jwt"].iter().any(|k| rule.contains(k)))
-                        || "access-key secret credential password api-key access-token private-key"
-                            .split_whitespace().any(|key| rule.contains(key))))
+                    && (h.semgrep_credential || crate::sensors::credential_rule(&h.rule)))
         });
     }
     for file in files(f) {

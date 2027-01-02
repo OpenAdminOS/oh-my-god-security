@@ -16,6 +16,7 @@ type Result<T> = std::result::Result<T, String>;
 
 #[derive(PartialOrd, Ord, PartialEq, Eq)]
 enum SecretPath {
+    UnclassifiedSemgrep(String),
     Finding(String),
     Sensor(String),
 }
@@ -44,12 +45,18 @@ fn digests((findings, sensors): &(String, Option<String>)) -> (String, Option<St
     (hash(findings), sensors.as_deref().map(hash))
 }
 
-fn secret_rule(rule: &str) -> bool {
+pub(crate) fn secret_rule(rule: &str) -> bool {
     let squash = |s: &str| {
         let mut id = s.to_lowercase();
         id.retain(char::is_alphanumeric);
         id
     };
+    let dashed = rule.to_ascii_lowercase().replace('_', "-");
+    if dashed.rsplit('.').next().unwrap().starts_with("detected-")
+        || (dashed.contains("detected-") && dashed.contains("-key"))
+    {
+        return true;
+    }
     let id = squash(rule);
     if [
         "secret",
@@ -198,9 +205,9 @@ fn load(
             let mut counts: std::collections::BTreeMap<_, usize> =
                 report.tools_run.into_iter().map(|t| (t, 0)).collect();
             for hit in report.hits {
-                if matches!(hit.tool.as_str(), "gitleaks" | "trufflehog")
-                    || (hit.tool == "semgrep" && secret_rule(&hit.rule))
-                {
+                if hit.tool == "semgrep" && hit.semgrep_secret.is_none() {
+                    secret_paths.insert(SecretPath::UnclassifiedSemgrep(hit.file));
+                } else if hit.indicates_secret() {
                     secret_paths.insert(SecretPath::Sensor(hit.file));
                 }
                 *counts.entry(hit.tool).or_default() += 1;
@@ -248,11 +255,15 @@ struct Source {
 // Sensor names use display escaping. Keep the original spelling for OS
 // identity checks because Unicode normalization and case folding vary by volume.
 fn check_secrets(target: &Path, files: &[Source], hits: &BTreeSet<SecretPath>) -> Result<()> {
-    let refused = "a scoped file may contain a secret; rotate and remove the secret first";
     for path in hits {
+        let refused = if matches!(path, SecretPath::UnclassifiedSemgrep(_)) {
+            "Semgrep results were saved by an older version or are incomplete. Run a new audit before sending source to a provider."
+        } else {
+            "a scoped file may contain a secret; rotate and remove the secret first"
+        };
         let (hit, decoded, escaped) = match path {
             SecretPath::Finding(raw) => (raw, raw.clone(), false),
-            SecretPath::Sensor(display) => (
+            SecretPath::Sensor(display) | SecretPath::UnclassifiedSemgrep(display) => (
                 display,
                 display.replace("%5C", "\\").replace("%25", "%"),
                 true,

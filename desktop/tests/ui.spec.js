@@ -356,6 +356,18 @@ for (const [name, fields, headline] of [
     }
   })
 
+test('opaque rule note appears once without increasing the signal count', async ({ page }) => {
+  const message = '1 Semgrep rule name(s) could not be made relative. Check the Semgrep version (tested with 1.190.0).'
+  await page.evaluate((opaqueSemgrepNote) => Object.assign(report, {
+    reviewed: false, opaqueSemgrepNote,
+    signals: [1, 2].map((line) => ({ tool: 'semgrep', rule: 'opaque:abc', file: 'a.rs', line })),
+  }), message)
+  await load(page)
+  const scanner = page.locator('details').filter({ hasText: 'Scanner signals (not verified) · 2' })
+  await expect(scanner.getByText(message, { exact: true })).toBeVisible()
+  await expect(scanner.locator('li')).toHaveCount(2)
+})
+
 test('dependency groups count every advisory and keep markup inert', async ({ page }) => {
   await page.evaluate(() => Object.assign(report, {
     reviewed: false,

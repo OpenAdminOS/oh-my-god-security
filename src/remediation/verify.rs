@@ -106,6 +106,9 @@ where
                 if baseline {
                     self.baseline = None;
                 }
+                if let Some(reason) = semgrep_refusal(hits) {
+                    return reason;
+                }
                 for hit in hits {
                     let name = hit.file.replace('\\', "/");
                     if !super::relative(&name)
@@ -162,20 +165,59 @@ where
                         }
                     }
                 }
-                for h in &report.hits {
-                    if hits.iter().any(|old| same_issue(old, h))
-                        && !before
-                            .hits
-                            .iter()
-                            .any(|old| same_issue(old, h) && same_file(old, h))
-                    {
-                        return Fail("retained sensor rule now matches another file".into());
+                // Reports already collapse exact duplicates across batches.
+                // Compare counts, not line numbers or run-specific occurrences.
+                // An additional opaque match could also be a relocated issue.
+                let semgrep = hits.iter().any(|h| h.tool == "semgrep");
+                let relevant = |h: &&SensorHit| {
+                    (semgrep && h.opaque_semgrep()) || hits.iter().any(|old| same_issue(old, h))
+                };
+                let mut remaining = std::collections::BTreeMap::new();
+                for hit in before.hits.iter().filter(relevant) {
+                    *remaining.entry(issue_location(hit)).or_insert(0usize) += 1;
+                }
+                for hit in report.hits.iter().filter(relevant) {
+                    let count = remaining.entry(issue_location(hit)).or_default();
+                    if *count == 0 {
+                        return if hit.opaque_semgrep() {
+                            opaque_refusal()
+                        } else {
+                            Fail(
+                                "retained sensor rule has additional matches in another file"
+                                    .into(),
+                            )
+                        };
                     }
+                    *count -= 1;
                 }
                 Pass
             }
             other => execute(run, workspace, None, other, baseline).unwrap_or_else(Unavailable),
         }
+    }
+}
+
+// OSV versions are separate retained hits for the same advisory and
+// package. A different package must never supply credit for a relocated hit.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct IssueLocation<'a> {
+    tool: &'a str,
+    rule: &'a str,
+    file: String,
+    package: Option<(&'a str, std::borrow::Cow<'a, str>)>,
+}
+
+fn issue_location(hit: &SensorHit) -> IssueLocation<'_> {
+    IssueLocation {
+        tool: &hit.tool,
+        rule: &hit.rule,
+        file: hit.file.replace('\\', "/"),
+        package: hit.package.as_ref().map(|p| {
+            (
+                p.ecosystem.as_str(),
+                crate::sensors::OsvInventory::canonical_name(&p.ecosystem, &p.name),
+            )
+        }),
     }
 }
 
@@ -191,9 +233,38 @@ fn same_file(a: &SensorHit, b: &SensorHit) -> bool {
     a.file.replace('\\', "/") == b.file.replace('\\', "/")
 }
 
+fn semgrep_refusal(hits: &[&SensorHit]) -> Option<Outcome> {
+    if hits
+        .iter()
+        .any(|h| h.tool == "semgrep" && h.semgrep_secret.is_none())
+    {
+        return Some(Unavailable(
+            "legacy or incomplete Semgrep results; rerun the audit before verifying this fix"
+                .into(),
+        ));
+    }
+    hits.iter().any(|h| h.opaque_semgrep()).then(opaque_refusal)
+}
+
+fn opaque_refusal() -> Outcome {
+    Unavailable("opaque Semgrep rule identity; check the Semgrep version (tested with 1.190.0) and rerun the audit".into())
+}
+
 /// Compare a fresh trusted report for this exact checkout with retained hits.
 /// One shifted occurrence is enough to keep the fix blocked.
 pub fn check_report(original: &[&SensorHit], fresh: &SensorsReport, baseline: bool) -> Outcome {
+    if let Some(reason) = semgrep_refusal(original) {
+        return reason;
+    }
+    if fresh
+        .hits
+        .iter()
+        .any(|h| h.tool == "semgrep" && h.semgrep_secret.is_none())
+    {
+        return Unavailable(
+            "fresh Semgrep results lack a stored classification; rerun the audit".into(),
+        );
+    }
     let relevant = |gap: &String| match gap.split_once(": ") {
         Some((tool @ ("gitleaks" | "trufflehog" | "semgrep" | "osv-scanner"), _)) => {
             original.iter().any(|h| h.tool == tool)
@@ -203,15 +274,37 @@ pub fn check_report(original: &[&SensorHit], fresh: &SensorsReport, baseline: bo
     if original.is_empty() || fresh.gaps.iter().any(relevant) {
         return Unavailable("sensor unavailable or coverage incomplete".into());
     }
+    let mut baseline_hits = std::collections::BTreeMap::new();
+    if baseline {
+        for hit in &fresh.hits {
+            *baseline_hits.entry(issue_location(hit)).or_insert(0usize) += 1;
+        }
+    }
     for old in original {
+        if old.tool == "semgrep"
+            && fresh
+                .hits
+                .iter()
+                .any(|h| h.opaque_semgrep() && same_file(old, h))
+        {
+            return opaque_refusal();
+        }
         if !fresh.tools_run.contains(&old.tool) || fresh.tools_unavailable.contains(&old.tool) {
             return Unavailable("required sensor unavailable or did not complete".into());
+        }
+        if baseline {
+            let count = baseline_hits.entry(issue_location(old)).or_default();
+            if *count == 0 {
+                return Fail("known hit missing at baseline".into());
+            }
+            *count -= 1;
+            continue;
         }
         let found = fresh
             .hits
             .iter()
             .any(|h| same_issue(old, h) && same_file(old, h));
-        if !baseline && old.tool == "osv-scanner" {
+        if old.tool == "osv-scanner" {
             let Some(pkg) = &old.package else {
                 return Unavailable("missing original package identity".into());
             };
@@ -227,15 +320,8 @@ pub fn check_report(original: &[&SensorHit], fresh: &SensorsReport, baseline: bo
                 );
             }
         }
-        if baseline != found {
-            return Fail(
-                if found {
-                    "known hit remains"
-                } else {
-                    "known hit missing at baseline"
-                }
-                .into(),
-            );
+        if found {
+            return Fail("known hit remains".into());
         }
     }
     Pass
@@ -499,7 +585,7 @@ fn interrupted_sensor_report_cannot_pass_verification() {
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(dir.join("a.rs"), "fixture").unwrap();
     let hit:SensorHit=serde_json::from_value(serde_json::json!({
-        "tool":"semgrep","file":"a.rs","rule":"test","vendored":false,"class":"code","fingerprint":"test"
+        "tool":"semgrep","semgrep_secret":false,"file":"a.rs","rule":"test","vendored":false,"class":"code","fingerprint":"test"
     })).unwrap();
     let mut verifier = ReportVerifier::new(|_: &Path, _: &[&SensorHit]| {
         let _nested = supervise::interruption::Guard::install().unwrap();
