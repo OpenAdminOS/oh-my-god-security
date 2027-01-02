@@ -241,7 +241,7 @@ impl<F: Fn(&str, Option<&str>) -> Result<()>> FixProvider for Adapter<'_, F> {
             data["previous_output"] = json!(output);
         }
         let dispatch = self.dispatch.take().ok_or("dispatch already used")?;
-        let build = |n| prompt(n, &data, Some(&self.finding.attack_class));
+        let build = |n| prompt(n, &data, Some(&self.finding.attack_class), &files);
         let raw = match &mut self.generator {
             Some(generate) => {
                 let text = build(self.req.tokens)?;

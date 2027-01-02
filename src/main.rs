@@ -2642,6 +2642,7 @@ fn data_dir() -> PathBuf {
 /// Counts describe omitted entries or subtrees, never guessed file totals.
 #[derive(Default)]
 struct InventoryGap {
+    causes: std::collections::BTreeSet<&'static str>,
     count: usize,
     samples: std::collections::BTreeSet<String>,
 }
@@ -2667,6 +2668,10 @@ impl InventoryGaps {
             "scope" => format!("{SCOPE} content not inventoried"),
             "depth" => format!("{DEPTH}12 exceeded; subtrees not traversed"),
             "symlink" => format!("{SYMLINK} targets not traversed"),
+            "azure" => format!(
+                "{AZURE} ({})",
+                gap.causes.iter().copied().collect::<Vec<_>>().join(", ")
+            ),
             "read" => format!("{READ} content not inventoried"),
             _ => format!("{LIMIT}{limit} files reached; remaining paths not inventoried"),
         };
@@ -3150,7 +3155,10 @@ fn audit_init_limited(rest: &[String], inventory_limit: usize) -> Result<PathBuf
         })
         .map(|(path, _)| path.clone())
         .collect();
-    let projects = omgs::stacks::detect_scoped(&scope, &native_paths);
+    let projects = omgs::stacks::detect_with_gaps(&scope, &native_paths, |path, cause| {
+        omissions.record("azure", path, scope.root());
+        omissions.0.get_mut("azure").unwrap().causes.insert(cause);
+    });
     let stacks: Vec<_> = projects
         .iter()
         .flat_map(|p| p.stacks.iter().copied())
@@ -3191,7 +3199,12 @@ fn audit_init_limited(rest: &[String], inventory_limit: usize) -> Result<PathBuf
             );
             unit.extra
                 .insert("checklist".into(), serde_json::json!("partition"));
-            unit.note = Some("Mapping placeholder: split into bounded surface/boundary/class units before hunter dispatch; cite those unit ids when closing this checklist. Never use it to duplicate candidate ownership.".into());
+            let guide = match *stack {
+                "iac" => " For Azure infrastructure, read packs/azure.md (gateway, backend, grants and data access).",
+                "powershell" => " Read packs/powershell.md (privileged inputs, deletion and failure paths).",
+                _ => "",
+            };
+            unit.note = Some(format!("Mapping placeholder: split into bounded surface/boundary/class units before hunter dispatch; cite those unit ids when closing this checklist. Never use it to duplicate candidate ownership.{guide}"));
             units.push(unit);
         }
     }
@@ -5454,7 +5467,7 @@ mod inventory_regressions {
             "candidates-empty.json",
             serde_json::json!({"candidates":[]}),
         );
-        for reason in ["scope", "depth", "symlink", "read", "limit"] {
+        for reason in ["scope", "depth", "symlink", "read", "limit", "azure"] {
             let mut gaps = super::InventoryGaps::default();
             gaps.record(reason, &dir.join("sample"), &dir);
             let description = super::InventoryGaps::description(reason, &gaps.0[reason], 3);

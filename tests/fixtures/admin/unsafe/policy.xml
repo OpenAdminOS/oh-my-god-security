@@ -1,0 +1,8 @@
+<policies>
+  <inbound>
+    <choose><when condition='@(context.Request.Certificate.Subject != "CN=fixture")'>
+      <return-response><set-status code="403" reason="Denied" /></return-response>
+    </when></choose>
+  </inbound>
+  <backend><base /></backend><outbound /><on-error />
+</policies>

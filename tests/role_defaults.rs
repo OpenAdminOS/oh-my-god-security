@@ -288,7 +288,12 @@ fn briefs_and_pack_intents_are_complete() {
         }
         assert!(brief.contains("outside omgs prove"));
     }
-    for name in ["identity-binding", "fail-closed-semantics"] {
+    for name in [
+        "identity-binding",
+        "fail-closed-semantics",
+        "powershell",
+        "azure",
+    ] {
         let pack = std::fs::read_to_string(root.join(format!("packs/{name}.md"))).unwrap();
         for section in [
             "## What to hunt",
@@ -1819,5 +1824,446 @@ fn cli_helper_overrides_inherited_home_with_private_fixture_state() {
         std::fs::read(inherited).unwrap(),
         b"inherited state must remain untouched"
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn admin_checklists_select_bundled_packs_once_per_project() {
+    let dir = scratch("admin-packs");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/admin");
+    for variant in ["safe", "unsafe"] {
+        let target = fixtures.join(variant);
+        let run = dir.join(variant);
+        let meta = init(&target, &run, &[]);
+        assert_eq!(meta["detected_stacks"], json!(["iac", "powershell"]));
+        let ledger = read(&run.join("coverage-ledger.json"));
+        let units = ledger["units"].as_array().unwrap();
+        assert_eq!(units.len(), 2);
+        for (stack, pack) in [("powershell", "powershell"), ("iac", "azure")] {
+            let unit = units
+                .iter()
+                .find(|u| u["id"] == format!("stack:{stack}"))
+                .unwrap();
+            assert_eq!(unit["status"], "planned");
+            assert_eq!(unit["checklist"], "partition");
+            if stack == "powershell" {
+                for class in [
+                    "deletion_path_safety",
+                    "deserialization",
+                    "fail_closed_semantics",
+                ] {
+                    assert!(unit["attack_classes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|c| c == class));
+                }
+            }
+            let path = format!("packs/{pack}.md");
+            assert!(unit["note"].as_str().unwrap().contains(&path));
+            assert!(omgs::setup::BUNDLED.iter().any(|(name, _)| *name == path));
+        }
+    }
+    for file in [
+        "function.json",
+        "host-template.json",
+        "policy.xml",
+        "main.tf",
+        "main.bicep",
+    ] {
+        let target = dir.join(file);
+        std::fs::create_dir(&target).unwrap();
+        std::fs::copy(fixtures.join("safe").join(file), target.join(file)).unwrap();
+        let meta = init(&target, &dir.join(format!("run-{file}")), &[]);
+        assert_eq!(meta["detected_stacks"], json!(["iac"]), "{file}");
+    }
+    let symbolic = dir.join("symbolic");
+    std::fs::create_dir(&symbolic).unwrap();
+    std::fs::write(symbolic.join("deploy.json"),r##"{"$schema":"https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#","languageVersion":"2.0","resources":{}}"##).unwrap();
+    assert_eq!(
+        init(&symbolic, &dir.join("run-symbolic"), &[])["detected_stacks"],
+        json!(["iac"])
+    );
+    let plain = dir.join("plain");
+    std::fs::create_dir_all(plain.join("tests")).unwrap();
+    std::fs::write(plain.join("function.json"), r#"{"bindings":[]}"#).unwrap();
+    std::fs::write(plain.join("policy.xml"), "<settings/>").unwrap();
+    std::fs::write(plain.join("app.json"), r#"{"resources":[]}"#).unwrap();
+    std::fs::copy(
+        fixtures.join("safe/policy.xml"),
+        plain.join("tests/policy.xml"),
+    )
+    .unwrap();
+    let run = dir.join("control");
+    assert_eq!(init(&plain, &run, &[])["detected_stacks"], json!([]));
+    let ledger = read(&run.join("coverage-ledger.json"));
+    assert!(!ledger["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|u| u["id"].as_str().unwrap().starts_with("stack:")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn azure_document_hints_are_scoped_and_comment_aware() {
+    let dir = scratch("azure-formats");
+    let schema = r##""$schema":"https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#""##;
+    let arm = format!(r#"{{{schema},"resources":[]}}"#);
+    for (i,(name,body)) in [
+        ("deploy.json",format!("\u{feff}{arm}")),
+        ("function.json","\u{feff}{\"bindings\":[{\"type\":\"httpTrigger\"}]}".into()),
+        ("deploy.json",format!("// comment\n{arm}")),
+        ("deploy.json",format!("/* block */{arm}")),
+        ("deploy.jsonc",format!(r#"{{{schema},/* block */"other":"escaped \" // /* */","resources":[]}}"#)),
+        ("host.json",r#"{"version":"2.0"}"#.into()),
+        ("fragment.xml","<fragment><set-header /></fragment>".into()),
+        ("local.bicepparam","using './fixture.bicep'".into()),
+        ("parameters.json",r##"{"$schema":"https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#","parameters":{}}"##.into()),
+    ].into_iter().enumerate(){
+        let target=dir.join(format!("project{i}"));
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join(name),body).unwrap();
+        assert_eq!(init(&target,&dir.join(format!("run{i}")),&[])["detected_stacks"],json!(["iac"]),"{name}");
+    }
+    let plain = dir.join("ordinary");
+    for (name, body) in [
+        (
+            "app/node_modules/p/function.json",
+            r#"{"bindings":[{"type":"httpTrigger"}]}"#,
+        ),
+        ("app/tests/policy.xml", "<policies><inbound/></policies>"),
+        (
+            "policy.xml",
+            "<policies><!-- <inbound/> --><inbound-rule/></policies>",
+        ),
+        ("host.json", r#"{"version":"unrelated"}"#),
+        ("notes.jsonc", "/* unclosed"),
+    ] {
+        let path = plain.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+    assert_eq!(
+        init(&plain, &dir.join("control"), &[])["detected_stacks"],
+        json!([])
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn azure_budgets_leave_one_counted_blocked_unit() {
+    let dir = scratch("azure-budget");
+    for (name, count, size) in [("bytes", 128, 1 << 20), ("files", 4096, 32)] {
+        let target = dir.join(name);
+        std::fs::create_dir(&target).unwrap();
+        for n in 0..count {
+            let path = target.join(format!("{n:04}.parameters.json"));
+            std::fs::write(&path, "{}").unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_len(size)
+                .unwrap();
+        }
+        let omitted = if name == "files" { 28 } else { 2 };
+        for n in 0..omitted {
+            std::fs::write(
+                target.join(format!("azuredeploy{n}.json")),
+                include_str!("fixtures/admin/safe/host-template.json"),
+            )
+            .unwrap();
+        }
+        let run = dir.join(format!("run-{name}"));
+        let meta = init(&target, &run, &[]);
+        let ledger = read(&run.join("coverage-ledger.json"));
+        let units: Vec<_> = ledger["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|u| u["id"] == "inventory:azure")
+            .collect();
+        assert_eq!(units.len(), 1);
+        let unit = units[0];
+        assert!(unit["note"].as_str().unwrap().contains("limit reached"));
+        assert_eq!(unit["status"], "blocked");
+        assert_eq!(unit["inventory_gap_count"], omitted);
+        assert_eq!(
+            unit["inventory_gap_samples"].as_array().unwrap().len(),
+            omitted.min(20)
+        );
+        assert_eq!(meta["inventory_gaps"][0], unit["note"]);
+        assert_eq!(
+            read(&run.join("architecture.json"))["unexamined"],
+            meta["inventory_gaps"]
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn data_files_do_not_hide_likely_azure_documents_or_create_gaps() {
+    let dir = scratch("azure-priority");
+    let target = dir.join("project");
+    let catalog = target.join("catalog");
+    let infra = target.join("z-infra");
+    std::fs::create_dir_all(&catalog).unwrap();
+    std::fs::create_dir_all(&infra).unwrap();
+    for n in 0..4100 {
+        std::fs::write(
+            catalog.join(format!("{n:04}.json")),
+            br#"{"title":"Synthetic translation"}"#,
+        )
+        .unwrap();
+    }
+    let run = dir.join("ordinary");
+    let meta = init(&target, &run, &[]);
+    assert_eq!(meta["inventory_gaps"], json!([]));
+    assert_eq!(meta["detected_stacks"], json!([]));
+
+    // A complete unrelated schema must not spend any parse slots.
+    for n in 0..4200 {
+        std::fs::write(
+            catalog.join(format!("{n:04}.json")),
+            br#"{"$schema":"https://json-schema.org/draft/2020-12/schema"}"#,
+        )
+        .unwrap();
+    }
+    let schemas = init(&target, &dir.join("schemas"), &[]);
+    assert_eq!(schemas["inventory_gaps"], json!([]));
+    assert_eq!(schemas["detected_stacks"], json!([]));
+    let template = format!(
+        "{}{}",
+        " ".repeat(4096),
+        include_str!("fixtures/admin/safe/host-template.json")
+    );
+    std::fs::write(infra.join("azuredeploy.json"), &template).unwrap();
+    let meta = init(&target, &dir.join("named"), &[]);
+    assert_eq!(meta["detected_stacks"], json!(["iac"]));
+    assert_eq!(meta["inventory_gaps"], json!([]));
+
+    std::fs::rename(
+        infra.join("azuredeploy.json"),
+        infra.join("deployment.json"),
+    )
+    .unwrap();
+    std::fs::write(infra.join("host.json"), "{}").unwrap();
+    let meta = init(&target, &dir.join("neighbor"), &[]);
+    assert_eq!(meta["detected_stacks"], json!(["iac"]));
+    assert_eq!(meta["inventory_gaps"], json!([]));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn azure_document_project_matrix() {
+    let dir = scratch("azure-matrix");
+    let arm = include_str!("fixtures/admin/safe/host-template.json");
+    let long_comment = format!("/*{}*/{arm}", "x".repeat(1500));
+    let padded = format!("{}{arm}", " ".repeat(1200));
+    let multiline = arm.replace("westus", "west\nus");
+    let malformed = format!("{}!", arm);
+    let large = |s: &str| format!("{s}{}", " ".repeat(1 << 20));
+    let sbom = large(
+        r#"{"$schema":"https://cyclonedx.org/schema/bom-1.6.schema.json","bomFormat":"CycloneDX"}"#,
+    );
+    let sarif = large(r#"{"$schema":"https://json.schemastore.org/sarif-2.1.0.json","runs":[]}"#);
+    let data = large(r#"{"language":"xx"}"#);
+    let huge = large(arm);
+    let fragment = "<fragment><!-- note --><set-header name='x'/></fragment>";
+    // Each row is an independent CLI project. Only the infrastructure unit
+    // and its inspection gap are compared, ignoring unrelated stacks.
+    let cases = [
+        ("CycloneDX", "bom.json", sbom.as_str(), "none"),
+        ("SARIF", "scan.sarif.json", sarif.as_str(), "none"),
+        ("AWS Terraform", "catalog.json", &data, "iac"),
+        ("Bicep", "catalog.json", &data, "iac"),
+        (
+            "JSON Schema",
+            "schema.json",
+            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","resources":[]}"#,
+            "none",
+        ),
+        (
+            "package",
+            "package.json",
+            r#"{"name":"fixture","bindings":[]}"#,
+            "none",
+        ),
+        (
+            "editor",
+            "settings.json",
+            r#"{"$schema":"https://json.schemastore.org/vsconfig","policies":{}}"#,
+            "none",
+        ),
+        (
+            "OpenAPI",
+            "openapi.json",
+            r#"{"openapi":"3.1.0","components":{"schemas":{}}}"#,
+            "none",
+        ),
+        (
+            "Kubernetes",
+            "pod.json",
+            r#"{"apiVersion":"v1","kind":"Pod","spec":{"resources":{}}}"#,
+            "none",
+        ),
+        (
+            "CloudFormation",
+            "stack.json",
+            r#"{"AWSTemplateFormatVersion":"2010-09-09","Resources":{}}"#,
+            "none",
+        ),
+        (
+            "Android",
+            "res/layout/activity.xml",
+            r#"<fragment xmlns:android="urn:android" android:name="fixture"><choose/></fragment>"#,
+            "none",
+        ),
+        (
+            "Eclipse",
+            "fragment.xml",
+            r#"<fragment id="example"><extension/></fragment>"#,
+            "none",
+        ),
+        (
+            "unknown fragment",
+            "fragment.xml",
+            "<fragment><custom/></fragment>",
+            "none",
+        ),
+        (
+            "namespaced fragment",
+            "fragment.xml",
+            "<fragment xmlns='urn:fixture'><set-header/></fragment>",
+            "none",
+        ),
+        (
+            "browser policy",
+            "policy.xml",
+            "<policies><policy name='fixture'/></policies>",
+            "none",
+        ),
+        (
+            "translations",
+            "en.json",
+            r#"{"bindings":"Help","resources":"Resources","policies":"Policies"}"#,
+            "none",
+        ),
+        (
+            "generic bindings",
+            "function.json",
+            r#"{"bindings":[{"type":"output"}]}"#,
+            "none",
+        ),
+        (
+            "generic resources",
+            "resources.json",
+            r#"{"resources":[1,2]}"#,
+            "none",
+        ),
+        ("generic host", "host.json", "{", "none"),
+        ("generic policy", "policy.xml", "<broken", "none"),
+        ("catalog", "catalog.json", &data, "none"),
+        ("ARM", "infra.json", arm, "iac"),
+        ("ARM UTF16LE", "deploy.json", arm, "iac"),
+        ("ARM UTF16BE", "deploy.json", arm, "iac"),
+        ("multiline", "inline.json", &multiline, "iac"),
+        ("comment prefix", "inline.jsonc", &long_comment, "iac"),
+        ("whitespace prefix", "other.json", &padded, "iac"),
+        ("stage", "test/azuredeploy.json", arm, "iac"),
+        ("nested stage", "env/test/mainTemplate.json", arm, "iac"),
+        ("vendor", "test/vendor/azuredeploy.json", arm, "none"),
+        ("APIM fragment", "fragment.xml", fragment, "iac"),
+        ("APIM UTF16LE", "rules.xml", fragment, "iac"),
+        (
+            "JWT",
+            "rules.xml",
+            "<fragment><validate-jwt/></fragment>",
+            "iac",
+        ),
+        (
+            "APIM policy",
+            "policy.xml",
+            "<policies><inbound/></policies>",
+            "iac",
+        ),
+        (
+            "Functions",
+            "function.json",
+            r#"{"bindings":[{"type":"httpTrigger"}]}"#,
+            "iac",
+        ),
+        ("Functions host", "host.json", r#"{"version":"2.0"}"#, "iac"),
+        ("malformed ARM", "other.json", &malformed, "unparsable"),
+        ("malformed named", "azuredeploy.json", "{", "unparsable"),
+        (
+            "malformed main",
+            "mainTemplate.jsonc",
+            "/* broken",
+            "unparsable",
+        ),
+        ("oversize ARM", "other.json", &huge, "file too large"),
+        (
+            "oversize named",
+            "azuredeploy.json",
+            &data,
+            "file too large",
+        ),
+        ("unreadable named", "azuredeploy.json", arm, "unreadable"),
+    ];
+    for (i, (label, path, text, expected)) in cases.into_iter().enumerate() {
+        let target = dir.join(format!("case-{i}"));
+        let file = target.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        if label.contains("UTF16") {
+            let encode = if label.ends_with("LE") {
+                u16::to_le_bytes
+            } else {
+                u16::to_be_bytes
+            };
+            let bytes: Vec<_> = std::iter::once(0xfeff)
+                .chain(text.encode_utf16())
+                .flat_map(encode)
+                .collect();
+            std::fs::write(&file, bytes).unwrap();
+        } else {
+            std::fs::write(&file, text).unwrap();
+        }
+        match label {
+            "AWS Terraform" => {
+                std::fs::write(target.join("main.tf"), "provider \"aws\" {}").unwrap()
+            }
+            "Bicep" => std::fs::write(target.join("main.bicep"), "param region string").unwrap(),
+            // The inventory refuses multi-link files, even when running as root.
+            "unreadable named" => std::fs::hard_link(&file, dir.join("alias")).unwrap(),
+            _ => {}
+        }
+        let run = dir.join(format!("run-{i}"));
+        init(&target, &run, &[]);
+        let ledger = read(&run.join("coverage-ledger.json"));
+        let units = ledger["units"].as_array().unwrap();
+        let iac = units.iter().any(|u| u["id"] == "stack:iac");
+        let gap = units.iter().find(|u| u["id"] == "inventory:azure");
+        assert!(!(iac && gap.is_some()), "{label}");
+        let actual = if let Some(gap) = gap {
+            assert_eq!(gap["status"], "blocked");
+            gap["note"]
+                .as_str()
+                .unwrap()
+                .split_once('(')
+                .unwrap()
+                .1
+                .split_once(')')
+                .unwrap()
+                .0
+        } else if iac {
+            "iac"
+        } else {
+            "none"
+        };
+        println!("{label} | {expected} | {actual}");
+        assert_eq!(actual, expected, "{label}");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

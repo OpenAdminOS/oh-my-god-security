@@ -45,6 +45,8 @@ match the target rather than assuming a web shape.
   binding.
 - [fail-closed-semantics.md](packs/fail-closed-semantics.md): missing, unsupported and error
   decisions.
+- [azure.md](packs/azure.md) covers Azure gateway and backend identity, grants, secrets,
+  network and data access, diagnostics and deployment drift.
 - [powershell.md](packs/powershell.md): PowerShell scripts and modules, credentials, Graph calls,
   platform contracts. Use its credential checks for shell deployment scripts too.
 

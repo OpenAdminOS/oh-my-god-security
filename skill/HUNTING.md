@@ -53,6 +53,10 @@ free-form reports. Return structured records with these fields and no severity:
 | `proof_plan` | Minimum synthetic fixture, safe invariant assertion, expected vulnerable failure and control success, local prerequisites, and stop condition. |
 | `fingerprint` | Output from `omgs fingerprint` using the four identity inputs below. |
 
+Use [PowerShell](packs/powershell.md) for elevated scripts and [Azure](packs/azure.md) for
+Azure infrastructure. Trace shared inputs across both packs under one owner per decision.
+Record the missing deployment fact and an offline manual check for unresolved claims.
+
 Use the shared [class registry](intent/classes.json) for attack classes across seeds, packs,
 candidates and intent filters. It includes `ssrf`, `artifact_poisoning`, `ipc_authorization` and
 `secret_disclosure`. New public classes are added to that registry with tests and relevant intent

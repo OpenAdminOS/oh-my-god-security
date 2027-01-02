@@ -22,6 +22,8 @@ pub mod inventory_prefix {
     pub const DEPTH: &str = "depth limit of ";
     pub const SYMLINK: &str = "symlinks or reparse points skipped;";
     pub const READ: &str = "directory or entry read failed;";
+    pub const AZURE: &str = "Azure document inspection incomplete";
+    pub const LEGACY_AZURE: &str = "Azure document inspection budget exhausted;";
     pub const LIMIT: &str = "inventory size limit of ";
 }
 

@@ -87,9 +87,26 @@ fn slices<'a>(text: &'a str, tokens: usize) -> Result<Vec<Slice<'a>>, TooSmall> 
     Ok(result)
 }
 
-pub(crate) fn guidance(class: &str, tokens: usize) -> String {
+pub(crate) fn guidance<'a>(
+    class: &str,
+    tokens: usize,
+    sources: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> String {
     let alias = crate::classes::replacement(class);
-    let pack = match alias.as_deref().unwrap_or(class) {
+    let class = alias.as_deref().unwrap_or(class);
+    let iac = crate::stack_attack_classes("iac").contains(&class);
+    let ps = crate::stack_attack_classes("powershell").contains(&class);
+    let (mut azure, mut powershell) = (false, false);
+    for (path, text) in sources {
+        azure = azure || iac && crate::azure::source(path, text);
+        if ps {
+            let path = path.to_ascii_lowercase();
+            powershell |= [".ps1", ".psm1", ".psd1"]
+                .iter()
+                .any(|ext| path.ends_with(ext));
+        }
+    }
+    let pack = match class {
         "credential_handling" | "download_and_execute" | "download_integrity" => "powershell",
         "missing_authz" => "nextjs-authz",
         "client_only_auth" => "client-only-auth",
@@ -103,16 +120,26 @@ pub(crate) fn guidance(class: &str, tokens: usize) -> String {
         "privileged_local_ops" | "ipc_authorization" | "deletion_path_safety" => {
             "privileged-local-ops"
         }
+        "deserialization" if powershell => "powershell",
+        _ if azure && class == "secret_disclosure" => "azure",
         _ => "fail-closed-semantics",
     };
     let mut out = String::new();
-    let pack = format!("packs/{pack}.md");
-    for (file, section) in [
+    let specialist = format!("packs/{pack}.md");
+    let mut sections = vec![
         ("agents/green-fixer.md", "Never do"),
-        (pack.as_str(), "Intent questions"),
-        (pack.as_str(), "Reject these false positives"),
-        (pack.as_str(), "False leads a verifier should kill"),
-    ] {
+        (specialist.as_str(), "Intent questions"),
+        (specialist.as_str(), "Reject these false positives"),
+        (specialist.as_str(), "False leads a verifier should kill"),
+    ];
+    if powershell && pack != "powershell" {
+        sections.push(("packs/powershell.md", "False leads a verifier should kill"));
+    }
+    if azure && pack != "azure" {
+        sections.push(("packs/azure.md", "Intent questions"));
+        sections.push(("packs/azure.md", "False leads a verifier should kill"));
+    }
+    for (file, section) in sections {
         let Some((_, bytes)) = crate::setup::BUNDLED.iter().find(|(path, _)| *path == file) else {
             continue;
         };
@@ -136,6 +163,52 @@ pub(crate) fn guidance(class: &str, tokens: usize) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn admin_guidance_follows_the_source() {
+        for (path, excerpt, class, expected) in [
+            ("main.bicep", "", "identity_binding", "iac.allowed-callers"),
+            (
+                "main.tf",
+                "azuread_app_role_assignment",
+                "secret_disclosure",
+                "iac.secret-handling",
+            ),
+            (
+                "main.tf",
+                "aws_instance",
+                "identity_binding",
+                "identity.resource-binding",
+            ),
+            (
+                "cleanup.ps1",
+                "",
+                "deletion_path_safety",
+                "PowerShell / False leads",
+            ),
+        ] {
+            assert!(guidance(class, 2048, [(path, excerpt)]).contains(expected));
+        }
+    }
+    #[test]
+    fn specialist_guidance_survives_stack_hints() {
+        for (class, title) in [
+            ("feed_to_policy_write", "Feed and import to policy writes"),
+            ("deletion_path_safety", "Privileged local operations"),
+            ("privileged_local_ops", "Privileged local operations"),
+            ("generated_script_injection", "Generated script safety"),
+        ] {
+            let guide = guidance(class, 2048, [("run.ps1", "")]);
+            assert!(
+                guide.contains(title) && guide.contains("PowerShell / False leads"),
+                "{guide}"
+            );
+        }
+        let guide = guidance("fail_closed_semantics", 2048, [("main.bicep", "")]);
+        assert!(
+            guide.contains("policy.failure-behavior")
+                && guide.contains("Azure infrastructure / False leads")
+        );
+    }
+    #[test]
     fn lossless() {
         for input in [
             "",
@@ -155,8 +228,8 @@ mod tests {
             .iter()
             .any(|s| s.header == "[A / B]\n" && s.body == "~~~\n# C\n~~~\n"));
         assert!(slices("🙃", 2).is_err());
-        assert!(guidance("missing_authz", 1500).contains("web.admin-only-action"));
-        let ps = guidance("download_integrity", 2048);
+        assert!(guidance("missing_authz", 1500, []).contains("web.admin-only-action"));
+        let ps = guidance("download_integrity", 2048, []);
         assert!(ps.contains("PowerShell / False leads") && !ps.contains("What to hunt"));
         assert!(ps.find("Intent questions").unwrap() < ps.find("False leads").unwrap());
     }

@@ -45,6 +45,14 @@
   installations and report missing runtime dependencies as coverage gaps.
 - Report OSV-Scanner exit 128 as a coverage gap when no packages were extracted.
   Treat extraction errors as failures even on exit 128.
+- Expand PowerShell review guidance for privileged inputs, destructive paths and failed checks.
+  Add Azure gateway, identity and data access guidance to the infrastructure checklist.
+  Recognize Bicep parameter files, ARM templates and parameter files (JSON or JSONC),
+  Functions trigger bindings and version 2.0 host files, and API Management inbound policies
+  and fragments. Skip projects with existing infrastructure coverage and filter unrelated
+  schemas before parsing. Read BOM-marked UTF-16 and multiline ARM strings. Report why
+  an Azure-specific document could not be inspected. These are review prompts, not scanner
+  findings.
 - Seed Node coverage alongside other stacks when a package contains JavaScript
   or TypeScript source, including Vue, Svelte and Astro components. Next.js
   App Router retains its own coverage. A package manifest alone still seeds

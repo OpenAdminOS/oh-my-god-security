@@ -1,0 +1,9 @@
+<policies>
+  <inbound>
+    <base />
+    <validate-client-certificate validate-trust="true" validate-revocation="true">
+      <identities><identity thumbprint="1111111111111111111111111111111111111111" /></identities>
+    </validate-client-certificate>
+  </inbound>
+  <backend><base /></backend><outbound /><on-error />
+</policies>

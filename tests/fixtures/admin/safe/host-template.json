@@ -1,0 +1,10 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "resources": [
+    {"type":"Microsoft.Web/sites","name":"fixture","apiVersion":"2023-12-01","location":"westus",
+     "properties":{"publicNetworkAccess":"Disabled","siteConfig":{"ipSecurityRestrictionsDefaultAction":"Deny"}}},
+    {"type":"Microsoft.Storage/storageAccounts","name":"fixture","apiVersion":"2023-05-01","location":"westus",
+     "properties":{"allowBlobPublicAccess":false,"allowSharedKeyAccess":false}}
+  ]
+}
