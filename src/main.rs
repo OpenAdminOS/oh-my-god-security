@@ -3577,6 +3577,9 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
             ));
         }
     }
+    if let Some(note) = sensors.opaque_semgrep_note() {
+        omgs::out::line(&note);
+    }
     for gap in &sensors.gaps {
         omgs::out::line(&format!("sensor gap: {gap}"));
     }

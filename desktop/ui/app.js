@@ -325,6 +325,7 @@ function dashboard() {
     'Scanner signals (not verified)',
     signals.map((h) => h.tool + ' · ' + h.rule + ' · ' + locationOf({ path: h.file, line: h.line })),
   )
+  if (report.opaqueSemgrepNote) scanner.querySelector('summary').after(note(report.opaqueSemgrepNote))
   if (dependencies.length) {
     const count = dependencies.reduce((n, row) => n + row[4].length, signals.length)
     scanner.querySelector('summary').textContent = 'Scanner signals (not verified)  ·  ' + count

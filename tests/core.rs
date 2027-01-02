@@ -747,7 +747,7 @@ fn semgrep_parser_keeps_only_metadata() {
     assert_eq!(report.hits.len(), 2);
     let h = &report.hits[0];
     assert_eq!(h.tool, "semgrep");
-    assert_eq!(h.rule, "rules.nil-team");
+    assert!(h.rule.starts_with("opaque:"));
     assert_eq!(h.file, "src/Helper.swift");
     assert_eq!(h.line, Some(42));
     assert!(!h.vendored);

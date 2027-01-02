@@ -1767,6 +1767,119 @@ fn dedicated_python_bootstrap_limits_reads_and_classifies_empty_import_failure()
 }
 
 #[test]
+#[ignore = "requires pinned MXC and OMGS_TEST_SEMGREP_BIN pointing to a Semgrep bin directory"]
+fn real_semgrep_check_uses_relative_rule_names() {
+    assert!(ready());
+    let bin = std::env::var_os("OMGS_TEST_SEMGREP_BIN").unwrap();
+    let f = Fixture::new();
+    let target = f.root.join("synthetic");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("input.py"), "print(42)").unwrap();
+    for (i, name) in ["a.b c/.hidden/generic/secrets", "alternative"]
+        .iter()
+        .enumerate()
+    {
+        let config = f.root.join(name);
+        let folder = config.join("js.lang");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("fixture.yml"), r#"{"rules":[{"id":"some-rule","pattern":"print(...)","message":"fixture","languages":["python"],"severity":"WARNING"}]}"#).unwrap();
+        let run = f.root.join(format!("check-{i}"));
+        let out = f
+            .command(&[
+                "check",
+                "--target",
+                target.to_str().unwrap(),
+                "--out",
+                run.to_str().unwrap(),
+            ])
+            .env("OMGS_SEMGREP_CONFIG", config)
+            .env("PATH", &bin)
+            .output()
+            .unwrap();
+        let report = omgs::sensors::read_report(&run).unwrap().unwrap();
+        assert_eq!(report.hits.len(), 1, "{report:?}");
+        assert_eq!(report.hits[0].rule, "js.lang.some-rule");
+        assert_eq!(report.hits[0].semgrep_secret, Some(i == 0));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("js.lang.some-rule") && !stdout.contains("generic.secrets"));
+    }
+}
+
+#[test]
+fn semgrep_local_rule_names_survive_reload_without_disclosing_the_root() {
+    if !ready() {
+        return;
+    }
+    let f = Fixture::new();
+    let root = f.root.join("private.fixture name/.hidden/generic/secrets");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("single.yml");
+    std::fs::write(&file, "fixture").unwrap();
+    let configs = [root.clone(), file];
+    #[cfg(unix)]
+    let configs = {
+        let mut configs = configs.to_vec();
+        let link = f.root.join("alias");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        configs.push(link);
+        configs
+    };
+    let result = |id| json!({"check_id":id,"path":"src/main.rs","start":{"line":1}});
+    f.tool(
+        "semgrep",
+        &json!({"results":[result("@ROOT@js.lang.sink"),result("js.lang.sink"),
+        result("/private/fixture/other"),result("@ROOT@other.sink")],
+        "warnings":["@ROOT@private"]})
+        .to_string(),
+        0,
+    );
+    let checked = f.cli(&["check", "--target", f.target.to_str().unwrap()]);
+    assert!(checked.status.success(), "{checked:?}");
+    let stdout = String::from_utf8_lossy(&checked.stdout);
+    assert_eq!(stdout.matches("2 Semgrep rule name(s)").count(), 1);
+    assert!(stdout.contains("1.190.0"));
+    assert!(!stdout.contains("sensor gap: 2 Semgrep rule"));
+    for (index, config) in configs.iter().enumerate() {
+        let run = f.root.join(format!("portable-{index}"));
+        let out = f
+            .command(&[
+                "audit",
+                "init",
+                "--target",
+                f.target.to_str().unwrap(),
+                "--out",
+                run.to_str().unwrap(),
+            ])
+            .env("OMGS_SEMGREP_CONFIG", config)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let report = omgs::sensors::read_report(&run).unwrap().unwrap();
+        assert_eq!(report.hits.len(), 4, "{report:?}");
+        assert_eq!(report.hits[0].rule, "js.lang.sink");
+        assert_eq!(report.hits[0].semgrep_secret, Some(true));
+        assert!(report.hits[0].semgrep_credential);
+        let mut repeated = report.clone();
+        repeated.hits.push(report.hits[1].clone());
+        for html in [false, true] {
+            let section = omgs::report::sensor_section(Some(&repeated), html);
+            assert_eq!(section.matches("2 Semgrep rule name(s)").count(), 1);
+            assert!(section.contains("1.190.0"));
+        }
+        assert!(!report.gaps.iter().any(|g| g.contains("1.190.0")));
+        assert_eq!(report.hits[3].rule, "other.sink");
+        assert!(report.hits[1..3]
+            .iter()
+            .all(|h| h.rule.starts_with("opaque:")));
+        assert_ne!(report.hits[1].rule, report.hits[2].rule);
+        for artifact in ["sensors.json", "coverage-ledger.json"] {
+            let text = std::fs::read_to_string(run.join(artifact)).unwrap();
+            assert!(!text.contains("private.fixture") && !text.contains("/private/fixture"));
+        }
+    }
+}
+
+#[test]
 fn semgrep_parse_warning_preserves_other_hits_but_blocks_completion() {
     if !ready() {
         return;
@@ -1774,7 +1887,7 @@ fn semgrep_parse_warning_preserves_other_hits_but_blocks_completion() {
     let f = Fixture::new();
     std::fs::write(f.target.join("broken.swift"), "func {").unwrap();
     let mut output = json!({
-        "results":[{"check_id":"other-rule","path":"src/main.rs","start":{"line":1}}],
+        "results":[{"check_id":"@ROOT@other-rule","path":"src/main.rs","start":{"line":1}}],
         "errors":[{"code":3,"level":"warn","type":"Syntax error","path":"broken.swift","message":"raw-secret-must-never-be-stored�\n\u{001b}"}]
     });
     f.tool("semgrep", &output.to_string(), 3);
@@ -2748,7 +2861,7 @@ fn combined_artifact_limits_retain_other_tools_and_block_all_semgrep_input() {
     std::fs::remove_file(f.target.join("large.csv")).unwrap();
     f.tool("trufflehog", &truffle("src/main.rs").to_string(), 0);
     let results: Vec<_> = (1..=8)
-        .map(|line| json!({"check_id":"kept","path":"src/main.rs","start":{"line":line}}))
+        .map(|line| json!({"check_id":"@ROOT@kept","path":"src/main.rs","start":{"line":line}}))
         .collect();
     f.tool("semgrep", &json!({"results":results}).to_string(), 0);
     let full = f.init("full");

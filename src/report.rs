@@ -1820,6 +1820,9 @@ pub fn sensor_section(report: Option<&crate::sensors::SensorsReport>, html: bool
             lines.push("Large inputs are scanned in batches. Rules that join files across batches can miss matches.".into());
         }
     }
+    if let Some(note) = report.opaque_semgrep_note() {
+        lines.push(note);
+    }
     for hit in &report.hits {
         if hit.tool == "osv-scanner" && hit.package.is_some() {
             continue;

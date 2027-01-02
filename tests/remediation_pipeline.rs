@@ -329,7 +329,7 @@ impl Fixture {
         let mut f = finding("sensor_hit", name);
         f.fingerprint = ID.into();
         let report = json!({"tools_run":["semgrep"],"tools_unavailable":[],"hits":[{
-            "tool":"semgrep","file":name,"rule":"sink","vendored":false,"class":"code","occurrence":"a".repeat(64),"fingerprint":"example"
+            "tool":"semgrep","semgrep_secret":false,"file":name,"rule":"sink","vendored":false,"class":"code","occurrence":"a".repeat(64),"fingerprint":"example"
         }]});
         omgs::platform::write_private_new(&run.join("sensors.json"), report.to_string().as_bytes())
             .unwrap();
@@ -702,6 +702,30 @@ fn report_gate_requires_success_and_ignores_line_drift() {
     assert_eq!(check(&report, true), Outcome::Pass);
     assert!(matches!(check(&report, false), Outcome::Fail(_)));
     report.hits.clear();
+    let mut legacy = old.clone();
+    legacy.semgrep_secret = None;
+    report.gaps.push("semgrep: skipped inputs".into());
+    legacy.rule = "private.fixture.sink".into();
+    assert!(
+        matches!(remediation::check_report(&[&legacy], &report, false), Outcome::Unavailable(reason) if reason.contains("rerun"))
+    );
+    let mut gate = remediation::ReportVerifier::new(|_: &Path, _: &[&omgs::sensors::SensorHit]| {
+        panic!("legacy hit must refuse before scanning")
+    });
+    assert!(
+        matches!(gate.check(&x.run, &x.target, Check::Sensor(&[&legacy]), true),Outcome::Unavailable(reason) if reason.contains("rerun"))
+    );
+    report.gaps.clear();
+    let mut opaque = old.clone();
+    opaque.rule = "opaque:abc".into();
+    assert!(
+        matches!(remediation::check_report(&[&opaque], &report, false),Outcome::Unavailable(reason) if reason.contains("1.190.0"))
+    );
+    report.hits.push(opaque);
+    assert!(
+        matches!(check(&report, false),Outcome::Unavailable(reason) if reason.contains("1.190.0"))
+    );
+    report.hits[0].file = "unrelated.rs".into();
     assert_eq!(check(&report, false), Outcome::Pass);
     report.gaps.push("gitleaks: not present on PATH".into());
     assert_eq!(check(&report, false), Outcome::Pass);
@@ -1002,17 +1026,119 @@ fn review_locked_second_write_rolls_back() {
 }
 
 #[test]
+fn relocation_counts_distinct_hits_per_issue_and_file() {
+    use omgs::sensors::{deduplicate_hits, PackageIdentity, SensorHit, SensorsReport};
+    let x = Fixture::new("source", false);
+    let initial = omgs::sensors::read_report(&x.run).unwrap().unwrap();
+    for tool in ["semgrep", "gitleaks", "trufflehog", "osv-scanner"] {
+        let mut original = initial.hits[0].clone();
+        original.tool = tool.into();
+        if tool == "osv-scanner" {
+            original.package = Some(PackageIdentity {
+                name: "Some_Pkg".into(),
+                ecosystem: "PyPI".into(),
+                version: "1".into(),
+            });
+            original.occurrence = None;
+        }
+        let mut before = initial.clone();
+        before.tools_run = vec![tool.into()];
+        let mut other = original.clone();
+        other.file = "other".into();
+        // Repeated output across batches is a single retained match.
+        before.hits = vec![original.clone(), other.clone(), other.clone()];
+        deduplicate_hits(&mut before.hits);
+        assert_eq!(before.hits.len(), 2);
+        let mut after = before.clone();
+        after
+            .osv_extracted
+            .record("source", "PyPI", "some-pkg", "2");
+        other.line = Some(12);
+        after.hits = vec![other.clone()];
+        let verify = |after: SensorsReport| {
+            let mut reports = [before.clone(), after].into_iter();
+            let mut gate = remediation::ReportVerifier::new(move |_: &Path, _: &[&SensorHit]| {
+                Ok(reports.next().unwrap())
+            });
+            let check = Check::Sensor(&[&original]);
+            assert_eq!(gate.check(&x.run, &x.target, check, true), Outcome::Pass);
+            gate.check(&x.run, &x.target, check, false)
+        };
+        assert_eq!(verify(after.clone()), Outcome::Pass, "{tool}");
+        let mut additional = other.clone();
+        if let Some(pkg) = &mut additional.package {
+            pkg.version = "3".into();
+            pkg.name = "some-pkg".into();
+        } else {
+            additional.occurrence = Some("b".repeat(64));
+        }
+        after.hits.push(additional);
+        deduplicate_hits(&mut after.hits);
+        assert!(matches!(verify(after.clone()), Outcome::Fail(_)), "{tool}");
+        let unrelated = after.hits.last_mut().unwrap();
+        if let Some(pkg) = &mut unrelated.package {
+            pkg.name = "another".into();
+        } else {
+            unrelated.rule = "another".into();
+        }
+        assert_eq!(verify(after), Outcome::Pass, "{tool}");
+    }
+}
+
+#[test]
+fn verification_requires_complete_baseline_and_classified_fresh_hits() {
+    let x = Fixture::new("source", false);
+    let mut report = omgs::sensors::read_report(&x.run).unwrap().unwrap();
+    let first = report.hits[0].clone();
+    let mut second = first.clone();
+    second.line = Some(10);
+    second.occurrence = Some("b".repeat(64));
+    let originals = [&first, &second];
+    let check = |r: &omgs::sensors::SensorsReport, baseline| {
+        remediation::check_report(&originals, r, baseline)
+    };
+    assert!(matches!(check(&report, true), Outcome::Fail(_)));
+    report.hits.push(second.clone());
+    report.gaps.push("semgrep: partial results".into());
+    assert!(matches!(check(&report, true), Outcome::Unavailable(_)));
+    report.gaps.clear();
+    assert_eq!(check(&report, true), Outcome::Pass);
+    // Fixing just one occurrence or moving the other within the file is insufficient.
+    report.hits.remove(0);
+    report.hits[0].line = Some(99);
+    assert!(matches!(check(&report, false), Outcome::Fail(_)));
+    report.hits[0].file = "unrelated".into();
+    report.hits[0].rule = "other".into();
+    report.hits[0].semgrep_secret = None;
+    for baseline in [false, true] {
+        assert!(
+            matches!(check(&report,baseline), Outcome::Unavailable(reason) if reason.contains("classification"))
+        );
+    }
+}
+
+#[test]
 fn review_deleted_or_relocated_hits() {
     use omgs::sensors::{SensorHit, SensorsReport};
     let x = Fixture::new("package-lock.json", false);
     let initial = omgs::sensors::read_report(&x.run).unwrap().unwrap();
     let mut moved = initial.hits[0].clone();
     moved.file = "yarn.lock".into();
-    for case in ["existing", "relocated", "deleted"] {
+    for case in [
+        "existing",
+        "relocated",
+        "existing-opaque",
+        "new-opaque",
+        "deleted",
+    ] {
+        let mut moved = moved.clone();
+        if case.ends_with("-opaque") {
+            moved.rule = "opaque:abc".into();
+        }
         let mut baseline = initial.clone();
         let mut after = initial.clone();
         after.hits.clear();
-        if case == "existing" {
+        if case.starts_with("existing") {
             baseline.hits.push(moved.clone())
         }
         if case != "deleted" {
@@ -1029,7 +1155,11 @@ fn review_deleted_or_relocated_hits() {
             fs::remove_file(x.target.join("package-lock.json")).unwrap()
         }
         let result = gate.check(&x.run, &x.target, check, false);
-        assert_eq!(result == Outcome::Pass, case == "existing", "{case}");
+        assert_eq!(
+            result == Outcome::Pass,
+            case.starts_with("existing"),
+            "{case}"
+        );
     }
 }
 
@@ -1037,6 +1167,21 @@ fn review_deleted_or_relocated_hits() {
 fn review_secret_attribution_precedes_narrowing() {
     let x = Fixture::new("package.json", false);
     let mut report = omgs::sensors::read_report(&x.run).unwrap().unwrap();
+    for rule in [
+        "csrf-token-missing",
+        "passport-session",
+        "jwt-none-alg",
+        "bearer-log",
+        "pass.token.sink",
+    ] {
+        report.hits[0].semgrep_secret = Some(true);
+        report.hits[0].rule = rule.into();
+        assert_ne!(classify(&x.f, None, Some(&report)), GuidedChecklist);
+    }
+    report.hits[0].rule = "sink".into();
+    report.hits[0].semgrep_credential = true;
+    assert_eq!(classify(&x.f, None, Some(&report)), GuidedChecklist);
+    report.hits[0].semgrep_credential = false;
     let mut secret = report.hits[0].clone();
     for rule in [
         "detected-aws-access-key-id-value",

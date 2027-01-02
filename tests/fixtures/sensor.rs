@@ -86,8 +86,16 @@ fn main() {
         35,
     );
     check(fs::read(target.join("../outside")).is_err(), 36);
+    let mut prefix = String::new();
     if tool == "semgrep" {
         let config = &args[args.iter().position(|a| a == "--config").unwrap() + 1];
+        let path = std::path::Path::new(config);
+        let root = if path.is_dir() { path } else { path.parent().unwrap() };
+        for part in root.iter() {
+            if part == std::path::MAIN_SEPARATOR_STR { continue; }
+            prefix.extend(part.to_str().unwrap().chars().filter(|c| c.is_ascii_alphanumeric() || "._-".contains(*c)));
+            prefix.push('.');
+        }
         if fs::read_to_string(config).unwrap_or_default() == "batch fixture" {
             assert_eq!(&args[..11], &["scan","--max-target-bytes=1000000","--json","--strict","--quiet","--metrics=off","--disable-version-check","--disable-nosem","--no-git-ignore","--max-memory=512","--jobs=1"]);
             assert_eq!(args.len(),14);
@@ -106,7 +114,7 @@ fn main() {
                 "overflow" => { println!("{}", "x".repeat(5<<20)); return; }
                 _ => {}
             }
-            println!(r#"{{"results":[{{"check_id":"group-{}","path":"{}","start":{{"line":1}}}},{{"check_id":"duplicate","path":"0000.rs","start":{{"line":1}}}}],"errors":[]}}"#, names.len(), first);
+            println!(r#"{{"results":[{{"check_id":"{prefix}group-{}","path":"{}","start":{{"line":1}}}},{{"check_id":"{prefix}duplicate","path":"0000.rs","start":{{"line":1}}}}],"errors":[]}}"#, names.len(), first);
             return;
         }
     }
@@ -245,7 +253,7 @@ fn main() {
     }
     print!(
         "{}",
-        fs::read_to_string(fixture("json")).unwrap()
+        fs::read_to_string(fixture("json")).unwrap().replace("@ROOT@", &prefix)
     );
     std::process::exit(mode.parse().unwrap_or(0));
 }

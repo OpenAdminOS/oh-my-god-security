@@ -7,6 +7,12 @@ use std::path::Path;
 pub struct SensorHit {
     pub tool: String,
     pub rule: String,
+    /// Classified before removing the rules root. Absent on pre-normalization hits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semgrep_secret: Option<bool>,
+    /// Narrower evidence for credential rotation, independent of source sharing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub semgrep_credential: bool,
     pub file: String,
     pub line: Option<u64>,
     pub vendored: bool,
@@ -24,6 +30,19 @@ pub struct SensorHit {
     /// hit stream before deduplication, never to secret-bearing match text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duplicate_sources: Option<DuplicateSources>,
+}
+
+impl SensorHit {
+    pub(crate) fn opaque_semgrep(&self) -> bool {
+        self.tool == "semgrep" && self.rule.starts_with("opaque:")
+    }
+
+    pub(crate) fn indicates_secret(&self) -> bool {
+        matches!(self.tool.as_str(), "gitleaks" | "trufflehog")
+            || (self.tool == "semgrep"
+                && (self.semgrep_secret != Some(false)
+                    || crate::orchestrator::secret_rule(&self.rule)))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -131,6 +150,14 @@ pub fn deduplicate_hits(hits: &mut Vec<SensorHit>) {
         }
         if let Some(&(position, first_index)) = seen.get(&hit.fingerprint) {
             let first: &mut SensorHit = &mut unique[position];
+            if hit.tool == "semgrep" {
+                first.semgrep_secret = match (first.semgrep_secret, hit.semgrep_secret) {
+                    (Some(true), _) | (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                };
+                first.semgrep_credential |= hit.semgrep_credential;
+            }
             // The same version can appear in both runtime and dev groups.
             if let Some(a) = &mut first.advisory {
                 a.development_only &= hit.advisory.as_ref().is_some_and(|b| b.development_only);
@@ -341,6 +368,75 @@ pub fn publish_retained<'a>(
     Ok(report)
 }
 
+// Semgrep's rule_lang.convert_config_id_to_prefix uses parent components
+// relative to cwd when possible. MXC runs in disjoint private scratch, so
+// the canonical config passed to --config always contributes its full path.
+fn semgrep_prefix(root: &str, windows: bool) -> String {
+    let path = if windows {
+        root.replace('\\', "/")
+    } else {
+        root.to_owned()
+    };
+    let dotted = if windows && path.starts_with("//") {
+        // pathlib treats the entire UNC share as one anchor.
+        let mut parts = path[2..].splitn(3, '/');
+        format!(
+            "{}{}.{}",
+            parts.next().unwrap_or_default(),
+            parts.next().unwrap_or_default(),
+            parts.next().unwrap_or_default().replace('/', ".")
+        )
+    } else {
+        path.replace('/', ".")
+    };
+    let mut prefix = dotted.trim_start_matches('.').to_owned();
+    if !prefix.is_empty() && !path.ends_with('/') {
+        prefix.push('.');
+    }
+    prefix.retain(rule_char);
+    prefix
+}
+
+fn rule_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
+}
+
+// A provider must not see potentially sensitive source. Advising rotation
+// requires stronger evidence than words like "token" or "pass" alone.
+pub(crate) fn credential_rule(raw: &str) -> bool {
+    let rule = raw.to_ascii_lowercase().replace('_', "-");
+    rule.rsplit('.').next().unwrap().starts_with("detected-")
+        || (rule.contains("detected-") && (rule.contains("-token") || rule.contains("-key")))
+        || ((rule.contains("hardcoded") || rule.contains("hard-coded"))
+            && ["key", "token", "jwt"].iter().any(|k| rule.contains(k)))
+        || "access-key secret credential password api-key access-token private-key"
+            .split_whitespace()
+            .any(|key| rule.contains(key))
+}
+
+fn identify_semgrep(
+    hit: &mut SensorHit,
+    item: &serde_json::Value,
+    prefix: Option<&str>,
+    identities: &OccurrenceCoordinator,
+) {
+    let raw = item["check_id"].as_str().unwrap_or("unknown");
+    hit.semgrep_secret = Some(crate::orchestrator::secret_rule(raw));
+    hit.semgrep_credential = credential_rule(raw);
+    // A colon cannot occur in a valid rule ID. This keeps mismatched or
+    // untrusted IDs disjoint from every stripped name, even across batches.
+    hit.rule = prefix
+        .and_then(|p| raw.strip_prefix(p))
+        .filter(|id| !id.is_empty() && id.chars().all(rule_char))
+        .map_or_else(
+            || format!("opaque:{}", crate::sha256::digest(raw.as_bytes())),
+            str::to_owned,
+        );
+    let mut normalized = item.clone();
+    normalized["check_id"] = serde_json::Value::String(hit.rule.clone());
+    identities.identify(hit, &normalized);
+}
+
 /// Extract rule/file/line metadata from a semgrep JSON report. Split out so the
 /// parser is unit-testable without a semgrep install.
 pub fn parse_semgrep(
@@ -356,6 +452,9 @@ pub fn parse_semgrep(
         return;
     };
     for item in results {
+        if !item.is_object() {
+            continue;
+        }
         let file = item
             .get("path")
             .and_then(|v| v.as_str())
@@ -372,7 +471,7 @@ pub fn parse_semgrep(
                 .and_then(|v| v.as_u64()),
             target,
         ) {
-            identities.identify(&mut hit, item);
+            identify_semgrep(&mut hit, item, None, identities);
             report.hits.push(hit);
         }
     }
@@ -506,6 +605,8 @@ fn metadata_hit(
     let mut hit = SensorHit {
         tool: tool.into(),
         rule: crate::platform::escape_controls(rule),
+        semgrep_secret: None,
+        semgrep_credential: false,
         file: crate::platform::escape_controls(&crate::paths::display(relative)),
         line,
         vendored: class == crate::paths::Class::Vendored,
@@ -737,6 +838,17 @@ impl SensorsReport {
             .any(|gap| gap.starts_with(PARTIAL_SEMGREP) && gap.contains(RETAINED_LIMIT))
     }
 
+    pub fn opaque_semgrep_note(&self) -> Option<String> {
+        let count = self
+            .hits
+            .iter()
+            .filter(|h| h.opaque_semgrep())
+            .map(|h| &h.rule)
+            .collect::<BTreeSet<_>>()
+            .len();
+        (count > 0).then(|| format!("{count} Semgrep rule name(s) could not be made relative. Check the Semgrep version (tested with 1.190.0)."))
+    }
+
     pub fn semgrep_partial(&self) -> bool {
         self.gaps.iter().any(|gap| gap.starts_with(PARTIAL_SEMGREP))
     }
@@ -937,6 +1049,7 @@ fn retained_batch(
 
 #[derive(Default)]
 struct SemgrepResults {
+    prefix: Option<String>,
     retained_bytes: usize,
     parsed: BTreeSet<String>,
     incomplete: BTreeSet<String>,
@@ -1021,8 +1134,15 @@ impl SemgrepResults {
                 }
             }
         }
-        let hits = simple_hits_from_value("semgrep", &doc, target, identities, &mut dropped)
-            .map_err(|_| malformed())?;
+        let hits = simple_hits_from_value(
+            "semgrep",
+            &doc,
+            target,
+            identities,
+            &mut dropped,
+            self.prefix.as_deref(),
+        )
+        .map_err(|_| malformed())?;
         let (hits, bytes) =
             retained_batch(hits, retained_limit().saturating_sub(self.retained_bytes))?;
         self.retained_bytes += bytes;
@@ -1167,6 +1287,20 @@ fn run_offline(
             return;
         }
     };
+    let prefix = rules.as_ref().and_then(|path| {
+        let root = if path.is_dir() {
+            path
+        } else if path.is_file() {
+            path.parent()?
+        } else {
+            return None;
+        };
+        root.to_str()?;
+        Some(semgrep_prefix(
+            &crate::platform::mxc_path(root),
+            cfg!(windows),
+        ))
+    });
     let mut readonly = Vec::new();
     let mut env = Vec::new();
     let mut args: Vec<String> = match (tool, rules) {
@@ -1272,7 +1406,10 @@ fn run_offline(
         },
     };
     if tool == "semgrep" {
-        let mut merged = SemgrepResults::default();
+        let mut merged = SemgrepResults {
+            prefix,
+            ..Default::default()
+        };
         let mut gaps = Vec::new();
         let result = crate::sandbox::scan_batches(
             target,
@@ -1390,7 +1527,7 @@ fn simple_hits_with_identity(
     dropped: &mut usize,
 ) -> Result<Vec<SensorHit>, ()> {
     let v = crate::shape::strict_json(output).map_err(|_| ())?;
-    simple_hits_from_value(tool, &v, target, identities, dropped)
+    simple_hits_from_value(tool, &v, target, identities, dropped, None)
 }
 
 fn simple_hits_from_value(
@@ -1399,6 +1536,7 @@ fn simple_hits_from_value(
     target: &(impl HitTarget + ?Sized),
     identities: &mut OccurrenceCoordinator,
     dropped: &mut usize,
+    prefix: Option<&str>,
 ) -> Result<Vec<SensorHit>, ()> {
     let items = if tool == "semgrep" {
         array(field(v, "results")?)?
@@ -1432,7 +1570,11 @@ fn simple_hits_from_value(
         // Semgrep paths in the disposable copy are returned relative to the
         // scan root by requesting a relative target from that copy's parent.
         let mut hit = metadata_hit(tool, rule, file, Some(line), target)?;
-        identities.identify(&mut hit, item);
+        if tool == "semgrep" {
+            identify_semgrep(&mut hit, item, prefix, identities);
+        } else {
+            identities.identify(&mut hit, item);
+        }
         hits.push(hit);
     }
     Ok(hits)
@@ -1690,6 +1832,38 @@ mod offline_tests {
             exit,
             dropped,
         )
+    }
+
+    #[test]
+    fn semgrep_root_does_not_enter_occurrence_or_fingerprint() {
+        let mut ids = OccurrenceCoordinator::new().unwrap();
+        let mut expected = None;
+        for (root, windows, prefix) in [
+            ("/.hidden/a.b c/rules", false, "hidden.a.bc.rules."),
+            ("/opt/one/.hidden/é !", false, "opt.one..hidden.."),
+            (r"C:\Users\A B\.rules", true, "C.Users.AB..rules."),
+            (r"\\host\share\rules", true, "hostshare.rules."),
+        ] {
+            assert_eq!(semgrep_prefix(root, windows), prefix);
+            let mut merged = SemgrepResults {
+                prefix: Some(semgrep_prefix(root, windows)),
+                ..Default::default()
+            };
+            let doc = json!({"results":[{"check_id":format!("{prefix}js.lang.sink"),"path":"a.rs","start":{"line":1}}]});
+            merged
+                .accept(
+                    &[],
+                    &BTreeSet::new(),
+                    &doc.to_string(),
+                    0,
+                    &Path::new("target").to_owned(),
+                    &mut ids,
+                )
+                .unwrap();
+            let hit = merged.hits.pop().unwrap();
+            assert_eq!(hit.rule, "js.lang.sink");
+            assert_eq!(expected.get_or_insert_with(|| hit.clone()), &hit);
+        }
     }
 
     #[test]
@@ -2242,6 +2416,43 @@ mod offline_tests {
     }
 
     #[test]
+    fn semgrep_duplicate_classes_fail_closed_in_either_order() {
+        let mut hit = metadata_hit("semgrep", "sink", "a.rs", Some(1), Path::new(".")).unwrap();
+        hit.occurrence = Some("a".repeat(64));
+        for (a, b, expected) in [
+            (Some(false), Some(true), Some(true)),
+            (None, Some(true), Some(true)),
+            (None, Some(false), None),
+        ] {
+            for (first, second) in [(a, b), (b, a)] {
+                let mut hits = vec![hit.clone(), hit.clone()];
+                hits[0].semgrep_secret = first;
+                hits[1].semgrep_secret = second;
+                hits[1].semgrep_credential = true;
+                deduplicate_hits(&mut hits);
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].semgrep_secret, expected);
+                assert!(hits[0].indicates_secret() && hits[0].semgrep_credential);
+            }
+        }
+    }
+
+    #[test]
+    fn semgrep_sharing_and_rotation_are_separate_decisions() {
+        for rule in [
+            "csrf-token-missing",
+            "passport-session",
+            "jwt-none-alg",
+            "bearer-log",
+            "pass.token.sink",
+        ] {
+            assert!(crate::orchestrator::secret_rule(rule));
+            assert!(!credential_rule(rule));
+        }
+        assert!(credential_rule("generic.secrets.sink"));
+    }
+
+    #[test]
     fn legacy_line_only_identity_requires_regeneration_without_merging() {
         let hit = metadata_hit(
             "gitleaks",
@@ -2690,7 +2901,7 @@ mod offline_tests {
         assert!(!markdown.contains(['\r', '\u{1b}']));
         // Backticks, HTML and Markdown are literal inside the longer span.
         assert!(markdown.contains("<img"));
-        assert!(markdown.contains("<script>"));
+        assert!(!markdown.contains("<script>"));
         assert_eq!(
             markdown
                 .lines()

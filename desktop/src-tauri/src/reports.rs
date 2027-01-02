@@ -284,6 +284,7 @@ pub fn load(job: &Job, r: &Request) -> Result<Value> {
             "dependencyUnits":dependency_units,
             "dependencyHeaders":omgs::dependencies::HEADERS,
             "dependencyWarning":omgs::dependencies::WARNING,
+            "opaqueSemgrepNote":sensors.as_ref().and_then(omgs::sensors::SensorsReport::opaque_semgrep_note),
             "signals":sensors.map(|s|s.hits.into_iter().filter(|h| h.tool != "osv-scanner").collect::<Vec<_>>()).unwrap_or_default()
         });
         sanitize(&mut data);
@@ -340,6 +341,32 @@ mod tests {
             .as_str()
             .unwrap()
             .ends_with("(demo 1.0.0 · TEST-1), note: Needs review"));
+    }
+
+    #[test]
+    fn opaque_note_is_separate_from_signals_and_gaps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = Request {
+            run: tmp.path().canonicalize().unwrap(),
+            ..Default::default()
+        };
+        let hit = |line| {
+            json!({"tool":"semgrep","rule":"opaque:abc","file":"a.rs","line":line,"vendored":false,
+            "class":"code","occurrence":"a".repeat(64),"fingerprint":"fixture","semgrep_secret":false})
+        };
+        fs::write(
+            r.run.join("sensors.json"),
+            json!({"tools_run":["semgrep"],"tools_unavailable":[],"hits":[hit(1),hit(2)]})
+                .to_string(),
+        )
+        .unwrap();
+        let data = load(&Job::default(), &r).unwrap();
+        assert_eq!(data["signals"].as_array().unwrap().len(), 2);
+        assert_eq!(data["gaps"], json!([]));
+        assert!(data["opaqueSemgrepNote"]
+            .as_str()
+            .unwrap()
+            .starts_with("1 Semgrep rule name"));
     }
 
     #[test]

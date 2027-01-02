@@ -35,6 +35,18 @@
   As before, damage to or removal of one entry can go undetected if another
   entry keeps the distinct version count unchanged.
 
+- Semgrep rule names now omit the local rules directory. Names and hit
+  fingerprints differ from older runs. Rerun the audit before verifying
+  a Semgrep fix from an older run. Do not open runs created with this version
+  in an older version. It ignores the stored secret classification and may
+  send sensitive source to a provider.
+- `orchestrate --fix` with a provider refuses to share files with Semgrep
+  hits from older runs until a fresh audit records their classification.
+- Fix verification now rejects an increase in matches for the same rule
+  in another file, even if that file already had a match. OSV matches are
+  counted separately for each package and advisory.
+- `orchestrate --fix` with a provider refuses to send source when Semgrep
+  results were dropped for size. Rerun the audit with smaller inputs.
 - Keep Semgrep hits when strict mode reports only target parse warnings.
   This includes YAML templates and mixed-language failures. Ambiguous identifiers
   produce a counted gap without dropping other hits. Reports name affected files even when quoted source contains invalid bytes.
