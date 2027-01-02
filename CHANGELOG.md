@@ -55,6 +55,12 @@
   reason. Label withdrawn advisories and read package-specific severity.
 - List blocked and deferred units with their reasons in concise Markdown reports.
   Show omitted counts and point to the ledger for the complete list.
+- Preserve proof and replay verdicts when output readers close. Refuse tier 2
+  approval if the consent preview or prompt cannot be written.
+- Restore parseable JSON for cleanup and contract displays and mark each
+  captured line in proof, replay and live doctor diagnostics.
+- Explain when a host tool or its symlink target is outside the sandbox’s
+  readable folders in both doctor modes.
 - Fixed remediation exports without a patch to report the remediation status
   and point to the saved fix proposal.
 - Enforced target scope for `orchestrate --fix`. Repeat `--check-cmd` to verify

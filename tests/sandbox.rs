@@ -563,6 +563,92 @@ fn setsid_escape_is_killed_reported_and_fails_the_run() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[cfg(unix)]
+#[test]
+fn prove_quotes_output_and_retains_status_when_reader_closes() {
+    if !mxc_ready() {
+        return;
+    }
+    let d = scratch("prove-pipe");
+    let args = ["prove", "--cmd", "printf 'first\\nexit 1\\nlast'"];
+    let normal = omgs(&d, &args);
+    assert!(normal.status.success(), "{}", text(&normal));
+    let stdout = std::str::from_utf8(&normal.stdout).unwrap();
+    assert!(stdout.lines().all(|line| line.starts_with("  | ")));
+    assert!(stdout.contains("  | first\n  | exit 1\n  | last\n"));
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"))
+        .args(args)
+        .env("OMGS_HOME", &d)
+        .env(
+            "OMGS_MXC_EXEC",
+            omgs::sandbox::locate_executor().unwrap().path,
+        )
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let closed = child.wait_with_output().unwrap();
+    assert_eq!(closed.status.code(), Some(0), "{}", text(&closed));
+    assert!(String::from_utf8_lossy(&closed.stderr)
+        .lines()
+        .any(|line| line.starts_with("proof record: ")));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[cfg(unix)]
+#[test]
+fn prove_preserves_failure_when_both_readers_close() {
+    if !mxc_ready() {
+        return;
+    }
+    let d = scratch("prove-closed");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"))
+        .args(["prove", "--cmd", "echo output; exit 1"])
+        .env("OMGS_HOME", &d)
+        .env(
+            "OMGS_MXC_EXEC",
+            omgs::sandbox::locate_executor().unwrap().path,
+        )
+        .stdout(writer.try_clone().unwrap())
+        .stderr(writer)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[cfg(unix)]
+#[test]
+fn providers_json_reports_unwritable_stdout() {
+    let d = scratch("providers-stdout");
+    use std::io::Write;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    // Keep the reader open so the next write fails with WouldBlock, not BrokenPipe.
+    let (_reader, mut writer) = UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    while let Ok(n) = writer.write(&[0; 8192]) {
+        assert_ne!(n, 0);
+    }
+    assert_eq!(
+        writer.write(b"x").unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"))
+        .args(["providers", "--json"])
+        .env("OMGS_HOME", &d)
+        .stdout(OwnedFd::from(writer))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot write stdout"));
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// The unlinked record a prove run printed the path of.
 fn record_from(output: &str) -> serde_json::Value {
     let line = output

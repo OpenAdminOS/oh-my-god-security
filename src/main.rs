@@ -281,6 +281,9 @@ fn main() -> ExitCode {
         cli_error(&e);
         return ExitCode::from(2);
     }
+    if cmd == "prove" {
+        return omgs::out::with_proof_diagnostics(|| finish(cmd_prove(rest)));
+    }
     let result: Result<(), String> = match cmd {
         "--help" | "-h" | "help" => {
             usage();
@@ -304,7 +307,6 @@ fn main() -> ExitCode {
         "findings" => cmd_findings(rest),
         "fingerprint" => cmd_fingerprint(rest),
         "bench" => cmd_bench(rest),
-        "prove" => cmd_prove(rest),
         "approve" => cmd_approve(rest),
         "report" => cmd_report(rest),
         "handoff" => cmd_handoff(rest),
@@ -327,6 +329,10 @@ fn main() -> ExitCode {
         "doctor" => cmd_doctor(rest),
         other => Err(format!("unknown command '{other}'")),
     };
+    finish(result)
+}
+
+fn finish(result: Result<(), String>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -343,8 +349,7 @@ fn main() -> ExitCode {
 }
 
 fn cmd_providers(args: &[String]) -> Result<(), String> {
-    omgs::providers::diagnostics(has(args, "--json"), false);
-    Ok(())
+    omgs::providers::diagnostics(has(args, "--json"), false)
 }
 
 fn cmd_orchestrate(args: &[String]) -> Result<(), String> {
@@ -1332,7 +1337,7 @@ fn cmd_prove(args: &[String]) -> Result<(), String> {
             admission.finish()?;
         }
     }
-    omgs::out::text(&record.output);
+    omgs::out::proof_output(&record.output);
     omgs::out::err(&format!(
         "sandbox: MXC {} ({}), executor {} sha256 {}",
         omgs::sandbox::MXC_VERSION,
@@ -1466,6 +1471,41 @@ fn cmd_prove(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn doctor_tool_warning(name: &str, path: &Path, roots: &[PathBuf], os: &str) -> Option<String> {
+    if roots.is_empty() {
+        return None;
+    }
+    let folder = path.parent()?.canonicalize().ok()?;
+    let real = path.canonicalize().ok()?;
+    let target = real.parent()?;
+    let outside = |dir: &Path| !roots.iter().any(|root| dir.starts_with(root));
+    let blocked = match (outside(&folder), outside(target)) {
+        (true, true) if folder != target => format!(
+            "{} and symlink target folder {}",
+            omgs::platform::mxc_path(&folder),
+            omgs::platform::mxc_path(target)
+        ),
+        (true, _) => omgs::platform::mxc_path(&folder),
+        (false, true) => format!("symlink target folder {}", omgs::platform::mxc_path(target)),
+        _ => return None,
+    };
+    let hint = match os {
+        "macos" => {
+            "a Homebrew installation under /opt/homebrew with its command in /opt/homebrew/bin"
+        }
+        "windows" => "a supported toolchain directory under Program Files on the sandbox PATH",
+        _ => "a system installation in /usr/bin or /usr/local/bin",
+    };
+    let cargo_hint = if name == "cargo" && os != "windows" {
+        " or ~/.cargo/bin"
+    } else {
+        ""
+    };
+    Some(format!(
+        "{name} on host PATH but may be missing from the sandbox PATH or outside the granted folders: {blocked}. Use {hint}{cargo_hint}."
+    ))
+}
+
 fn doctor_probe_command(_os: &str, name: &str) -> String {
     // Use the same PATH lookup as proof commands, including Apple's compiler
     // shims. A working direct compiler does not establish shim readiness.
@@ -1485,13 +1525,6 @@ fn doctor_probe_timeout_ms(os: &str, name: &str) -> u64 {
     } else {
         3_000
     }
-}
-
-fn doctor_tool_failure(name: &str, reason: &str) -> String {
-    format!(
-        "{name} on host PATH but failed to launch inside MXC\n  reason: {}",
-        omgs::platform::escape_controls(reason)
-    )
 }
 
 fn doctor_probe_result(run: &omgs::supervise::Supervised) -> Result<(), String> {
@@ -1596,7 +1629,7 @@ fn cmd_doctor_inner(args: &[String], remaining: &mut Vec<String>) -> Result<(), 
         std::env::consts::ARCH
     ));
     omgs::out::line(&format!("data directory: {}", data_dir().display()));
-    omgs::providers::diagnostics(false, true);
+    omgs::providers::diagnostics(false, true)?;
     if os == "windows" {
         omgs::out::line(&format!("note: {}", omgs::sandbox::windows_build_report()));
     }
@@ -1667,18 +1700,20 @@ fn cmd_doctor_inner(args: &[String], remaining: &mut Vec<String>) -> Result<(), 
     if let Some(why) = omgs::sandbox::tier2_unavailable(os) {
         omgs::out::line(&why);
     }
-    let found = |names: &[&str]| -> Vec<String> {
-        names
-            .iter()
-            .filter(|n| which(n).is_some())
-            .map(|n| n.to_string())
-            .collect()
-    };
-    let tools = found(DOCTOR_TOOLS);
-    for name in DOCTOR_TOOLS {
-        if !tools.iter().any(|t| t == name) {
+    let roots: Vec<_> = omgs::sandbox::doctor_roots(os, omgs::platform::home().as_deref())
+        .into_iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .collect();
+    let mut tools = Vec::new();
+    for &name in DOCTOR_TOOLS {
+        if let Some(path) = which(name) {
+            tools.push(name);
+            if let Some(warning) = doctor_tool_warning(name, &path, &roots, os) {
+                omgs::out::line(&warning);
+            }
+        } else {
             omgs::out::line(&format!("{name} not on host PATH"));
-            remaining.retain(|probe| probe != name);
+            remaining.retain(|probe| *probe != name);
         }
     }
     omgs::out::line(&format!(
@@ -1780,7 +1815,7 @@ fn cmd_doctor_inner(args: &[String], remaining: &mut Vec<String>) -> Result<(), 
             || !outcome.run.survivors.is_empty()
         {
             omgs::out::line("live check FAILED: the probe did not run (it could not read its own workspace). Its output:");
-            omgs::out::line(&(omgs::proof::redact(&out)));
+            omgs::out::captured(&omgs::proof::redact(&out));
             for g in &outcome.gaps {
                 omgs::out::line(&format!("  note: {}", omgs::platform::escape_controls(g)));
             }
@@ -1815,7 +1850,7 @@ fn cmd_doctor_inner(args: &[String], remaining: &mut Vec<String>) -> Result<(), 
             ));
         }
         let mut inside = Vec::new();
-        for name in &tools {
+        for name in tools {
             // Per-tool limits share the overall preparation and probe budget.
             if let Err(error) = omgs::supervise::check_interrupted() {
                 let _ = std::fs::remove_dir_all(&probe);
@@ -1844,11 +1879,14 @@ fn cmd_doctor_inner(args: &[String], remaining: &mut Vec<String>) -> Result<(), 
                 let _ = std::fs::remove_dir_all(&probe);
                 return Err("__EXIT1__".into());
             }
-            remaining.retain(|probe| probe != name);
+            remaining.retain(|probe| *probe != name);
             match result {
-                Ok(()) => inside.push(name.as_str()),
+                Ok(()) => inside.push(name),
                 Err(reason) => {
-                    omgs::out::line(&(doctor_tool_failure(name, &reason)));
+                    omgs::out::line(&format!(
+                        "{name} on host PATH but failed to launch inside MXC"
+                    ));
+                    omgs::out::captured(&format!("reason: {reason}"));
                 }
             }
         }
@@ -1863,6 +1901,49 @@ fn cmd_doctor_inner(args: &[String], remaining: &mut Vec<String>) -> Result<(), 
         let _ = std::fs::remove_dir_all(&probe);
     }
     Ok(())
+}
+
+fn approval_prompt(
+    mut output: impl std::io::Write,
+    target: &Path,
+    name: &str,
+    read: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    let preview = format!("Tier 2 builds and runs {} as a local app inside MXC, on dummy data, with external network denied.", target.display());
+    let prompt = format!("Type the folder name '{name}' to approve tier 2 for this repository:");
+    for line in [preview, prompt] {
+        writeln!(output, "{}", omgs::platform::escape_controls(&line))
+            .map_err(|e| format!("cannot write approval prompt: {e}"))?;
+    }
+    output
+        .flush()
+        .map_err(|e| format!("cannot flush approval prompt: {e}"))?;
+    read()
+}
+
+#[test]
+fn approval_never_reads_after_output_failure() {
+    struct FailAfter(usize);
+    impl std::io::Write for FailAfter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            self.0 -= bytes.iter().filter(|&&b| b == b'\n').count();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::Other.into())
+        }
+    }
+    for lines in 0..=2 {
+        assert!(
+            approval_prompt(FailAfter(lines), Path::new("repo"), "repo", || {
+                panic!("read before displaying consent")
+            })
+            .is_err()
+        );
+    }
 }
 
 fn cmd_approve(args: &[String]) -> Result<(), String> {
@@ -1881,11 +1962,12 @@ fn cmd_approve(args: &[String]) -> Result<(), String> {
         ));
         return Err("__EXIT3__".into());
     }
-    omgs::out::line(&format!("Tier 2 builds and runs {} as a local app inside MXC, on dummy data, with external network denied.", target.display()));
-    omgs::out::line(&format!(
-        "Type the folder name '{name}' to approve tier 2 for this repository:"
-    ));
-    let typed = omgs::approval::read_from_terminal()?;
+    let typed = approval_prompt(
+        std::io::stdout().lock(),
+        &target,
+        &name,
+        omgs::approval::read_from_terminal,
+    )?;
     if typed.trim() != name {
         return Err("not approved: the typed name did not match".into());
     }
@@ -4569,13 +4651,7 @@ fn cmd_cleanup(args: &[String]) -> Result<(), String> {
         return match action {
             "begin" => omgs::cleanup::begin(&run),
             "finish" => omgs::cleanup::finish(&run),
-            _ => {
-                omgs::out::line(
-                    &serde_json::to_string_pretty(&omgs::cleanup::show(&run)?)
-                        .map_err(|e| e.to_string())?,
-                );
-                Ok(())
-            }
+            _ => omgs::out::pretty_json(&omgs::cleanup::show(&run)?),
         };
     }
     let path = flag(args, "--from").ok_or("cleanup resource action requires --from")?;
@@ -4619,8 +4695,7 @@ fn cmd_contract(args: &[String]) -> Result<(), String> {
         }
         let meta = omgs::runmeta::read(&run)?;
         let contract = omgs::contract::load(&meta)?.ok_or("no execution contract locked")?;
-        omgs::out::line(&serde_json::to_string_pretty(&contract).map_err(|e| e.to_string())?);
-        return Ok(());
+        return omgs::out::pretty_json(&contract);
     }
     let path = flag(args, "--from").ok_or("contract update requires --from <json>")?;
     let text = omgs::run_artifact::text_path(Path::new(&path), omgs::run_artifact::METADATA_BYTES)?;
@@ -4752,6 +4827,44 @@ mod cli_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn doctor_checks_path_and_resolved_tool_folders() {
+        let temp = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(omgs::platform::random_nonce().unwrap());
+        omgs::platform::create_private_dir_new(&temp).unwrap();
+        let bin = temp.join("bin");
+        let outside = temp.join("bin-other");
+        for dir in [&bin, &outside] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("node"), "").unwrap();
+        }
+        let roots = [bin.canonicalize().unwrap()];
+        let warning =
+            |path: &std::path::Path| super::doctor_tool_warning("node", path, &roots, "macos");
+        assert!(warning(&bin.join("node")).is_none());
+        let message = warning(&outside.join("node")).unwrap();
+        assert!(message.contains("bin-other") && message.contains("/opt/homebrew/bin"));
+        assert!(!message.contains("~/.cargo/bin"));
+        for os in ["linux", "macos"] {
+            let cargo = super::doctor_tool_warning("cargo", &outside.join("node"), &roots, os);
+            assert!(cargo.unwrap().contains("~/.cargo/bin"));
+        }
+        for (dir, target) in [(&bin, &outside), (&outside, &bin), (&bin, &bin)] {
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(target.join("node"), &link).unwrap();
+            if dir == target {
+                assert!(warning(&link).is_none());
+            } else {
+                assert!(warning(&link).unwrap().contains("bin-other"));
+            }
+            std::fs::remove_file(link).unwrap();
+        }
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
     #[test]
     fn doctor_shell_probe_and_unreachable_reasons() {
         assert_eq!(super::doctor_probe_command("macos", "sh"), "sh -c 'exit 0'");
@@ -4765,10 +4878,6 @@ mod cli_tests {
                 );
             }
         }
-        assert_eq!(
-            super::doctor_tool_failure("node", "timeout=true"),
-            "node on host PATH but failed to launch inside MXC\n  reason: timeout=true"
-        );
         let limits = omgs::supervise::Limits {
             wall_ms: 100,
             cpu_secs: None,
