@@ -142,12 +142,14 @@
       }
     },
     "gaps": {
+      "description": "Disclose evidence limits plainly. These do not close records, required changes or leads and fail the critic only under --require-no-limits.",
       "type": "array",
       "items": {
         "type": "string"
       }
     },
     "leads": {
+      "description": "Track unfinished coverage here, including inadequate sampling. Give each new lead an ID absent from the ledger and cite any challenged unit in reason. A closed unit already satisfies the lead.",
       "type": "array",
       "items": {
         "type": "object",

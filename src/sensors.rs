@@ -1020,14 +1020,66 @@ fn trufflehog_hits(output: &str, target: &Path) -> Result<Vec<SensorHit>, ()> {
     )
 }
 
+pub(crate) fn ledger_gap(gap: &str) -> bool {
+    gap.contains("input entries/subtrees skipped")
+        || gap.starts_with(PARTIAL_SEMGREP)
+        || gap.starts_with(PARTIAL_OSV)
+}
+
+/// Only consecutive manifest rows for the same scanner belong to a seeded
+/// omission. Unmatched rows must remain visible as standalone limits.
+pub(crate) fn gap_rows(report: &SensorsReport) -> impl Iterator<Item = (&str, bool)> {
+    let mut manifest_tool = None;
+    report.gaps.iter().map(move |gap| {
+        let (tool, detail) = gap.split_once(": ").unwrap_or(("", gap));
+        let manifest = manifest_tool == Some(tool) && detail.starts_with("input skip: ");
+        if !manifest {
+            manifest_tool = gap
+                .contains("input entries/subtrees skipped")
+                .then_some(tool);
+        }
+        (gap.as_str(), manifest)
+    })
+}
+
+pub(crate) fn scanner_limits(report: &SensorsReport) -> Vec<String> {
+    let mut limits = Vec::new();
+    let mut unavailable: std::collections::BTreeSet<_> = report
+        .tools_unavailable
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for (gap, manifest) in gap_rows(report) {
+        if manifest {
+            continue;
+        }
+        let tool = gap.split_once(": ").map_or("", |(tool, _)| tool);
+        if ledger_gap(gap) {
+            continue;
+        }
+        if unavailable.remove(tool) {
+            limits.push(format!("Scanner unavailable: {gap}"));
+        } else {
+            limits.push(format!("Scanner limit: {gap}"));
+        }
+    }
+    for tool in &report.tools_unavailable {
+        if unavailable.remove(tool.as_str()) {
+            limits.push(format!("Scanner unavailable: {tool}"));
+        }
+    }
+    limits
+}
+
 /// Every code hit has its own candidate unit so one resolution cannot hide
 /// another hit from the same tool. Excluded classes retain their group review.
 pub fn seed_units(report: &SensorsReport, ledger: &mut crate::ledger::Ledger) {
-    for (i, gap) in report.gaps.iter().enumerate().filter(|(_, gap)| {
-        gap.contains("input entries/subtrees skipped")
-            || gap.starts_with(PARTIAL_SEMGREP)
-            || gap.starts_with(PARTIAL_OSV)
-    }) {
+    for (i, gap) in report
+        .gaps
+        .iter()
+        .enumerate()
+        .filter(|(_, gap)| ledger_gap(gap))
+    {
         let id = if gap.starts_with(PARTIAL_SEMGREP) || gap.starts_with(PARTIAL_OSV) {
             let tool = if gap.starts_with(PARTIAL_OSV) {
                 "osv-scanner"
@@ -1292,6 +1344,34 @@ mod offline_tests {
                 .is_empty());
             doc["results"][0][key] = old;
         }
+    }
+
+    #[test]
+    fn only_manifest_rows_bound_to_a_seeded_gap_are_reconciled_together() {
+        let report = SensorsReport {
+            osv_extracted: Default::default(),
+            tools_run: vec!["semgrep".into()],
+            tools_unavailable: vec!["other".into()],
+            hits: vec![],
+            gaps: vec![
+                "semgrep: 2 input entries/subtrees skipped".into(),
+                "semgrep: input skip: first".into(),
+                "semgrep: input skip: second".into(),
+                "other: input skip: unmatched".into(),
+                "semgrep: scan failed".into(),
+            ],
+        };
+        let mut ledger = crate::ledger::Ledger::default();
+        seed_units(&report, &mut ledger);
+        assert_eq!(ledger.units.len(), 1);
+        assert_eq!(ledger.units[0].status, "blocked");
+        assert_eq!(
+            scanner_limits(&report),
+            [
+                "Scanner unavailable: other: input skip: unmatched",
+                "Scanner limit: semgrep: scan failed",
+            ]
+        );
     }
 
     #[test]

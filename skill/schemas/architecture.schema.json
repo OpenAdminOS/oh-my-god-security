@@ -133,7 +133,7 @@
     },
     "unexamined": {
       "type": "array",
-      "description": "Areas not mapped or not reviewed, stated plainly so the map never implies more coverage than was achieved.",
+      "description": "State unmapped or unreviewed areas plainly. Track unfinished work in the ledger. These disclosures fail only under --require-no-limits and never close ledger units.",
       "items": { "type": "string" }
     },
     "notes": { "type": "string" }

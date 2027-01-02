@@ -260,6 +260,11 @@
     "review_state": {
       "type": "string"
     },
+    "disclosed_limits": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Untrusted evidence limits in full. Only evaluator gaps and architecture omissions fail --require-no-limits. Scanner limits are informational."
+    },
     "open_work": {
       "type": "array",
       "items": {

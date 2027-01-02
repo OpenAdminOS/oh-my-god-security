@@ -515,6 +515,19 @@ evidence stay the same. See [persona and accounting details](docs/internals.md#p
 for defaults, inventory accountability, usage reporting and shared fix budgets.
 Unidentified standalone legacy runs remain chargeable, but cannot start a linked fix family.
 
+### Critic limits
+
+`omgs critic` now exits 0 when only evaluator gaps or architecture omissions remain.
+If a script uses this exit code to decide whether to merge, add `--require-no-limits` to
+keep the previous exit status of 1 in these cases. Run `omgs critic --run DIR --require-no-limits`
+before `omgs gate`. Read the limits in REPORT.md, REPORT.html or HANDOFF.md. Both modes disclose
+unavailable scanners and scanner gaps without ledger units. Scanner hits and seeded omissions
+still require review.
+
+For evaluations saved before this version, rerun the evaluator or use `--require-no-limits`.
+Older evaluations may record incomplete sampling only in `gaps`, which the default critic
+now discloses without failing.
+
 ### Storage migration
 
 Upgrade existing runs with care: older runs with automatic vendor exclusions now fail the critic. Re-review those exclusions and explicitly resolve them with review evidence and a reason, or start a fresh run. Never prepend `reviewed, not security relevant:` automatically to a legacy note.

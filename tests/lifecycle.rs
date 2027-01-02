@@ -765,33 +765,66 @@ fn additional_f_persona_defaults_and_custom_combined_allowances_are_explicit() {
 }
 
 #[test]
-fn evaluator_sampling_gap_prevents_completion_after_passing_reconciliation() {
-    let run = Run::new();
-    for (id, role) in [
-        ("red", "hunter"),
-        ("blue", "verifier"),
-        ("independent", "evaluator"),
-    ] {
-        run.event(start(id, role)).unwrap();
-        run.event(complete(id)).unwrap();
-    }
-    run.put("findings.json", json!({"findings":[]}));
-    run.put("candidates-red.json", json!({"candidates":[]}));
-    run.put("coverage-ledger.json", json!({"units":[{"id":"surface","surface":"source","attack_classes":["input_validation"],"status":"covered","evidence":["source.rs"]}]}));
-    let evaluation = json!({"evaluator":"independent","attempt":"independent","source_ref":"synthetic","decisions":[],"gaps":[]});
-    run.put("evaluation.json", evaluation.clone());
-    let file = FindingsFile::default();
-    let reconciliation = omgs::critic::critique_dir(&run.0, &file).unwrap();
-    assert!(reconciliation.passed(), "{:?}", reconciliation.gaps);
-    let mut evaluation = evaluation;
-    evaluation["gaps"] = json!(["Sampling unfinished"]);
-    run.put("evaluation.json", evaluation);
-    let critic = omgs::critic::critique_dir(&run.0, &file).unwrap();
-    assert!(critic
-        .gaps
-        .iter()
-        .any(|g| g.contains("Sampling unfinished")));
+fn unfinished_sampling_blocks_completion_despite_a_valid_exclusion_citation() {
+    let run = finished_review();
+    let paths: Vec<_> = (0..20).map(|i| format!("tests/{i:02}.rs")).collect();
+    let mut ledger = json!({"units":[{
+        "id":"tests:excluded", "surface":"tests/", "attack_classes":[],
+        "status":"out_of_scope", "excluded_count":40, "excluded_paths":paths,
+        "evidence":["tests/00.rs"], "note":"reviewed, not security relevant: local fixtures"
+    }]});
+    run.put("coverage-ledger.json", ledger.clone());
+    assert_eq!(cli(&run, &["critic"]).status.code(), Some(0));
+
+    run.put(
+        "evaluation.json",
+        json!({
+            "evaluator":"independent", "attempt":"independent", "source_ref":"synthetic",
+            "decisions":[], "gaps":[], "leads":[{
+                "unit_id":"tests:resample",
+                "reason":"tests:excluded sampling unfinished, only one of 40 files checked"
+            }]
+        }),
+    );
     assert_eq!(cli(&run, &["critic"]).status.code(), Some(1));
+    let view = omgs::review::View::load(&run.0).unwrap();
+    assert!(!view.complete());
+    assert!(view
+        .adjudication_gaps
+        .iter()
+        .any(|g| g.contains("tests:resample has no ledger disposition")));
+
+    ledger["units"].as_array_mut().unwrap().push(json!({
+        "id":"tests:resample", "surface":"tests/", "attack_classes":[],
+        "status":"covered", "evidence":["tests/01.rs", "tests/23.rs", "tests/39.rs"]
+    }));
+    run.put("coverage-ledger.json", ledger);
+    assert_eq!(cli(&run, &["critic"]).status.code(), Some(0));
+}
+
+#[test]
+fn disclosed_limits_are_preserved_escaped_and_distinct_from_unfinished_work() {
+    let run = finished_review();
+    let hostile = "<script>bad()</script>\n# heading\u{1b}[31m";
+    let mut limits = vec![hostile; 25];
+    limits.push("last disclosure");
+    run.put("evaluation.json", json!({"evaluator":"independent","attempt":"independent","source_ref":"synthetic","decisions":[],"gaps":limits}));
+    run.put(
+        "architecture.json",
+        json!({"unexamined":["outside boundary"]}),
+    );
+    let critic = omgs::critic::critique_run(&run.0).unwrap();
+    assert!(critic.passed());
+    assert_eq!(critic.disclosed_limits.len(), 27);
+    let output = cli(&run, &["critic"]);
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("passed with 27 disclosed limits"));
+    assert!(!stdout.contains('\u{1b}'));
+    assert_eq!(
+        cli(&run, &["critic", "--require-no-limits"]).status.code(),
+        Some(1)
+    );
     let result = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"))
         .arg("report")
         .arg("--findings")
@@ -805,18 +838,40 @@ fn evaluator_sampling_gap_prevents_completion_after_passing_reconciliation() {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    for name in ["REPORT.md", "REPORT.html"] {
+    for name in ["REPORT.md", "REPORT.html", "HANDOFF.md"] {
         let text = std::fs::read_to_string(run.0.join(name)).unwrap();
-        assert!(text.contains("Incomplete review"));
-        assert!(!text.contains("Completed review: no confirmed findings"));
+        assert!(text.contains("complete with disclosed limits"), "{name}");
+        assert!(text.contains("last disclosure") && text.contains("outside boundary"));
+        assert!(
+            !text.contains("<script>bad()")
+                && !text.contains("\n# heading")
+                && !text.contains('\u{1b}')
+        );
+        assert_eq!(text.matches("bad()").count(), 25);
     }
-    assert_eq!(run.meta()["run_status"], "partial");
-    // A legacy saved completion cannot override the current evaluator gap.
+    let h: Value =
+        serde_json::from_slice(&std::fs::read(run.0.join("handoff.json")).unwrap()).unwrap();
+    assert_eq!(h["disclosed_limits"].as_array().unwrap().len(), 27);
+    assert_eq!(
+        h["disclosed_limits"][0],
+        format!("Evaluator gap: {hostile}")
+    );
+    assert_eq!(run.meta()["run_status"], "complete");
+    // A legacy saved flag cannot erase disclosures.
     omgs::runmeta::update(&run.0, |m| {
         m.insert("run_status".into(), json!("complete"));
         Ok(())
     })
     .unwrap();
+    let advisory = omgs::policy::advisory_lines(&run.0, &Default::default()).unwrap();
+    assert_eq!(
+        advisory
+            .iter()
+            .filter(|s| s.starts_with("advisory: disclosed limit: "))
+            .count(),
+        27
+    );
+    assert!(advisory.iter().all(|s| !s.contains('\u{1b}')));
     let summary = omgs::batch::summarize(
         &omgs::batch::BatchRun {
             run_dir: Some(run.0.to_str().unwrap().into()),
@@ -825,7 +880,7 @@ fn evaluator_sampling_gap_prevents_completion_after_passing_reconciliation() {
         &run.0,
     )
     .unwrap();
-    assert_eq!(summary.state, "partial");
+    assert_eq!(summary.state, "complete with disclosed limits");
 }
 
 #[test]
@@ -1403,7 +1458,8 @@ fn published_consumers_agree_on_review_matrix() {
             })
             .unwrap();
             let view = omgs::review::View::load(&run.0).unwrap();
-            let complete = matches!(scenario, "complete" | "zero");
+            let clean = matches!(scenario, "complete" | "zero");
+            let complete = clean || scenario == "evaluator_gap";
             assert_eq!(view.complete(), complete, "{scenario}: {:?}", view.state);
             let pending = matches!(scenario, "active" | "stopped" | "draft");
             let expected_confirmed = usize::from(confirmed && !pending && scenario != "zero");
@@ -1451,7 +1507,7 @@ fn published_consumers_agree_on_review_matrix() {
             )
             .unwrap();
             let handoff = omgs::handoff::build(&run.0, &raw, None).unwrap();
-            assert_eq!(handoff.review_state == "complete", complete);
+            assert_eq!(handoff.review_state.starts_with("complete"), complete);
             assert_eq!(
                 handoff.records.len(),
                 usize::from(pending) + expected_confirmed
@@ -1464,7 +1520,7 @@ fn published_consumers_agree_on_review_matrix() {
                 &run.0,
             )
             .unwrap();
-            assert_eq!(summary.state == "complete", complete);
+            assert_eq!(summary.state.starts_with("complete"), complete);
             assert_eq!(
                 (
                     summary.confirmed,
@@ -1506,7 +1562,7 @@ fn published_consumers_agree_on_review_matrix() {
                 let report = std::fs::read_to_string(run.0.join(name)).unwrap();
                 assert_eq!(
                     report.contains("Completed review: no confirmed findings."),
-                    complete && expected_confirmed == 0,
+                    clean && expected_confirmed == 0,
                     "{scenario}: {name}"
                 );
             }
@@ -1515,13 +1571,13 @@ fn published_consumers_agree_on_review_matrix() {
             )
             .unwrap();
             let invocation = &sarif["runs"][0]["invocations"][0];
-            assert_eq!(invocation["executionSuccessful"], complete, "{scenario}");
+            assert_eq!(invocation["executionSuccessful"], clean, "{scenario}");
             assert_eq!(
                 invocation["toolExecutionNotifications"]
                     .as_array()
                     .unwrap()
                     .is_empty(),
-                complete
+                clean
             );
             let validation = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"))
                 .args(["validate", "--findings"])
@@ -1556,7 +1612,7 @@ fn published_consumers_agree_on_review_matrix() {
             let saved_handoff: Value =
                 serde_json::from_str(&std::fs::read_to_string(run.0.join("handoff.json")).unwrap())
                     .unwrap();
-            assert_eq!(saved_handoff["review_state"] == "complete", complete);
+            assert_eq!(saved_handoff["review_state"], handoff.review_state);
             assert_eq!(
                 saved_handoff["records"].as_array().unwrap().len(),
                 handoff.records.len()
@@ -2868,5 +2924,305 @@ fn truncated_handoff_retains_all_work_without_a_report_for_every_persona() {
                 assert!(!run.0.join("REPORT.md").exists());
             }
         }
+    }
+}
+
+#[test]
+fn empty_review_allows_absent_evaluation_but_validates_supplied_records() {
+    let run = finished_review();
+    omgs::runmeta::update(&run.0, |m| {
+        m.insert("source_ref".into(), json!("synthetic"));
+        m.insert("run_status".into(), json!("complete"));
+        Ok(())
+    })
+    .unwrap();
+    std::fs::remove_file(run.0.join("evaluation.json")).unwrap();
+    let result = cli(&run, &["critic"]);
+    assert!(result.status.success());
+    assert!(cli(&run, &["critic", "--require-no-limits"])
+        .status
+        .success());
+    let evaluation = json!({"evaluator":"independent","attempt":"independent","source_ref":"synthetic","decisions":[],"gaps":["surface remains untested"]});
+    for (field, value) in [
+        ("source_ref", json!("different")),
+        ("attempt", json!("blue")),
+        ("attempt", Value::Null),
+        ("gaps", json!([{"status":"unknown"}])),
+    ] {
+        let mut changed = evaluation.clone();
+        changed[field] = value;
+        run.put("evaluation.json", changed);
+        assert!(!cli(&run, &["critic"]).status.success(), "{field}");
+    }
+    run.put("evaluation.json", evaluation);
+    run.put("dispositions.json", json!({"hunter":"red","units":[{"unit_id":"surface","disposition":"blocked","evidence":[],"note":"Missing source fact"}]}));
+    let dispositions = run.0.join("dispositions.json");
+    let ledger = run.0.join("coverage-ledger.json");
+    for args in [
+        vec!["validate", "--dispositions", dispositions.to_str().unwrap()],
+        vec![
+            "ledger",
+            "ingest",
+            "--ledger",
+            ledger.to_str().unwrap(),
+            "--dispositions",
+            dispositions.to_str().unwrap(),
+        ],
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let blocked = cli(&run, &["critic"]);
+    assert_eq!(blocked.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&blocked.stderr)
+        .contains("blocked unit surface: Missing source fact"));
+    for status in ["planned", "candidate", "blocked", "deferred"] {
+        run.put("coverage-ledger.json",json!({"units":[{"id":"surface","surface":"source.rs","status":status,"attack_classes":[],"note":"Missing source fact","evidence":["source.rs"]}]}));
+        let result = cli(&run, &["critic"]);
+        assert_eq!(result.status.code(), Some(1), "{status}");
+        assert!(String::from_utf8_lossy(&result.stdout).contains("surface remains untested"));
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("attempt_ref"));
+    }
+}
+
+#[test]
+fn inventory_omissions_require_the_original_unit_even_after_architecture_review() {
+    let run = finished_review();
+    let gap = "symlinks or reparse points skipped; targets not traversed; 1 omitted entry/subtree event(s); first 1 sorted samples: alias";
+    omgs::runmeta::update(&run.0, |meta| {
+        meta.insert("inventory_gaps".into(), json!([gap]));
+        Ok(())
+    })
+    .unwrap();
+    run.put("architecture.json", json!({"unexamined":[gap]}));
+    let blocked = json!({"id":"inventory:symlink","surface":".","status":"blocked","attack_classes":[],"note":gap});
+    for args in [&["critic"][..], &["critic", "--require-no-limits"]] {
+        run.put("coverage-ledger.json", json!({"units":[blocked]}));
+        let result = cli(&run, args);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&result.stderr).contains(gap));
+        run.put("coverage-ledger.json", json!({"units":[{"id":"inventory:read","surface":".","status":"covered","attack_classes":[],"evidence":["source.rs"]}]}));
+        let result = cli(&run, args);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&result.stderr)
+            .contains("no matching ledger unit 'inventory:symlink'"));
+    }
+    run.put("coverage-ledger.json", json!({"units":[{"id":"inventory:symlink","surface":".","status":"covered","attack_classes":[],"evidence":["source.rs"],"note":"Reviewed target"}]}));
+    assert!(cli(&run, &["critic"]).status.success());
+    assert_eq!(
+        cli(&run, &["critic", "--require-no-limits"]).status.code(),
+        Some(1)
+    );
+    run.put("architecture.json", json!({"unexamined":[]}));
+    assert!(cli(&run, &["critic", "--require-no-limits"])
+        .status
+        .success());
+}
+
+#[test]
+fn disclosures_do_not_close_sensor_gaps_or_missing_hit_units() {
+    let run = finished_review();
+    run.put(
+        "architecture.json",
+        json!({"unexamined":["sensor coverage"]}),
+    );
+    for (hits, gaps, expected) in [
+        (
+            json!([]),
+            json!(["tool: 1 input entries/subtrees skipped"]),
+            "inventory:sensor-input:0",
+        ),
+        (
+            json!([{"tool":"semgrep","rule":"test","file":"a.rs","line":1,"vendored":false,"class":"code","fingerprint":"test","occurrence":"a".repeat(64)}]),
+            json!([]),
+            "sensor:semgrep:",
+        ),
+    ] {
+        run.put(
+            "sensors.json",
+            json!({"tools_run":["semgrep"],"tools_unavailable":[],"hits":hits,"gaps":gaps}),
+        );
+        let output = cli(&run, &["critic"]);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{error}");
+        assert!(error.contains(expected), "{error}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("sensor coverage"));
+    }
+}
+
+#[test]
+fn optional_scanners_are_disclosed_once_in_both_modes_and_publications() {
+    let run = finished_review();
+    run.put("sensors.json", json!({
+        "tools_run":["osv-scanner"],"tools_unavailable":["tool","other"],"hits":[],
+        "gaps":["osv-scanner: no packages extracted; no dependencies checked","tool: not installed","other-tool: input skip: unmatched"]
+    }));
+    for strict in [false, true] {
+        let mut args = vec!["critic"];
+        if strict {
+            args.push("--require-no-limits");
+        }
+        let output = cli(&run, &args);
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("passed with 4 disclosed limits"));
+        assert!(stdout.contains("Scanner unavailable: tool: not installed"));
+    }
+    assert!(publish_report(&run, &[], &run.0).status.success());
+    for name in ["REPORT.md", "REPORT.html", "HANDOFF.md", "handoff.json"] {
+        let text = std::fs::read_to_string(run.0.join(name)).unwrap();
+        for detail in [
+            "no packages extracted",
+            "no dependencies checked",
+            "tool: not installed",
+            "Scanner unavailable: other",
+            "input skip: unmatched",
+        ] {
+            assert_eq!(text.matches(detail).count(), 1, "{name}: {detail}");
+        }
+    }
+    let sarif: Value =
+        serde_json::from_slice(&std::fs::read(run.0.join("findings.sarif.json")).unwrap()).unwrap();
+    let invocation = &sarif["runs"][0]["invocations"][0];
+    assert_eq!(invocation["executionSuccessful"], true);
+    assert_eq!(
+        invocation["toolExecutionNotifications"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert!(omgs::review::View::load(&run.0)
+        .unwrap()
+        .evidence_warning()
+        .is_none());
+    run.put("evaluation.json",json!({"evaluator":"independent","attempt":"independent","source_ref":"synthetic","decisions":[],"gaps":["untested"]}));
+    assert!(cli(&run, &["critic"]).status.success());
+    let strict = cli(&run, &["critic", "--require-no-limits"]);
+    assert_eq!(strict.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&strict.stderr).contains("1 evaluator or architecture limit"));
+    assert_eq!(
+        String::from_utf8_lossy(&strict.stdout)
+            .matches("disclosed limit:")
+            .count(),
+        5
+    );
+}
+
+#[test]
+fn scanner_units_close_with_evidence_without_leaving_duplicate_limits() {
+    let run = finished_review();
+    omgs::runmeta::write_atomic(&run.0.join("a.rs"), "fn main() {}").unwrap();
+    omgs::runmeta::write_atomic(
+        &run.0.join("review.md"),
+        "Inspected a.rs manually. Empty entry point, no dependencies or reachable calls.",
+    )
+    .unwrap();
+    let osv = "osv-scanner: partial dependency coverage; dependency input omitted";
+    let sensors = json!({"tools_run":["semgrep","osv-scanner"],"tools_unavailable":[],
+        "hits":[{"tool":"semgrep","rule":"test","file":"a.rs","line":1,"vendored":false,"class":"code","fingerprint":"test","occurrence":"a".repeat(64)}],
+        "gaps":["semgrep: 1 input entries/subtrees skipped","semgrep: input skip: a.rs","semgrep: partial results; unparsed a.rs",osv]});
+    run.put("sensors.json", sensors.clone());
+    let mut ledger = omgs::ledger::Ledger::default();
+    let report = omgs::shape::sensors(&sensors.to_string()).unwrap();
+    omgs::sensors::seed_units(&report, &mut ledger);
+    // Retained dependency coverage units use the digest of the original gap.
+    let id = format!(
+        "inventory:sensor-partial:osv-scanner:{}",
+        omgs::sha256::digest(osv.as_bytes())
+    );
+    assert!(ledger
+        .units
+        .iter()
+        .any(|u| u.id == id && u.status == "blocked"));
+    assert_eq!(ledger.units.len(), 4);
+    run.put("coverage-ledger.json", json!(ledger));
+    for unit in &ledger.units {
+        let report = omgs::critic::critique_run(&run.0).unwrap();
+        assert!(report.disclosed_limits.is_empty());
+        assert!(report.gaps.iter().any(|g| g.contains(&unit.id)));
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"))
+            .args(["ledger", "set", "--ledger"])
+            .arg(run.0.join("coverage-ledger.json"))
+            .args([
+                "--unit",
+                &unit.id,
+                "--status",
+                "covered",
+                "--evidence",
+                "review.md",
+                "--note",
+                "Reviewed the omitted input and recorded evidence",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let output = cli(&run, &["critic", "--require-no-limits"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("critic: pass ("));
+    assert!(publish_report(&run, &[], &run.0).status.success());
+    for name in ["REPORT.md", "REPORT.html"] {
+        let text = std::fs::read_to_string(run.0.join(name)).unwrap();
+        for detail in [
+            "semgrep: 1 input entries/subtrees skipped",
+            "semgrep: input skip: a.rs",
+            "semgrep: partial results; unparsed a.rs",
+            osv,
+        ] {
+            assert_eq!(text.matches(detail).count(), 1, "{name}: {detail}");
+        }
+    }
+}
+
+#[test]
+fn partial_osv_requires_a_unit_but_filtered_packages_are_informational() {
+    let run = finished_review();
+    let mut sensors = json!({"tools_run":["osv-scanner"],"tools_unavailable":[],"hits":[],
+        "gaps":["osv-scanner: partial dependency coverage; possible package extraction failure"]});
+    run.put("sensors.json", sensors.clone());
+    let mut ledger = omgs::ledger::Ledger::default();
+    let report = omgs::shape::sensors(&sensors.to_string()).unwrap();
+    for seeded in [false, true] {
+        if seeded {
+            omgs::sensors::seed_units(&report, &mut ledger);
+            assert_eq!(ledger.units.len(), 1);
+            assert_eq!(ledger.units[0].status, "blocked");
+        }
+        run.put("coverage-ledger.json", json!(ledger));
+        for args in [&["critic"][..], &["critic", "--require-no-limits"]] {
+            assert_eq!(cli(&run, args).status.code(), Some(1));
+        }
+    }
+    let notice = "osv-scanner: local or unscannable packages were filtered out, including possible unpinned dependencies";
+    sensors["gaps"] = json!([notice]);
+    run.put("sensors.json", sensors.clone());
+    let mut ledger = omgs::ledger::Ledger::default();
+    omgs::sensors::seed_units(
+        &omgs::shape::sensors(&sensors.to_string()).unwrap(),
+        &mut ledger,
+    );
+    assert!(ledger.units.is_empty());
+    run.put("coverage-ledger.json", json!(ledger));
+    for args in [&["critic"][..], &["critic", "--require-no-limits"]] {
+        let output = cli(&run, args);
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains(notice));
     }
 }
