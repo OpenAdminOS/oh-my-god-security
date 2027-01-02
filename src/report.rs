@@ -310,6 +310,41 @@ fn critic_gaps(file: &FindingsFile, meta: &ReportMeta) -> Option<Vec<String>> {
 }
 
 impl ReportMeta {
+    /// The sensor section prints each original gap in full. Reference it
+    /// from coverage and critic rows only while the seeded note is intact.
+    pub fn reference_scanner_gaps(&mut self, sensors: &crate::sensors::SensorsReport) {
+        let originals: std::collections::BTreeSet<_> = sensors
+            .gaps
+            .iter()
+            .filter(|g| crate::sensors::ledger_gap(g))
+            .collect();
+        let mut references = std::collections::BTreeMap::new();
+        for unit in &mut self.coverage {
+            if unit.status != "blocked"
+                || !unit.id.starts_with("inventory:sensor-")
+                || !unit
+                    .note
+                    .as_ref()
+                    .is_some_and(|note| originals.contains(note))
+            {
+                continue;
+            }
+            if let Some(reason) = unit.blocked_reason() {
+                unit.note = Some("See the original scanner gap in the sensor section".into());
+                references.insert(reason, unit.blocked_reason().unwrap());
+            }
+        }
+        for line in self
+            .review_limits
+            .iter_mut()
+            .chain(self.critic.iter_mut().flat_map(|c| &mut c.gaps))
+        {
+            if let Some(reference) = references.get(line) {
+                line.clone_from(reference);
+            }
+        }
+    }
+
     pub(crate) fn has_strict_limits(&self) -> bool {
         self.critic
             .as_ref()
@@ -1714,6 +1749,9 @@ pub fn sensor_section(report: Option<&crate::sensors::SensorsReport>, html: bool
         return String::new();
     };
     let mut lines = vec!["Zero hits means no matching rule fired in scanned input, never clean or proof of safety. Sensors do not establish credential validity, exploitability or runtime authorization.".into()];
+    if report.semgrep_partial() && !report.tools_run.iter().any(|t| t == "semgrep") {
+        lines.push("semgrep coverage: partial, no usable batch results".into());
+    }
     for tool in &report.tools_run {
         let coverage = match tool.as_str() {
             "gitleaks" => "secret pattern matches in working-tree files; coverage depends on retained configuration (new runs add the OMGS Azure Functions URL rule); no history scan or live credential validation; unknown key shapes and encodings can be missed",
@@ -1726,6 +1764,9 @@ pub fn sensor_section(report: Option<&crate::sensors::SensorsReport>, html: bool
             _ => "coverage not recorded; no inference of safety is supported",
         };
         lines.push(format!("{tool} coverage: {coverage}"));
+        if tool == "semgrep" {
+            lines.push("Large inputs are scanned in batches. Rules that join files across batches can miss matches.".into());
+        }
     }
     for hit in &report.hits {
         if hit.tool == "osv-scanner" && hit.package.is_some() {
@@ -1750,10 +1791,11 @@ pub fn sensor_section(report: Option<&crate::sensors::SensorsReport>, html: bool
     }
     // Ledger dispositions can replace the original note. Preserve the scanner's
     // input details here without implying that review is complete.
+    let mut shown = std::collections::BTreeSet::new();
     for (gap, manifest) in crate::sensors::gap_rows(report) {
         if manifest {
             lines.push(gap.to_owned());
-        } else if crate::sensors::ledger_gap(gap) {
+        } else if crate::sensors::ledger_gap(gap) && shown.insert(gap) {
             lines.push(format!("Original scanner gap (see coverage ledger): {gap}"));
         }
     }

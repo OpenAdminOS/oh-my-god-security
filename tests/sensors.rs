@@ -515,6 +515,25 @@ fn semgrep_suppressions_are_disabled_and_skips_are_accountable() {
     let report = read(&run.join("sensors.json"));
     assert_eq!(report["hits"].as_array().unwrap().len(), 1, "{report}");
     assert!(report["gaps"].to_string().contains("paths.skipped"));
+    let scan = omgs::sensors::read_report(&run).unwrap().unwrap();
+    assert!(!scan.semgrep_partial(), "{scan:?}");
+    assert!(matches!(
+        omgs::remediation::check_report(&[&scan.hits[0]], &scan, false),
+        omgs::remediation::Outcome::Unavailable(_)
+    ));
+    assert_eq!(
+        scan.gaps.iter().filter(|g| g.contains("large.csv")).count(),
+        1
+    );
+    assert!(read(&run.join("coverage-ledger.json"))["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|u| u["status"] == "blocked"
+            && u["id"]
+                .as_str()
+                .unwrap()
+                .starts_with("inventory:sensor-input:")));
     assert!(f.target.join(".semgrepignore").exists());
     assert!(f.target.join("src/.semgrepignore").exists());
     assert!(f.target.join("docs/.SEMGREPIGNORE").exists());
@@ -862,6 +881,19 @@ fn semgrep_size_omissions_are_gaps_even_without_reported_skips() {
         0,
     );
     let run = f.init("semgrep-size");
+    let critic = omgs::critic::critique_run(&run).unwrap();
+    assert_eq!(
+        critic
+            .disclosed_limits
+            .iter()
+            .filter(|l| l.contains("exceed Semgrep"))
+            .count(),
+        1
+    );
+    assert!(critic
+        .gaps
+        .iter()
+        .any(|g| g.contains("inventory:sensor-input:")));
     let report = read(&run.join("sensors.json"));
     assert!(
         report["tools_run"]
@@ -1111,9 +1143,9 @@ fn python_user_install_cannot_expose_shared_private_data() {
         "{report}"
     );
     let reason = if cfg!(target_os = "macos") {
-        "semgrep: Python runtime not proven: MXC introspection failed; use a dedicated versioned CPython or Python framework installation; sensor not run"
+        "semgrep: partial results; Python runtime not proven: MXC introspection failed; use a dedicated versioned CPython or Python framework installation; sensor not run"
     } else {
-        "semgrep: Python runtime not proven: file-only MXC introspection failed; sensor not run"
+        "semgrep: partial results; Python runtime not proven: file-only MXC introspection failed; sensor not run"
     };
     assert!(report["gaps"].to_string().contains(reason), "{report}");
     assert!(!report.to_string().contains("private application data"));
@@ -1962,4 +1994,737 @@ fn osv_diagnostics_are_separate_from_advisories_and_partial_results_are_blocked(
             std::fs::remove_file(f.target.join(marker)).unwrap();
         }
     }
+}
+
+fn batch_fixture(count: usize, actions: &[(usize, &str)]) -> Fixture {
+    let f = Fixture::new();
+    f.tool("semgrep", "", 0);
+    std::fs::write(f.root.join("rules.yaml"), "batch fixture").unwrap();
+    std::fs::remove_dir_all(&f.target).unwrap();
+    std::fs::create_dir(&f.target).unwrap();
+    for index in 0..count {
+        let action = actions
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map_or("", |(_, a)| *a);
+        std::fs::write(f.target.join(format!("{index:04}.rs")), action).unwrap();
+    }
+    f
+}
+
+#[test]
+fn semgrep_batch_boundaries_and_ceiling() {
+    if !ready() {
+        return;
+    }
+    for count in [512, 513, 6145] {
+        let f = batch_fixture(count, &[]);
+        let report = omgs::sensors::read_report(&f.init("batch"))
+            .unwrap()
+            .unwrap();
+        let runs = count.div_ceil(512).min(12);
+        assert_eq!(report.tools_run, ["semgrep"], "{report:?}");
+        assert_eq!(report.hits.len(), runs + 1, "{report:?}");
+        let duplicate = report.hits.iter().find(|h| h.rule == "duplicate").unwrap();
+        assert_eq!(
+            duplicate.duplicate_sources.as_ref().map_or(0, |s| s.count),
+            runs as u64 - 1
+        );
+        for (i, h) in report
+            .hits
+            .iter()
+            .filter(|h| h.rule != "duplicate")
+            .enumerate()
+        {
+            assert_eq!(h.file, format!("{:04}.rs", i * 512));
+            assert_eq!(h.rule, format!("group-{}", (count - i * 512).min(512)));
+        }
+        assert_eq!(report.semgrep_partial(), count > 6144);
+        if count > 6144 {
+            assert!(report.gaps.iter().any(|g| g.contains("6144.rs")));
+        }
+    }
+}
+
+#[test]
+fn semgrep_batch_failures_keep_neighbors() {
+    if !ready() {
+        return;
+    }
+    let f = batch_fixture(
+        2049,
+        &[(512, "fail"), (1024, "garbage"), (1536, "overflow")],
+    );
+    let report = omgs::sensors::read_report(&f.init("batch"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        report
+            .gaps
+            .iter()
+            .any(|g| g == "semgrep: partial results; scan failed (exit=7)"),
+        "{report:?}"
+    );
+    assert_eq!(report.hits.len(), 3, "{report:?}");
+    assert_eq!(report.hits.last().unwrap().file, "2048.rs");
+    assert!(
+        report
+            .gaps
+            .iter()
+            .any(|g| g.contains("1536 file(s)") && g.contains("path set")),
+        "{:?}",
+        report.gaps
+    );
+    assert!(report.semgrep_partial());
+}
+
+#[test]
+fn semgrep_slow_batch_keeps_neighbors() {
+    if !ready() {
+        return;
+    }
+    let f = batch_fixture(1025, &[(512, "slow")]);
+    let report = omgs::sensors::read_report(&f.init("batch"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.hits.len(), 3, "{report:?}");
+    assert_eq!(report.hits.last().unwrap().file, "1024.rs");
+    assert!(report.semgrep_partial());
+    assert!(
+        report.gaps.iter().any(|g| g.contains("timeout=true")),
+        "{:?}",
+        report.gaps
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn semgrep_cancel_second_batch() {
+    if !ready() {
+        return;
+    }
+    let f = batch_fixture(1025, &[(512, "slow"), (1024, "slow")]);
+    let mut child = f
+        .command(&[
+            "audit",
+            "init",
+            "--target",
+            f.target.to_str().unwrap(),
+            "--out",
+            f.root.join("cancel").to_str().unwrap(),
+        ])
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    loop {
+        if std::fs::read_dir(f.root.join("home"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                std::fs::read_to_string(e.path().join("payload/scratch/batch-running"))
+                    .is_ok_and(|s| s == "0512.rs")
+            })
+        {
+            break;
+        }
+        if child.try_wait().unwrap().is_some() || start.elapsed().as_secs() > 60 {
+            let _ = child.kill();
+            panic!("second batch did not start");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGINT);
+    }
+    let start = std::time::Instant::now();
+    assert!(!child.wait().unwrap().success());
+    assert!(!f.root.join("cancel/sensors.json").exists());
+    assert!(start.elapsed().as_secs() < 30);
+    assert_no_scratch(&f.root.join("home"));
+}
+
+#[test]
+fn semgrep_matching_warnings_only_salvage_target_failures() {
+    if !ready() {
+        return;
+    }
+    let f = Fixture::new();
+    let hit = json!({"check_id":"kept","path":"src/main.rs","start":{"line":1}});
+    let mut errors:Vec<_>=["Timeout","Out of memory","Stack overflow","Internal matching error"].iter().map(|kind|json!({"code":2,"level":"warn","message":"discard","path":"tests/example.rs","type":kind,"rule_id":"fixture"})).collect();
+    errors[0].as_object_mut().unwrap().remove("rule_id");
+    errors.push(json!({"code":3,"level":"warn","message":"discard","path":"broken.swift","type":"Syntax error"}));
+    f.tool(
+        "semgrep",
+        &json!({"results":[hit],"errors":errors}).to_string(),
+        3,
+    );
+    let report = omgs::sensors::read_report(&f.init("matching"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.hits.len(), 1, "{report:?}");
+    assert!(report
+        .gaps
+        .iter()
+        .any(|g| g.starts_with("semgrep: partial results") && g.contains("tests/example.rs")));
+    for (i, kind) in [
+        "Rule parse error",
+        "Invalid YAML",
+        "Unknown",
+        "Timeout during interfile analysis",
+        "OOM during interfile analysis",
+        "Pattern parse error",
+    ]
+    .iter()
+    .enumerate()
+    {
+        errors[1]["type"] = json!(kind);
+        f.tool(
+            "semgrep",
+            &json!({"results":[hit],"errors":errors}).to_string(),
+            3,
+        );
+        let rejected = omgs::sensors::read_report(&f.init(&format!("rejected-{i}")))
+            .unwrap()
+            .unwrap();
+        assert!(
+            rejected.hits.is_empty() && rejected.tools_run.is_empty() && rejected.semgrep_partial(),
+            "{rejected:?}"
+        );
+    }
+}
+
+#[test]
+fn semgrep_preflight_failure_blocks_whole_input() {
+    let f = Fixture::new();
+    f.tool("semgrep", "", 0);
+    let out = f.root.join("unavailable");
+    let result = f
+        .command(&[
+            "audit",
+            "init",
+            "--target",
+            f.target.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ])
+        .env("OMGS_MXC_EXEC", f.root.join("missing"))
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = omgs::sensors::read_report(&out).unwrap().unwrap();
+    assert!(
+        report.semgrep_partial()
+            && report
+                .gaps
+                .iter()
+                .any(|g| g.contains("whole input was not checked")),
+        "{report:?}"
+    );
+    assert!(read(&out.join("coverage-ledger.json"))["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|u| u["status"] == "blocked"
+            && u["id"]
+                .as_str()
+                .unwrap()
+                .starts_with("inventory:sensor-partial:semgrep:")));
+}
+
+#[test]
+fn semgrep_success_diagnostics_retain_hits_and_block_completion() {
+    if !ready() {
+        return;
+    }
+    let f = Fixture::new();
+    for code in [0, 1] {
+        let doc = json!({"results":[{"check_id":"fixture","path":"src/main.rs","start":{"line":1}}],"errors":[{"type":"Rule parse error","level":"error","code":2,"message":"discard"}],"warnings":["discard"],"skipped_rules":[{"rule_id":"discard"}]});
+        f.tool("semgrep", &doc.to_string(), code);
+        let report = omgs::sensors::read_report(&f.init(&format!("diagnostics-{code}")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.hits.len(), 1, "{report:?}");
+        for key in ["errors", "warnings", "skipped_rules"] {
+            assert!(report
+                .gaps
+                .iter()
+                .any(|g| g.starts_with("semgrep: partial results") && g.contains(key)));
+        }
+        assert!(!report.gaps.join(" ").contains("Rule parse error"));
+        assert!(matches!(
+            omgs::remediation::check_report(&[&report.hits[0]], &report, false),
+            omgs::remediation::Outcome::Unavailable(_)
+        ));
+    }
+}
+
+#[test]
+fn semgrep_single_failure_blocks_both_modes_and_publishes_original_gaps() {
+    if !ready() {
+        return;
+    }
+    let f = Fixture::new();
+    f.tool("semgrep", "garbage", 0);
+    let run = f.init("failed");
+    let report = omgs::sensors::read_report(&run).unwrap().unwrap();
+    assert!(report.tools_run.is_empty() && report.semgrep_partial());
+    let partial: Vec<_> = report
+        .gaps
+        .iter()
+        .filter(|g| g.starts_with("semgrep: partial results"))
+        .collect();
+    assert_eq!(partial.len(), 2, "{report:?}");
+    let critic = omgs::critic::critique_run(&run).unwrap();
+    assert!(!critic
+        .disclosed_limits
+        .iter()
+        .any(|l| l.contains("malformed") || l.contains("partial results")));
+    for strict in [false, true] {
+        let mut args = vec!["critic", "--run", run.to_str().unwrap()];
+        if strict {
+            args.push("--require-no-limits");
+        }
+        let out = f.cli(&args);
+        assert_eq!(out.status.code(), Some(1));
+        for gap in &partial {
+            let id = format!(
+                "inventory:sensor-partial:semgrep:{}",
+                omgs::sha256::digest(gap.as_bytes())
+            );
+            assert!(String::from_utf8_lossy(&out.stderr).contains(&id));
+        }
+    }
+    let out = f.cli(&[
+        "report",
+        "--findings",
+        run.join("findings.json").to_str().unwrap(),
+        "--out",
+        run.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for name in ["REPORT.md", "REPORT.html"] {
+        let text = std::fs::read_to_string(run.join(name)).unwrap();
+        assert_eq!(
+            text.matches("Original scanner gap (see coverage ledger): semgrep: partial results")
+                .count(),
+            2
+        );
+        assert_eq!(
+            text.matches("malformed JSON output or missing required metadata")
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn semgrep_shared_setup_failure_blocks_only_configured_scans() {
+    #[cfg(unix)]
+    semgrep_lookup_failures();
+
+    for setup in [
+        "held",
+        "invalid-bundle",
+        #[cfg(unix)]
+        "linked",
+        #[cfg(unix)]
+        "unsafe-home",
+        #[cfg(unix)]
+        "unsafe-directory",
+        #[cfg(unix)]
+        "linked-bundle",
+    ] {
+        let f = Fixture::new();
+        let home = f.root.join("home");
+        omgs::platform::create_private_dir_new(&home).unwrap();
+        let lock = home.join(".omgs-scratch.lock");
+        let mut held = None;
+        match setup {
+            "held" => {
+                omgs::platform::write_private_new(&lock, b"").unwrap();
+                let file = std::fs::OpenOptions::new().write(true).open(&lock).unwrap();
+                file.try_lock().unwrap();
+                held = Some(file);
+            }
+            "invalid-bundle" => std::fs::create_dir(bundled_tool(&f, "semgrep")).unwrap(),
+            #[cfg(unix)]
+            "linked" => std::os::unix::fs::symlink(f.root.join("outside"), &lock).unwrap(),
+            #[cfg(unix)]
+            "unsafe-home" | "unsafe-directory" => {
+                use std::os::unix::fs::PermissionsExt;
+                let path = if setup == "unsafe-home" {
+                    home.clone()
+                } else {
+                    home.join("scanners")
+                };
+                omgs::platform::create_private_dir(&path).unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            #[cfg(unix)]
+            "linked-bundle" => {
+                std::os::unix::fs::symlink(f.bin.join("semgrep"), bundled_tool(&f, "semgrep"))
+                    .unwrap()
+            }
+            _ => unreachable!(),
+        }
+        let rejected = !matches!(setup, "held" | "linked");
+        for mode in ["missing", "configured", "no-rules"] {
+            if mode == "configured" {
+                f.tool("semgrep", r#"{"results":[]}"#, 0);
+            }
+            let run = f.root.join(mode);
+            let mut command = f.command(&[
+                "audit",
+                "init",
+                "--target",
+                f.target.to_str().unwrap(),
+                "--out",
+                run.to_str().unwrap(),
+            ]);
+            if mode == "no-rules" {
+                command.env_remove("OMGS_SEMGREP_CONFIG");
+            }
+            if mode == "missing" {
+                command.env("PATH", &f.bin);
+            }
+            let result = command
+                .env("OMGS_TEST_SHORT_SCRATCH_LOCK", "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let report = omgs::sensors::read_report(&run).unwrap().unwrap();
+            assert!(report.tools_run.is_empty());
+            let gap = report
+                .gaps
+                .iter()
+                .find(|g| {
+                    g.starts_with("semgrep:") || g.starts_with("scratch recovery unavailable")
+                })
+                .unwrap_or_else(|| panic!("{setup} {mode}: {report:?}"));
+            let blocked = mode == "configured" || (mode == "missing" && rejected);
+            if rejected && blocked {
+                assert!(
+                    gap.contains(
+                        "invalid bundled scanner or unsafe private storage; PATH fallback refused"
+                    ),
+                    "{setup}: {gap}"
+                );
+            } else if !rejected {
+                assert!(
+                    gap.contains(if setup == "linked" {
+                        "open lock"
+                    } else {
+                        "timed out waiting"
+                    }),
+                    "{gap}"
+                );
+            }
+            let id = format!(
+                "inventory:sensor-partial:semgrep:{}",
+                omgs::sha256::digest(gap.as_bytes())
+            );
+            let ledger = read(&run.join("coverage-ledger.json"));
+            let count = ledger["units"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|u| u["id"] == id && u["status"] == "blocked")
+                .count();
+            if !blocked {
+                assert!(!report.semgrep_partial() && count == 0);
+                assert!(omgs::critic::critique_run(&run)
+                    .unwrap()
+                    .disclosed_limits
+                    .iter()
+                    .any(|l| l.contains(gap)));
+                continue;
+            }
+            assert!(gap.starts_with("semgrep: partial results; whole input was not checked;"));
+            assert_eq!(count, 1);
+            for strict in [false, true] {
+                let mut args = vec!["critic", "--run", run.to_str().unwrap()];
+                if strict {
+                    args.push("--require-no-limits");
+                }
+                let out = f.cli(&args);
+                assert_eq!(out.status.code(), Some(1));
+                assert!(String::from_utf8_lossy(&out.stderr).contains(&id));
+            }
+            let out = f.cli(&[
+                "report",
+                "--findings",
+                run.join("findings.json").to_str().unwrap(),
+                "--out",
+                run.to_str().unwrap(),
+            ]);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            for name in ["REPORT.md", "REPORT.html"] {
+                let text = std::fs::read_to_string(run.join(name)).unwrap();
+                assert_eq!(text.matches("Original scanner gap (see coverage ledger): semgrep: partial results; whole input was not checked;").count(),1);
+            }
+        }
+        drop(held);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn semgrep_matching_warning_escapes_only_after_staged_path_lookup() {
+    if !ready() {
+        return;
+    }
+    let f = Fixture::new();
+    let name = "src/control\n\x1b.rs";
+    std::fs::write(f.target.join(name), "fixture").unwrap();
+    let mut doc = json!({"results":[{"check_id":"kept","path":"src/main.rs","start":{"line":1}}],"errors":[{"type":"Timeout","level":"warn","code":2,"message":"discard","path":name}]});
+    for (run, path, kept) in [
+        ("exact", name, 1),
+        ("unknown", "src/control\n.rs", 0),
+        ("alias", "src//control\n\x1b.rs", 0),
+    ] {
+        doc["errors"][0]["path"] = json!(path);
+        f.tool("semgrep", &doc.to_string(), 2);
+        let report = omgs::sensors::read_report(&f.init(run)).unwrap().unwrap();
+        assert_eq!(report.hits.len(), kept, "{report:?}");
+        assert!(report.semgrep_partial());
+        assert!(report.gaps.iter().all(|g| !g.contains(char::is_control)));
+        if kept == 1 {
+            assert!(
+                report
+                    .gaps
+                    .iter()
+                    .any(|g| g.contains(r"control\n\u001b.rs")),
+                "{report:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn semgrep_incomplete_decoded_diagnostics_block_without_losing_hits() {
+    if !ready() {
+        return;
+    }
+    let f = Fixture::new();
+    f.tool(
+        "semgrep",
+        r#"{"results":[{"check_id":"kept","path":"src/main.rs","start":{"line":1}}]}"#,
+        0,
+    );
+    std::fs::write(
+        f.target.join(".sensor-fixture/semgrep.mode"),
+        "expanded-stderr",
+    )
+    .unwrap();
+    let run = f.init("expanded-stderr");
+    let report = omgs::sensors::read_report(&run).unwrap().unwrap();
+    assert_eq!(report.hits.len(), 1, "{report:?}");
+    assert!(
+        report
+            .gaps
+            .iter()
+            .any(|g| g == "semgrep: partial results; scanner diagnostics capture incomplete"),
+        "{report:?}"
+    );
+    assert!(!report.gaps.iter().any(|g| g.contains("raw-secret")));
+}
+
+#[cfg(unix)]
+fn semgrep_lookup_failures() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    for case in [
+        "rules-denied",
+        "rules-loop",
+        "rules-fifo",
+        "rules-dangling",
+        "rules-not-dir",
+        "path-denied",
+        "path-loop",
+        "path-mode",
+        "path-dangling",
+        "path-not-dir",
+        "later",
+    ] {
+        if case == "later" && !ready() {
+            continue;
+        }
+        let f = Fixture::new();
+        f.tool("semgrep", r#"{"results":[]}"#, 0);
+        std::fs::remove_file(f.target.join("large.csv")).unwrap();
+        let other = f.root.join("unusable");
+        std::fs::create_dir(&other).unwrap();
+        let entry = other.join("semgrep");
+        let run = f.root.join("audit");
+        let mut cmd = f.command(&[
+            "audit",
+            "init",
+            "--target",
+            f.target.to_str().unwrap(),
+            "--out",
+            run.to_str().unwrap(),
+        ]);
+        if case.starts_with("rules") {
+            cmd.env("OMGS_SEMGREP_CONFIG", &entry);
+        } else {
+            cmd.env("PATH", &other);
+        }
+        match case {
+            "rules-denied" | "path-denied" => {
+                std::fs::write(&entry, "fixture").unwrap();
+                std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            "rules-loop" | "path-loop" => symlink(&entry, &entry).unwrap(),
+            "rules-dangling" | "path-dangling" => symlink(other.join("absent"), &entry).unwrap(),
+            "rules-not-dir" | "path-not-dir" => {
+                std::fs::remove_dir(&other).unwrap();
+                std::fs::write(&other, "fixture").unwrap();
+            }
+            "rules-fifo" => {
+                let name = std::ffi::CString::new(entry.as_os_str().as_bytes()).unwrap();
+                // SAFETY: name is a live NUL-terminated fixture path.
+                assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            }
+            "path-mode" | "later" => {
+                std::fs::write(&entry, "fixture").unwrap();
+                std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o644)).unwrap();
+                if case == "later" {
+                    cmd.env("PATH", std::env::join_paths([&other, &f.bin]).unwrap());
+                }
+            }
+            _ => unreachable!(),
+        }
+        let out = cmd.output().unwrap();
+        if case.ends_with("denied") {
+            std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(
+            out.status.success(),
+            "{case}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report = omgs::sensors::read_report(&run).unwrap().unwrap();
+        if case == "later" {
+            assert!(
+                report.tools_run.iter().any(|s| s == "semgrep") && !report.semgrep_partial(),
+                "{case}: {report:?}"
+            );
+            continue;
+        }
+        let missing = case.ends_with("dangling") || case.ends_with("not-dir");
+        assert_eq!(report.semgrep_partial(), !missing, "{case}: {report:?}");
+        assert_eq!(
+            report.tools_unavailable.iter().any(|s| s == "semgrep"),
+            missing,
+            "{case}: {report:?}"
+        );
+        let critic = omgs::critic::critique_run(&run).unwrap();
+        assert_eq!(
+            critic
+                .gaps
+                .iter()
+                .any(|g| g.contains("inventory:sensor-partial:semgrep:")),
+            !missing,
+            "{case}"
+        );
+        if !missing {
+            let reason = if case.starts_with("rules") {
+                "configured Semgrep rules are inaccessible or not a file or directory"
+            } else {
+                "Semgrep on PATH is inaccessible or not executable"
+            };
+            assert!(
+                report.gaps.contains(&format!(
+                    "semgrep: partial results; whole input was not checked; {reason}"
+                )),
+                "{case}: {report:?}"
+            );
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn semgrep_retained_limit_keeps_earlier_batches_readable() {
+    if !ready() {
+        return;
+    }
+    let f = batch_fixture(1025, &[]);
+    let run = f.root.join("retained");
+    let out = f
+        .command(&[
+            "audit",
+            "init",
+            "--target",
+            f.target.to_str().unwrap(),
+            "--out",
+            run.to_str().unwrap(),
+        ])
+        .env("OMGS_TEST_SEMGREP_RETAINED_BYTES", "1150")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = omgs::sensors::read_report(&run).unwrap().unwrap();
+    assert_eq!(report.hits.len(), 2, "{report:?}");
+    assert!(report.hits.iter().all(|h| h.file == "0000.rs"));
+    assert!(
+        report
+            .gaps
+            .iter()
+            .any(|g| g == "semgrep: partial results; retained result limit"),
+        "{report:?}"
+    );
+    assert!(
+        report
+            .gaps
+            .iter()
+            .any(|g| g.contains("513 file(s)") && g.contains("0512.rs")),
+        "{report:?}"
+    );
+    for command in ["critic", "report", "handoff"] {
+        let out = if command == "report" {
+            f.cli(&[
+                command,
+                "--findings",
+                run.join("findings.json").to_str().unwrap(),
+                "--out",
+                run.to_str().unwrap(),
+            ])
+        } else {
+            f.cli(&[command, "--run", run.to_str().unwrap()])
+        };
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(if command == "critic" { 1 } else { 0 }),
+            "{command}: {stderr}"
+        );
+        if command == "critic" {
+            assert!(stderr.contains("retained result limit"), "{stderr}");
+        }
+    }
+    assert!(std::fs::read_to_string(run.join("REPORT.md"))
+        .unwrap()
+        .contains("retained result limit"));
 }

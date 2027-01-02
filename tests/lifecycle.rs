@@ -3580,6 +3580,217 @@ fn dependency_dispositions_and_disclosed_limits_are_independent() {
 }
 
 #[test]
+fn semgrep_batch_gaps_block_both_critics_and_are_published_once() {
+    let run = finished_review();
+    let mut gaps:Vec<String>=[
+        "whole input was not checked",
+        "whole input was not checked; scratch recovery unavailable",
+        "whole input was not checked; invalid bundled scanner or unsafe private storage; PATH fallback refused",
+        "scanner diagnostics capture incomplete",
+        "retained result limit",
+        "whole input was not checked; configured Semgrep rules are inaccessible or not a file or directory",
+        "whole input was not checked; Semgrep on PATH is inaccessible or not executable",
+        "whole input was not checked; sensor occurrence randomness unavailable",
+        "whole input was not checked; cannot install sensor interruption guard",
+        "batch count limit",
+        "overall deadline",
+        "batch staging interrupted",
+        "cannot stage batch file",
+        "cannot create batch target",
+        "previous batch cleanup incomplete",
+        "batch directory cleanup failed",
+        "supervision incomplete",
+        "private sensor scratch cleanup failed; raw scanner data may remain in the OMGS data directory",
+        "writable sensor scratch byte limit exceeded (limit 1073741824 bytes); scan discarded; reduce scanner writes or repair scratch storage and retry",
+        "scan failed (exit=7)",
+        "scan failed, timed out, or output incomplete (timeout=true, started=true, finished=false, cleanup=true, capture=true)",
+        "malformed JSON output or missing required metadata",
+        "scanner reported diagnostics or skipped input; raw diagnostics discarded",
+        "1 entry/entries omitted due to ambiguous identifiers",
+        "1 file(s) could not be fully parsed: [\"broken.rs\"]",
+        "1 file(s) could not be fully scanned: [\"slow.rs\"]",
+    ].into_iter().map(|reason|format!("semgrep: partial results; {reason}")).collect();
+    for key in [
+        "errors",
+        "warnings",
+        "skipped_rules",
+        "skipped",
+        "skipped_files",
+        "paths.skipped",
+    ] {
+        gaps.push(format!(
+            "semgrep: partial results; tool reported skipped input or diagnostics ({key})"
+        ));
+    }
+    let mut ledger = omgs::ledger::Ledger::default();
+    let mut report = omgs::shape::sensors(
+        &json!({"tools_run":["semgrep"],"tools_unavailable":[],"hits":[],"gaps":gaps}).to_string(),
+    )
+    .unwrap();
+    // Audit seeding must be independent of batch order and repeated reasons.
+    omgs::sensors::seed_units(&report, &mut ledger);
+    report.gaps.reverse();
+    report.gaps.push(gaps[0].clone());
+    omgs::sensors::seed_units(&report, &mut ledger);
+    assert_eq!(ledger.units.len(), gaps.len());
+    run.put("sensors.json", json!(report));
+    run.put("coverage-ledger.json", json!(ledger));
+    let critic = omgs::critic::critique_run(&run.0).unwrap();
+    assert!(
+        critic.disclosed_limits.is_empty(),
+        "{:?}",
+        critic.disclosed_limits
+    );
+    for args in [vec!["critic"], vec!["critic", "--require-no-limits"]] {
+        let out = cli(&run, &args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        for gap in &gaps {
+            let id = format!(
+                "inventory:sensor-partial:semgrep:{}",
+                omgs::sha256::digest(gap.as_bytes())
+            );
+            assert!(ledger
+                .units
+                .iter()
+                .any(|u| u.id == id && u.status == "blocked" && u.note.as_ref() == Some(gap)));
+            assert!(err.contains(&id), "{gap}: {err}");
+        }
+    }
+    let output = publish_report(&run, &[], &run.0);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for name in ["REPORT.md", "REPORT.html"] {
+        let text = std::fs::read_to_string(run.0.join(name)).unwrap();
+        for gap in &gaps {
+            let value = if name.ends_with("html") {
+                omgs::html_escape(gap)
+            } else {
+                gap.clone()
+            };
+            let expected = gaps.iter().filter(|other| other.contains(gap)).count();
+            assert_eq!(text.matches(&value).count(), expected, "{name}: {value}");
+            assert!(text.contains(&format!(
+                "Original scanner gap (see coverage ledger): {value}"
+            )));
+        }
+    }
+}
+
+#[test]
+fn semgrep_size_omission_blocks_until_reviewed_in_both_modes() {
+    let run = finished_review();
+    let summary = "semgrep: 1 input entries/subtrees skipped; 0 manifest records omitted";
+    let size =
+        "semgrep: 1 input files exceed Semgrep's 1000000 byte target limit; not scanned by Semgrep";
+    let manifest = "semgrep: input skip: oversized.rs";
+    let doc = json!({"tools_run":["semgrep"],"tools_unavailable":[],"hits":[],"gaps":[summary,manifest,size]});
+    let report = omgs::shape::sensors(&doc.to_string()).unwrap();
+    let mut ledger = omgs::ledger::Ledger::default();
+    omgs::sensors::seed_units(&report, &mut ledger);
+    assert_eq!(ledger.units.len(), 1);
+    let id = "inventory:sensor-input:0";
+    assert_eq!(ledger.units[0].id, id);
+    run.put("sensors.json", doc);
+    run.put("coverage-ledger.json", json!(ledger));
+    for args in [vec!["critic"], vec!["critic", "--require-no-limits"]] {
+        let out = cli(&run, &args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains(id));
+    }
+    omgs::runmeta::write_atomic(
+        &run.0.join("review.md"),
+        "Reviewed oversized.rs manually and checked the omitted input.",
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"))
+        .args(["ledger", "set", "--ledger"])
+        .arg(run.0.join("coverage-ledger.json"))
+        .args([
+            "--unit",
+            id,
+            "--status",
+            "covered",
+            "--evidence",
+            "review.md",
+            "--note",
+            "Reviewed the omitted input manually",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for args in [vec!["critic"], vec!["critic", "--require-no-limits"]] {
+        let out = cli(&run, &args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains(size));
+    }
+    assert!(publish_report(&run, &[], &run.0).status.success());
+    for name in ["REPORT.md", "REPORT.html"] {
+        let text = std::fs::read_to_string(run.0.join(name)).unwrap();
+        for gap in [summary, manifest, size] {
+            let value = if name.ends_with("html") {
+                omgs::html_escape(gap)
+            } else {
+                gap.to_string()
+            };
+            assert_eq!(text.matches(&value).count(), 1, "{name}: {gap}");
+        }
+    }
+}
+
+#[test]
+fn semgrep_absence_and_other_scanner_failures_only_disclose() {
+    let run = finished_review();
+    let missing = "semgrep: not present on PATH";
+    let other = "gitleaks: scan failed, timed out, or output incomplete (exit=7)";
+    for missing in [
+        missing,
+        "semgrep: local rules required; registry fetching is disabled inside MXC",
+    ] {
+        let gaps = vec![missing, other];
+        let doc = json!({"tools_run":[],"tools_unavailable":["semgrep"],"hits":[],"gaps":gaps});
+        let report = omgs::shape::sensors(&doc.to_string()).unwrap();
+        let mut ledger = omgs::ledger::Ledger::default();
+        omgs::sensors::seed_units(&report, &mut ledger);
+        assert!(ledger.units.is_empty());
+        run.put("sensors.json", doc);
+        for args in [vec!["critic"], vec!["critic", "--require-no-limits"]] {
+            let out = cli(&run, &args);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("passed with 2 disclosed limits"));
+        }
+        assert!(publish_report(&run, &[], &run.0).status.success());
+        for name in ["REPORT.md", "REPORT.html"] {
+            let text = std::fs::read_to_string(run.0.join(name)).unwrap();
+            assert!(!text.contains("Original scanner gap"));
+            for gap in &gaps {
+                let value = if name.ends_with("html") {
+                    omgs::html_escape(gap)
+                } else {
+                    gap.to_string()
+                };
+                assert_eq!(text.matches(&value).count(), 1, "{name}: {gap}");
+            }
+        }
+    }
+}
+
+#[test]
 fn partial_osv_requires_a_unit_but_filtered_packages_are_informational() {
     let run = finished_review();
     let mut sensors = json!({"tools_run":["osv-scanner"],"tools_unavailable":[],"hits":[],

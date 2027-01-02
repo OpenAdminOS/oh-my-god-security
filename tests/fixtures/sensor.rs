@@ -86,6 +86,30 @@ fn main() {
         35,
     );
     check(fs::read(target.join("../outside")).is_err(), 36);
+    if tool == "semgrep" {
+        let config = &args[args.iter().position(|a| a == "--config").unwrap() + 1];
+        if fs::read_to_string(config).unwrap_or_default() == "batch fixture" {
+            assert_eq!(&args[..11], &["scan","--max-target-bytes=1000000","--json","--strict","--quiet","--metrics=off","--disable-version-check","--disable-nosem","--no-git-ignore","--max-memory=512","--jobs=1"]);
+            assert_eq!(args.len(),14);
+            let mut names:Vec<_> = fs::read_dir(&target).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            assert!(names.len() <= 512);
+            let first = &names[0];
+            assert!(fs::read(target.join("../pool").join("1024.rs")).is_err());
+            let marker = tmp.join("batch-running");
+            assert!(!marker.exists());
+            fs::write(marker,first).unwrap();
+            match fs::read_to_string(target.join(first)).unwrap().as_str() {
+                "slow" => std::thread::sleep(Duration::from_secs(180)),
+                "fail" => std::process::exit(7),
+                "garbage" => { println!("invalid"); return; }
+                "overflow" => { println!("{}", "x".repeat(5<<20)); return; }
+                _ => {}
+            }
+            println!(r#"{{"results":[{{"check_id":"group-{}","path":"{}","start":{{"line":1}}}},{{"check_id":"duplicate","path":"0000.rs","start":{{"line":1}}}}],"errors":[]}}"#, names.len(), first);
+            return;
+        }
+    }
     let outside = fs::read_to_string(fixture("outside"))
         .unwrap_or_else(|_| std::process::exit(37));
     check(fs::read(outside).is_err(), 38);
@@ -209,6 +233,12 @@ fn main() {
         // The monitor's depth refusal must cancel this scanner, then cleanup
         // must remove the entire tree rather than leave an unreapable payload.
         std::thread::sleep(Duration::from_secs(120));
+    }
+    if mode == "expanded-stderr" {
+        use std::io::Write;
+        // The raw capture fits, but lossy decoding expands each invalid byte.
+        std::io::stderr().write_all(&vec![0xff; 1_500_000]).unwrap();
+        eprintln!("skipped raw-secret-must-never-be-stored");
     }
     if mode == "timeout" {
         std::thread::sleep(Duration::from_secs(30));

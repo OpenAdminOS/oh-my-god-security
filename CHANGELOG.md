@@ -8,9 +8,11 @@
   limits and optional scanner limits.
   Scanner hits and omissions with ledger units still require dispositions.
   Blocked units still fail with a reason alone, without requiring a reference.
-  Both modes list scanner failures without ledger units, including failed scans,
-  files too large to scan and package extraction failures that checked no dependencies.
-  These limits alone do not fail the critic.
+  Both modes disclose unavailable scanners and failures of other scanners
+  without ledger units, including package extraction failures that checked
+  no dependencies. Failed Semgrep scans block both modes even when setup
+  fails before the first batch. Files over Semgrep's target size limit
+  still require review of the skipped input unit.
   For evaluations saved before this version, rerun the evaluator or use
   `--require-no-limits`. Older evaluations may record incomplete sampling only in `gaps`.
 
@@ -60,6 +62,9 @@
   differs from recorded local calls, even if all charges were manual. Keep the dispatch count
   separate and clarify contract routing and ledger help.
 - Recognize offline databases downloaded by current and older OSV-Scanner releases.
+- Split large Semgrep inputs into bounded sequential batches. Preserve hits
+  from completed batches and disclose failed files and limits in audit and
+  remediation reports. Rules joining files can miss cross-batch matches.
 - Keep scans running when temporary files disappear during scratch usage checks.
 - Prevent Windows scratch recovery from blocking metadata reads in another
   active command.

@@ -193,19 +193,27 @@ pub(crate) fn scan_with_inventory(
         hits: Vec::new(),
         gaps: Vec::new(),
     };
-    if let Err(e) = crate::scratch::recover() {
+    let setup_failure = |mut report: SensorsReport, reason: String| {
+        report.gaps.push(match resolve_for_scan(registry::SEMGREP) {
+            ScanSetup::Missing(_) => reason,
+            ScanSetup::Blocked(error) => unchecked_semgrep(&format!("{reason}; {error}")),
+            ScanSetup::Ready(..) => unchecked_semgrep(&reason),
+        });
         report
-            .gaps
-            .push(format!("scratch recovery unavailable: {e}"));
-        return report;
+    };
+    if let Err(e) = crate::scratch::recover() {
+        return setup_failure(report, format!("scratch recovery unavailable: {e}"));
     }
     let Ok(mut identities) = OccurrenceCoordinator::new() else {
-        report
-            .gaps
-            .push("sensor occurrence randomness unavailable".into());
-        return report;
+        return setup_failure(report, "sensor occurrence randomness unavailable".into());
+    };
+    let Ok(_signals) = crate::supervise::interruption::Guard::install() else {
+        return setup_failure(report, "cannot install sensor interruption guard".into());
     };
     for scanner in SCANNERS {
+        if crate::supervise::interruption::pending() {
+            break;
+        }
         run_offline(
             scanner,
             scope,
@@ -219,19 +227,29 @@ pub(crate) fn scan_with_inventory(
     report
 }
 
+impl SensorsReport {
+    /// Check the final combined projections too. Other scanners can consume
+    /// more than the space reserved for them, independently of Semgrep.
+    pub fn artifact_json(&self) -> Result<(String, String), String> {
+        let summary = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let hits = serde_json::to_string_pretty(&self.hits).map_err(|e| e.to_string())?;
+        if summary.len() as u64 > crate::run_artifact::SENSORS_BYTES
+            || hits.len() as u64 > crate::run_artifact::SENSOR_HITS_BYTES
+        {
+            return Err("combined scanner results exceed the sensor artifact byte limit".into());
+        }
+        Ok((summary, hits))
+    }
+}
+
 /// Publish both sensor projections together and reopen any saved completion.
 /// Scanning must finish before this function acquires family/run locks.
 pub fn publish_report(dir: &Path, report: &SensorsReport) -> Result<(), String> {
     let publish = || {
         let mut writes = crate::runmeta::Transaction::default();
-        writes.text(
-            dir.join("sensor-hits.json"),
-            serde_json::to_string_pretty(&report.hits).map_err(|e| e.to_string())?,
-        );
-        writes.text(
-            dir.join("sensors.json"),
-            serde_json::to_string_pretty(report).map_err(|e| e.to_string())?,
-        );
+        let (summary, hits) = report.artifact_json()?;
+        writes.text(dir.join("sensor-hits.json"), hits);
+        writes.text(dir.join("sensors.json"), summary);
         let mut saved = crate::runmeta::read_optional(dir)?.unwrap_or_default();
         saved.insert("run_status".into(), serde_json::json!("in_progress"));
         if crate::runmeta::read_optional(dir)?.is_some() {
@@ -561,9 +579,47 @@ fn parse_osv(
     Ok(hits)
 }
 
-fn semgrep_config() -> Option<std::path::PathBuf> {
-    let path = std::fs::canonicalize(std::env::var_os("OMGS_SEMGREP_CONFIG")?).ok()?;
-    (path.is_file() || path.is_dir()).then_some(path)
+fn absent(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+fn semgrep_config() -> Result<Option<std::path::PathBuf>, &'static str> {
+    let Some(config) = std::env::var_os("OMGS_SEMGREP_CONFIG") else {
+        return Ok(None);
+    };
+    let resolved = std::fs::canonicalize(config).and_then(|path| {
+        let meta = path.metadata()?;
+        if meta.is_dir() {
+            std::fs::read_dir(&path)?;
+        } else if !meta.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        Ok(path)
+    });
+    match resolved {
+        Ok(path) => Ok(Some(path)),
+        Err(e) if absent(&e) => Ok(None),
+        Err(_) => Err("configured Semgrep rules are inaccessible or not a file or directory"),
+    }
+}
+
+// Diagnostic only. Only the normal registry lookup can select an executable.
+fn semgrep_path_obstructed() -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    let extensions = crate::platform::path_extensions("semgrep");
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .any(|dir| {
+            extensions.iter().any(|ext| {
+                let result = std::fs::metadata(dir.join(format!("semgrep{ext}")));
+                !matches!(result, Err(e) if absent(&e))
+            })
+        })
 }
 
 fn osv_database() -> Option<std::path::PathBuf> {
@@ -619,14 +675,15 @@ impl SensorsReport {
 
 // Semgrep 1.190 core_output.py gives OtherParseError and AstBuilderError
 // the generic fatal code. Never infer a parse warning from the code alone.
-fn parse_warning_files(
-    output: &str,
+fn warning_files(
+    v: &serde_json::Value,
+    targets: &[std::path::PathBuf],
+    incomplete: &mut BTreeSet<String>,
     exit: i32,
     dropped: &mut usize,
 ) -> Result<std::collections::BTreeSet<String>, ()> {
     let mut matched_exit = false;
-    let v = crate::shape::strict_json(output).map_err(|_| ())?;
-    array(field(&v, "results")?)?;
+    array(field(v, "results")?)?;
     for pointer in [
         "/skipped_rules",
         "/warnings",
@@ -641,10 +698,15 @@ fn parse_warning_files(
         }
     }
     let mut files = std::collections::BTreeSet::new();
-    for error in array(field(&v, "errors")?)? {
+    for error in array(field(v, "errors")?)? {
         let path = text(field(error, "path")?)?;
         let kind = field(error, "type")?;
+        let matching = matches!(
+            kind.as_str(),
+            Some("Timeout" | "Out of memory" | "Stack overflow" | "Internal matching error")
+        );
         let code = match kind.as_str() {
+            _ if matching => 2,
             Some("Other syntax error" | "AST builder error") => 2,
             Some("Syntax error" | "Lexical error") | None => 3,
             _ => return Err(()),
@@ -653,7 +715,11 @@ fn parse_warning_files(
         if error["code"].as_i64() != Some(code.into())
             || error["level"] != "warn"
             || !crate::paths::safe_relative(Path::new(path))
-            || !error["rule_id"].is_null()
+            || (matching && path.contains(char::REPLACEMENT_CHARACTER))
+            || (!error["rule_id"].is_null()
+                && (!matching
+                    || text(&error["rule_id"])?
+                        .contains(|c: char| c.is_control() || c == char::REPLACEMENT_CHARACTER)))
         {
             return Err(());
         }
@@ -680,19 +746,37 @@ fn parse_warning_files(
                 }
             }
         }
-        if path.contains(char::REPLACEMENT_CHARACTER) {
+        if matching {
+            // Compare raw names before display escaping. A control-bearing
+            // name must match exactly, even across path normalization.
+            let exact = path.contains(char::is_control);
+            if !targets.iter().any(|p| {
+                if exact {
+                    p.as_os_str() == path
+                } else {
+                    p == Path::new(path)
+                }
+            }) {
+                return Err(());
+            }
+            incomplete.insert(crate::paths::display(Path::new(path)));
+        } else if path.contains(char::REPLACEMENT_CHARACTER) {
             *dropped += 1;
         } else {
-            files.insert(path.to_owned());
+            files.insert(crate::paths::display(Path::new(path)));
         }
     }
     if !matched_exit {
         return Err(());
     }
+    files.retain(|p| !incomplete.contains(p));
     Ok(files)
 }
 
-fn semgrep_gap(files: &std::collections::BTreeSet<String>) -> String {
+fn semgrep_gap(files: &BTreeSet<String>) -> String {
+    coverage_gap(files, "parsed")
+}
+fn coverage_gap(files: &BTreeSet<String>, action: &str) -> String {
     // Keep complete JSON strings only. Include the full set in the identity
     // even when a path or the list is too long to display.
     let mut shown = Vec::new();
@@ -706,7 +790,7 @@ fn semgrep_gap(files: &std::collections::BTreeSet<String>) -> String {
         shown.push(quoted);
     }
     let mut gap = format!(
-        "{PARTIAL_SEMGREP}; {} file(s) could not be fully parsed: [{}]",
+        "{PARTIAL_SEMGREP}; {} file(s) could not be fully {action}: [{}]",
         files.len(),
         shown.join(", ")
     );
@@ -718,6 +802,219 @@ fn semgrep_gap(files: &std::collections::BTreeSet<String>) -> String {
         ));
     }
     gap
+}
+
+// Reserve half of each artifact for inventory, other scanners, gap metadata
+// and duplicate provenance. Tests may lower the budget, never increase it.
+fn retained_limit() -> usize {
+    use crate::run_artifact::{LEDGER_BYTES, SENSORS_BYTES, SENSOR_HITS_BYTES};
+    let limit = LEDGER_BYTES.min(SENSORS_BYTES).min(SENSOR_HITS_BYTES) as usize / 2;
+    #[cfg(debug_assertions)]
+    if let Some(bytes) = std::env::var("OMGS_TEST_SEMGREP_RETAINED_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return limit.min(bytes);
+    }
+    limit
+}
+
+// Count the actual pretty-printed bytes without allocating a second copy
+// of a potentially oversized scanner response.
+struct RemainingBytes(usize);
+
+impl std::io::Write for RemainingBytes {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(buf.len())
+            .ok_or(std::io::ErrorKind::WriteZero)?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn projection_size(value: &impl serde::Serialize, remaining: usize) -> Result<usize, String> {
+    let mut budget = RemainingBytes(remaining);
+    serde_json::to_writer_pretty(&mut budget, value)
+        .map_err(|_| "retained result limit".to_owned())?;
+    Ok(remaining - budget.0)
+}
+
+// Measure each batch before committing it. The nested hit array also bounds
+// the standalone hit file (less indentation). Charge the larger projection
+// before deduplication so each running total is conservative.
+fn retained_batch(
+    hits: Vec<SensorHit>,
+    remaining: usize,
+) -> Result<(Vec<SensorHit>, usize), String> {
+    if hits.is_empty() {
+        return Ok((hits, 0));
+    }
+    let batch = SensorsReport {
+        osv_extracted: Default::default(),
+        tools_run: vec![],
+        tools_unavailable: vec![],
+        hits,
+        gaps: vec![],
+    };
+    let hit_bytes = projection_size(&batch, remaining)?;
+    let mut ledger = crate::ledger::Ledger::default();
+    seed_units(&batch, &mut ledger);
+    let bytes = hit_bytes.max(projection_size(&ledger, remaining)?);
+    Ok((batch.hits, bytes))
+}
+
+#[derive(Default)]
+struct SemgrepResults {
+    retained_bytes: usize,
+    parsed: BTreeSet<String>,
+    incomplete: BTreeSet<String>,
+    diagnostics: BTreeSet<String>,
+    dropped: usize,
+    hits: Vec<SensorHit>,
+    ran: bool,
+    failures: BTreeSet<String>,
+    size_reports: BTreeSet<String>,
+}
+
+impl SemgrepResults {
+    fn accept(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        oversized: &BTreeSet<std::path::PathBuf>,
+        output: &str,
+        code: i32,
+        target: &impl HitTarget,
+        identities: &mut OccurrenceCoordinator,
+    ) -> Result<(), String> {
+        if !(0..=3).contains(&code) {
+            return Err(format!("scan failed (exit={code})"));
+        }
+        let malformed = || "malformed JSON output or missing required metadata".to_owned();
+        let doc = crate::shape::strict_json(output).map_err(|_| malformed())?;
+        let mut dropped = 0;
+        let mut parsed = BTreeSet::new();
+        let mut incomplete = BTreeSet::new();
+        if matches!(code, 2 | 3) {
+            parsed = warning_files(&doc, paths, &mut incomplete, code, &mut dropped)
+                .map_err(|_| format!("scan failed (exit={code})"))?;
+        }
+        if doc.get("paths").is_some_and(|paths| !paths.is_object()) {
+            return Err(malformed());
+        }
+        // Validate the entire document before publishing any reasons or hits.
+        // On successful exits the scanner can still report incomplete coverage.
+        let mut reasons = BTreeSet::new();
+        let mut size_reports = BTreeSet::new();
+        for key in [
+            "/errors",
+            "/warnings",
+            "/skipped_rules",
+            "/skipped",
+            "/skipped_files",
+            "/paths/skipped",
+        ] {
+            if key == "/errors" && matches!(code, 2 | 3) {
+                continue;
+            }
+            if let Some(value) = doc.pointer(key) {
+                let entries = value.as_array().ok_or_else(malformed)?;
+                if entries
+                    .iter()
+                    .any(|entry| !entry.is_object() && text(entry).is_err())
+                {
+                    return Err(malformed());
+                }
+                // Only an independently confirmed target-size omission can
+                // share the existing disclosure. Unknown or mixed skips block.
+                if !entries.is_empty()
+                    && matches!(key, "/skipped" | "/skipped_files" | "/paths/skipped")
+                    && entries.iter().all(|e| {
+                        matches!(
+                            e["reason"].as_str(),
+                            Some("too_big" | "exceeded_size_limit" | "size limit")
+                        ) && e["path"]
+                            .as_str()
+                            .is_some_and(|p| oversized.contains(Path::new(p)))
+                    })
+                {
+                    size_reports.insert(key[1..].replace('/', "."));
+                    continue;
+                }
+                if !entries.is_empty() {
+                    reasons.insert(format!(
+                        "tool reported skipped input or diagnostics ({})",
+                        key[1..].replace('/', ".")
+                    ));
+                    incomplete.extend(paths.iter().map(|p| crate::paths::display(p)));
+                }
+            }
+        }
+        let hits = simple_hits_from_value("semgrep", &doc, target, identities, &mut dropped)
+            .map_err(|_| malformed())?;
+        let (hits, bytes) =
+            retained_batch(hits, retained_limit().saturating_sub(self.retained_bytes))?;
+        self.retained_bytes += bytes;
+        self.size_reports.extend(size_reports);
+        self.diagnostics.extend(reasons);
+        self.ran = true;
+        self.dropped += dropped;
+        self.parsed.extend(parsed);
+        self.incomplete.extend(incomplete);
+        self.hits.extend(hits);
+        Ok(())
+    }
+
+    fn fail(&mut self, paths: &[std::path::PathBuf], reason: String) {
+        self.failures.insert(reason);
+        self.incomplete
+            .extend(paths.iter().map(|p| crate::paths::display(p)));
+    }
+
+    fn finish(self, report: &mut SensorsReport) {
+        if !self.size_reports.is_empty() {
+            if let Some(summary) = report.gaps.iter_mut().find(|g| size_summary(g)) {
+                summary.push_str(&format!(
+                    " (reported in {})",
+                    self.size_reports.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+            }
+        }
+        if !self.failures.is_empty() && !self.ran && self.incomplete.is_empty() {
+            report
+                .gaps
+                .push(format!("{PARTIAL_SEMGREP}; whole input was not checked"));
+        }
+        report.gaps.extend(
+            self.failures
+                .into_iter()
+                .map(|reason| format!("{PARTIAL_SEMGREP}; {reason}")),
+        );
+        if self.ran {
+            report.tools_run.push("semgrep".into());
+        }
+        report.hits.extend(self.hits);
+        report.gaps.extend(
+            self.diagnostics
+                .into_iter()
+                .map(|reason| format!("{PARTIAL_SEMGREP}; {reason}")),
+        );
+        if self.dropped > 0 {
+            report.gaps.push(format!(
+                "{PARTIAL_SEMGREP}; {} entry/entries omitted due to ambiguous identifiers",
+                self.dropped
+            ));
+        }
+        if !self.parsed.is_empty() {
+            report.gaps.push(semgrep_gap(&self.parsed));
+        }
+        if !self.incomplete.is_empty() {
+            report.gaps.push(coverage_gap(&self.incomplete, "scanned"));
+        }
+    }
 }
 
 fn scanner_has_results(
@@ -743,6 +1040,43 @@ fn scanner_has_results(
     true
 }
 
+enum ScanSetup {
+    Ready(Installation, Option<std::path::PathBuf>),
+    Missing(&'static str),
+    Blocked(&'static str),
+}
+
+// Only a confirmed absence is optional for a configured Semgrep scan.
+// An unsafe installation must never enable PATH fallback or imply absence.
+fn resolve_for_scan(scanner: Scanner) -> ScanSetup {
+    let rules = if scanner.name() == "semgrep" {
+        match semgrep_config() {
+            Ok(Some(config)) => Some(config),
+            Ok(None) => {
+                return ScanSetup::Missing(
+                    "local rules required; registry fetching is disabled inside MXC",
+                )
+            }
+            Err(reason) => return ScanSetup::Blocked(reason),
+        }
+    } else {
+        None
+    };
+    match scanner.resolve() {
+        Ok(Some(installation)) => ScanSetup::Ready(installation, rules),
+        Ok(None) if rules.is_some() && semgrep_path_obstructed() => {
+            ScanSetup::Blocked("Semgrep on PATH is inaccessible or not executable")
+        }
+        Ok(None) => ScanSetup::Missing("not present on PATH"),
+        Err(reason) if rules.is_some() => ScanSetup::Blocked(reason),
+        Err(reason) => ScanSetup::Missing(reason),
+    }
+}
+
+fn unchecked_semgrep(reason: &str) -> String {
+    format!("{PARTIAL_SEMGREP}; whole input was not checked; {reason}")
+}
+
 fn run_offline(
     scanner: Scanner,
     target: &crate::policy::Scope,
@@ -752,19 +1086,22 @@ fn run_offline(
     osv_inventory: bool,
 ) {
     let tool = scanner.name();
-    let executable = match scanner.resolve() {
-        Ok(Some(installation)) => installation.path,
-        unavailable => {
+    let (executable, rules) = match resolve_for_scan(scanner) {
+        ScanSetup::Ready(installation, rules) => (installation.path, rules),
+        ScanSetup::Blocked(reason) => {
+            report.gaps.push(unchecked_semgrep(reason));
+            return;
+        }
+        ScanSetup::Missing(reason) => {
             report.tools_unavailable.push(tool.into());
-            let reason = unavailable.err().unwrap_or("not present on PATH");
             report.gaps.push(format!("{tool}: {reason}"));
             return;
         }
     };
     let mut readonly = Vec::new();
     let mut env = Vec::new();
-    let mut args: Vec<String> = match tool {
-        "osv-scanner" => {
+    let mut args: Vec<String> = match (tool, rules) {
+        ("osv-scanner", _) => {
             let Some(db) = osv_database() else {
                 report
                     .gaps
@@ -793,15 +1130,7 @@ fn run_offline(
             .map(str::to_string)
             .to_vec()
         }
-        "semgrep" => {
-            let Some(config) = semgrep_config() else {
-                report.tools_unavailable.push(tool.into());
-                report.gaps.push(
-                    "semgrep: local rules required; registry fetching is disabled inside MXC"
-                        .into(),
-                );
-                return;
-            };
+        (_, Some(config)) => {
             let mut args = [
                 "scan",
                 "--json",
@@ -823,7 +1152,7 @@ fn run_offline(
             readonly.push(config);
             args
         }
-        "gitleaks" => [
+        ("gitleaks", _) => [
             "detect",
             "--source",
             "{target}",
@@ -853,29 +1182,62 @@ fn run_offline(
     if tool == "osv-scanner" && osv_inventory {
         args.insert(2, "--all-packages".into());
     }
-    let result = crate::sandbox::run_scoped_sensor(
-        target,
-        crate::sandbox::SensorRequest {
-            executable: &executable,
-            args,
-            target: target.target(),
-            artifacts,
-            readonly,
-            env,
-            limits: sensor_limits(),
-            semgrep: tool == "semgrep",
-            config: if tool == "gitleaks" {
-                GITLEAKS_CONFIG
-            } else {
-                ""
-            },
-            ignore_files: match tool {
-                "semgrep" => &[".semgrepignore"],
-                "gitleaks" => &[".gitleaksignore"],
-                _ => &[],
-            },
+    let request = crate::sandbox::SensorRequest {
+        executable: &executable,
+        args,
+        target: target.target(),
+        artifacts,
+        readonly,
+        env,
+        limits: sensor_limits(),
+        semgrep: tool == "semgrep",
+        config: if tool == "gitleaks" {
+            GITLEAKS_CONFIG
+        } else {
+            ""
         },
-    );
+        ignore_files: match tool {
+            "semgrep" => &[".semgrepignore"],
+            "gitleaks" => &[".gitleaksignore"],
+            _ => &[],
+        },
+    };
+    if tool == "semgrep" {
+        let mut merged = SemgrepResults::default();
+        let mut gaps = Vec::new();
+        let result = crate::sandbox::scan_batches(
+            target,
+            request,
+            &mut gaps,
+            &mut |paths, oversized, result| {
+                if let Err(reason) = result.and_then(|(output, code)| {
+                    merged.accept(paths, oversized, &output, code, target, identities)
+                }) {
+                    merged.fail(paths, reason);
+                }
+            },
+        );
+        report
+            .gaps
+            .extend(gaps.into_iter().map(|g| format!("semgrep: {g}")));
+        if let Err(reason) = result {
+            if crate::supervise::interruption::pending() {
+                report.gaps.push(format!("semgrep: {reason}"));
+                return;
+            }
+            if merged.ran {
+                merged.failures.insert("supervision incomplete".into());
+            }
+            merged.fail(&[], reason);
+        }
+        merged.finish(report);
+        let mut seen = BTreeSet::new();
+        report
+            .gaps
+            .retain(|gap| !gap.starts_with(PARTIAL_SEMGREP) || seen.insert(gap.clone()));
+        return;
+    }
+    let result = crate::sandbox::run_scoped_sensor(target, request);
     let (output, code, gaps) = match result {
         Ok(result) => result,
         Err(reason) => {
@@ -892,15 +1254,10 @@ fn run_offline(
         ""
     };
     let mut dropped = 0;
-    let partial = if tool == "semgrep" && matches!(code, 2 | 3) {
-        parse_warning_files(&output, code, &mut dropped).ok()
-    } else {
-        None
-    };
-    if partial.is_none() && !scanner_has_results(tool, code, report, version_hint) {
+    if !scanner_has_results(tool, code, report, version_hint) {
         return;
     }
-    let hits = if !matches!(tool, "semgrep" | "osv-scanner") && output.contains('\u{fffd}') {
+    let hits = if tool != "osv-scanner" && output.contains('\u{fffd}') {
         Err(())
     } else {
         match tool {
@@ -911,7 +1268,7 @@ fn run_offline(
                 osv_inventory.then_some(&mut report.osv_extracted),
                 &mut dropped,
             ),
-            "semgrep" | "gitleaks" => {
+            "gitleaks" => {
                 simple_hits_with_identity(tool, &output, target, identities, &mut dropped)
             }
             _ => unreachable!(),
@@ -927,9 +1284,6 @@ fn run_offline(
             "warnings",
             "paths.skipped",
         ] {
-            if partial.is_some() && key == "errors" {
-                continue;
-            }
             let value = if key == "paths.skipped" {
                 v.pointer("/paths/skipped")
             } else {
@@ -946,18 +1300,11 @@ fn run_offline(
         Ok(hits) => {
             report.tools_run.push(tool.into());
             if dropped > 0 {
-                let prefix = if tool == "osv-scanner" {
-                    PARTIAL_OSV
-                } else {
-                    PARTIAL_SEMGREP
-                };
                 report.gaps.push(format!(
-                    "{prefix}; {dropped} entry/entries omitted due to ambiguous identifiers"
+                    "{PARTIAL_OSV}; {dropped} entry/entries omitted due to ambiguous identifiers"
                 ));
             }
-            if let Some(files) = partial.filter(|f| !f.is_empty()) {
-                report.gaps.push(semgrep_gap(&files));
-            }
+
             report.hits.extend(hits);
         }
         Err(()) => report.gaps.push(format!(
@@ -974,10 +1321,20 @@ fn simple_hits_with_identity(
     dropped: &mut usize,
 ) -> Result<Vec<SensorHit>, ()> {
     let v = crate::shape::strict_json(output).map_err(|_| ())?;
+    simple_hits_from_value(tool, &v, target, identities, dropped)
+}
+
+fn simple_hits_from_value(
+    tool: &str,
+    v: &serde_json::Value,
+    target: &(impl HitTarget + ?Sized),
+    identities: &mut OccurrenceCoordinator,
+    dropped: &mut usize,
+) -> Result<Vec<SensorHit>, ()> {
     let items = if tool == "semgrep" {
-        array(field(&v, "results")?)?
+        array(field(v, "results")?)?
     } else {
-        array(&v)?
+        array(v)?
     };
     let mut hits = Vec::new();
     for item in items {
@@ -1030,6 +1387,15 @@ fn trufflehog_hits(output: &str, target: &Path) -> Result<Vec<SensorHit>, ()> {
         target,
         &mut OccurrenceCoordinator::new().map_err(|_| ())?,
     )
+}
+
+fn size_summary(gap: &str) -> bool {
+    gap.strip_prefix("semgrep: ")
+        .and_then(|s| s.split_once(' '))
+        .is_some_and(|(count, rest)| {
+            count.parse::<usize>().is_ok()
+                && rest.starts_with("input files exceed Semgrep's 1000000 byte target limit")
+        })
 }
 
 pub(crate) fn ledger_gap(gap: &str) -> bool {
@@ -1113,7 +1479,7 @@ pub fn seed_units(report: &SensorsReport, ledger: &mut crate::ledger::Ledger) {
                 if gap.starts_with(PARTIAL_OSV) {
                     serde_json::json!("OSV dependency coverage incomplete; review dependency inputs")
                 } else if gap.starts_with(PARTIAL_SEMGREP) {
-                    serde_json::json!("Semgrep parse coverage incomplete; review unparsed input")
+                    serde_json::json!("Semgrep coverage incomplete; review affected input")
                 } else {
                     serde_json::json!("sensor input skipped; reconcile retained path/reason manifest in sensors.json")
                 },
@@ -1121,13 +1487,14 @@ pub fn seed_units(report: &SensorsReport, ledger: &mut crate::ledger::Ledger) {
             ledger.units.push(unit);
         }
     }
+    let mut ids: BTreeSet<_> = ledger.units.iter().map(|u| u.id.clone()).collect();
     for hit in report
         .hits
         .iter()
         .filter(|h| h.class == crate::paths::Class::Code)
     {
         let id = format!("sensor:{}:{}", hit.tool, hit.fingerprint);
-        if !ledger.units.iter().any(|u| u.id == id) {
+        if ids.insert(id.clone()) {
             let mut unit = crate::ledger::Unit::new(&id, &hit.file, &["sensor_hit"], "candidate");
             if let Some(p) = &hit.package {
                 use crate::platform::bounded_label as bounded;
@@ -1242,6 +1609,105 @@ mod offline_tests {
     use super::*;
     use serde_json::json;
 
+    fn parse_warning_files(
+        output: &str,
+        exit: i32,
+        dropped: &mut usize,
+    ) -> Result<BTreeSet<String>, ()> {
+        warning_files(
+            &crate::shape::strict_json(output).map_err(|_| ())?,
+            &[],
+            &mut BTreeSet::new(),
+            exit,
+            dropped,
+        )
+    }
+
+    #[test]
+    fn rejected_documents_leave_no_diagnostics_or_hits() {
+        let mut merged = SemgrepResults::default();
+        let mut ids = OccurrenceCoordinator::new().unwrap();
+        let target = std::path::PathBuf::from("fixture");
+        let files = ["a%.rs".into()];
+        let hit = json!({"check_id":"rule","path":"a%.rs","start":{"line":1}});
+        for bad in [
+            json!({"warnings":["private"],"skipped_files":false,"results":[hit]}),
+            json!({"warnings":[false],"results":[hit]}),
+            json!({"errors":[{}],"results":[hit,{}]}),
+        ] {
+            assert!(merged
+                .accept(
+                    &files,
+                    &BTreeSet::new(),
+                    &bad.to_string(),
+                    0,
+                    &target,
+                    &mut ids
+                )
+                .is_err());
+            assert!(
+                merged.diagnostics.is_empty()
+                    && merged.hits.is_empty()
+                    && merged.incomplete.is_empty()
+                    && !merged.ran
+            );
+        }
+        let doc = json!({"results":[hit],"errors":[{"type":"Timeout","code":2,"level":"warn","message":"discard","path":"a%.rs"}]});
+        merged
+            .accept(
+                &files,
+                &BTreeSet::new(),
+                &doc.to_string(),
+                2,
+                &target,
+                &mut ids,
+            )
+            .unwrap();
+        merged.fail(&files, "failure".into());
+        assert_eq!(merged.incomplete, BTreeSet::from(["a%25.rs".into()]));
+        assert_eq!(
+            merged.hits,
+            simple_hits_with_identity("semgrep", &doc.to_string(), &target, &mut ids, &mut 0)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn matching_warnings_require_staged_paths_and_valid_metadata() {
+        for kind in [
+            "Timeout",
+            "Out of memory",
+            "Stack overflow",
+            "Internal matching error",
+        ] {
+            let warning = json!({"code":2,"level":"warn","message":"discard","path":"a.rs","type":kind,"rule_id":"fixture"});
+            let accepted = |error| {
+                let v = json!({"results":[],"errors":[error]});
+                let mut failed = BTreeSet::new();
+                warning_files(&v, &["a.rs".into()], &mut failed, 2, &mut 0).is_ok()
+                    && failed.contains("a.rs")
+            };
+            assert!(accepted(warning.clone()));
+            let mut absent = warning.clone();
+            absent.as_object_mut().unwrap().remove("rule_id");
+            assert!(accepted(absent));
+            for (key, bad) in [
+                ("level", json!("error")),
+                ("path", json!("../a.rs")),
+                ("path", json!("unknown.rs")),
+                ("rule_id", json!(false)),
+                ("rule_id", json!(" ")),
+                ("rule_id", json!("�")),
+                ("code", json!(3)),
+                ("type", json!("Unknown")),
+            ] {
+                let mut error = warning.clone();
+                error[key] = bad;
+                assert!(!accepted(error));
+            }
+        }
+    }
+
     #[test]
     fn only_structured_target_parse_warnings_can_salvage_exit_three() {
         let pos = json!({"line":1, "col":1, "offset":0});
@@ -1279,14 +1745,10 @@ mod offline_tests {
             "InvalidRuleSchemaError",
             "UnknownLanguageError",
             "Invalid YAML",
-            "Internal matching error",
             "Semgrep match found",
             "Too many matches",
             "Fatal error",
-            "Timeout",
-            "Out of memory",
             "Fixpoint timeout",
-            "Stack overflow",
             "Timeout during interfile analysis",
             "OOM during interfile analysis",
             "Missing plugin",

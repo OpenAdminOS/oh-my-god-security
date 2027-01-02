@@ -207,8 +207,14 @@ function dashboard() {
     gaps = [],
   } = report
   // Older exports have no classified disclosures.
+  const originals = new Set(gaps)
   const reasons = report.disclosedLimits
-    ? report.reasons
+    ? report.reasons.map((line) => {
+        const marker = line.indexOf(', note: ')
+        return line.startsWith('blocked: inventory:sensor-') && marker >= 0 && originals.has(line.slice(marker + 8))
+          ? line.slice(0, marker) + ', see Scanner details'
+          : line
+      })
     : [...new Set([...tools_unavailable.map((t) => t + ' did not run.'), ...gaps, ...report.reasons])]
   const content = box('content')
   main.replaceChildren(content)

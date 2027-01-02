@@ -47,6 +47,19 @@ pub(crate) fn is_executable(p: &Path) -> bool {
     }
 }
 
+pub(crate) fn path_extensions(name: &str) -> Vec<String> {
+    if cfg!(windows) && Path::new(name).extension().is_none() {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into())
+            .split(';')
+            .filter(|e| [".exe", ".com"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+            .map(|e| e.to_ascii_lowercase())
+            .collect()
+    } else {
+        vec![String::new()]
+    }
+}
+
 /// Find `name` on PATH. On Windows each PATHEXT extension is tried when the
 /// name has none. Relative PATH entries are ignored so the current directory
 /// can never supply a tool. Windows batch scripts are excluded to avoid
@@ -60,16 +73,7 @@ pub fn which(name: &str) -> Option<PathBuf> {
         return None;
     }
     let path = std::env::var_os("PATH")?;
-    let exts: Vec<String> = if cfg!(windows) && Path::new(name).extension().is_none() {
-        std::env::var("PATHEXT")
-            .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into())
-            .split(';')
-            .filter(|e| [".exe", ".com"].iter().any(|x| e.eq_ignore_ascii_case(x)))
-            .map(|e| e.to_ascii_lowercase())
-            .collect()
-    } else {
-        vec![String::new()]
-    };
+    let exts = path_extensions(name);
     for dir in std::env::split_paths(&path) {
         if !dir.is_absolute() {
             continue;

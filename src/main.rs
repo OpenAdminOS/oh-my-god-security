@@ -6,7 +6,6 @@ use omgs::model::{identity, FindingsFile};
 use omgs::policy::Scope;
 use omgs::report::{render_html, render_markdown, render_sarif, ReportMeta};
 use omgs::sandbox::{prove, ProveOutcome, ProveRequest, Tier};
-use omgs::sensors::run_sensors;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -2332,6 +2331,9 @@ fn cmd_report(args: &[String]) -> Result<(), String> {
             let evidence = omgs::adjudication::report_lines_view(run, &view)?;
             let evidence_md = omgs::adjudication::render_lines(&evidence, false);
             let evidence_html = omgs::adjudication::render_lines(&evidence, true);
+            if let Some(report) = &sensors {
+                meta.reference_scanner_gaps(report);
+            }
             let sensor_md = omgs::report::sensor_section(sensors.as_ref(), false);
             let sensor_html = omgs::report::sensor_section(sensors.as_ref(), true);
             writes.text(
@@ -3385,23 +3387,19 @@ fn audit_init_limited(rest: &[String], inventory_limit: usize) -> Result<PathBuf
     )
     .map_err(|e| e.to_string())?;
     if !has(rest, "--no-sensors") {
-        let sensors = run_sensors(&scope, &out_abs);
+        let sensors = run_sensors(&scope, &out_abs)?;
         omgs::sensors::seed_units(&sensors, &mut ledger);
-        write_out(
-            out_abs.join("coverage-ledger.json"),
-            serde_json::to_string_pretty(&ledger).unwrap(),
-        )
-        .map_err(|e| e.to_string())?;
-        write_out(
-            out_abs.join("sensor-hits.json"),
-            serde_json::to_string_pretty(&sensors.hits).unwrap(),
-        )
-        .map_err(|e| e.to_string())?;
-        write_out(
-            out_abs.join("sensors.json"),
-            serde_json::to_string_pretty(&sensors).unwrap_or_default(),
-        )
-        .map_err(|e| e.to_string())?;
+        let (summary, hits) = sensors.artifact_json()?;
+        let coverage = serde_json::to_string_pretty(&ledger).map_err(|e| e.to_string())?;
+        if coverage.len() as u64 > omgs::run_artifact::LEDGER_BYTES {
+            return Err(
+                "combined inventory and scanner results exceed the coverage ledger byte limit"
+                    .into(),
+            );
+        }
+        write_out(out_abs.join("coverage-ledger.json"), coverage).map_err(|e| e.to_string())?;
+        write_out(out_abs.join("sensor-hits.json"), hits).map_err(|e| e.to_string())?;
+        write_out(out_abs.join("sensors.json"), summary).map_err(|e| e.to_string())?;
     }
     // Bring the reviewer's recorded intent answers for this exact target into
     // the run, so earlier answers resolve matching questions in the report.
@@ -3520,6 +3518,17 @@ fn cmd_setup(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+// Keep the handler installed until the caller can distinguish cancellation
+// from a scanner failure and avoid publishing an interrupted report.
+fn run_sensors(scope: &Scope, artifacts: &Path) -> Result<omgs::sensors::SensorsReport, String> {
+    let _signals = omgs::supervise::interruption::Guard::install().map_err(|e| e.to_string())?;
+    let report = omgs::sensors::run_sensors(scope, artifacts);
+    if omgs::supervise::interruption::pending() {
+        return Err("sensor scan interrupted".into());
+    }
+    Ok(report)
+}
+
 fn cmd_check(args: &[String]) -> Result<(), String> {
     let target_raw = flag(args, "--target").ok_or("check requires --target <repo>")?;
     let target = std::fs::canonicalize(&target_raw).map_err(|e| e.to_string())?;
@@ -3547,7 +3556,7 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     let artifacts = flag(args, "--out")
         .map(PathBuf::from)
         .unwrap_or_else(|| data_dir().join("prove-scratch"));
-    let sensors = run_sensors(&scope, &artifacts);
+    let sensors = run_sensors(&scope, &artifacts)?;
     for tool in &sensors.tools_run {
         let hits: Vec<_> = sensors.hits.iter().filter(|h| &h.tool == tool).collect();
         let vendored = hits.iter().filter(|h| h.vendored).count();

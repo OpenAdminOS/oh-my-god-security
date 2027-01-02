@@ -390,3 +390,20 @@ test('partial dependency scans separate scanner details, limits and blocked deci
   await page.locator('summary').filter({ hasText: 'Dependency coverage' }).click()
   await expect(page.getByText('covered: other 1.0.0 · TEST-2')).toBeVisible()
 })
+
+test('Semgrep gaps appear once beside separate size and availability limits', async ({ page }) => {
+  const gap = 'semgrep: partial results; batch count limit'
+  const size = "semgrep: 1 input files exceed Semgrep's 1000000 byte target limit"
+  const absent = 'other: not present on PATH'
+  await page.evaluate(({ gap, size, absent }) => Object.assign(report, {
+    reviewed: false, scan: 'incomplete', tools_run: ['semgrep'], tools_unavailable: ['other'],
+    gaps: [gap, gap, size, absent],
+    reasons: ['blocked: inventory:sensor-partial:semgrep:abc, note: ' + gap, 'blocked: inventory:sensor-partial:semgrep:def, note: reviewer note'],
+    disclosedLimits: ['Scanner limit: ' + size, 'Scanner unavailable: ' + absent],
+  }), { gap, size, absent })
+  await load(page)
+  const details = page.locator('details').filter({ has: page.locator('summary').filter({ hasText: /^Scanner details/ }) })
+  await expect(details.getByText(gap, { exact: true })).toBeVisible()
+  await expect(page.getByText('reviewer note')).toBeVisible()
+  for (const text of [gap, size, absent]) await expect(page.getByText(text)).toHaveCount(1)
+})

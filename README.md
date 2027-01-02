@@ -459,6 +459,7 @@ secrets are listed separately in [SECURITY.md](SECURITY.md#release-owner-configu
 | `GH_TOKEN`, `GITHUB_TOKEN`, `GH_HOST`, `GH_CONFIG_DIR` | Read by external gh, not the binary. Existing gh authentication/configuration controls optional provenance checks. |
 | `OMGS_REQUIRE_RECIPES` | Test suite only: comma-separated runtimes whose absence must fail recipe tests. |
 | `OMGS_TEST_SCRATCH_PARENT`, `OMGS_TEST_LOW_FD_CLEANUP`, `OMGS_TEST_DOCTOR_RECOVERY` | Test-only scratch recovery, descriptor-limit and doctor subprocess hooks. |
+| `OMGS_TEST_SEMGREP_RETAINED_BYTES`, `OMGS_TEST_SHORT_SCRATCH_LOCK` | Debug builds only. Lower the 8 MiB Semgrep retention budget or shorten the scratch lock wait to 50 ms for tests. Release builds ignore both settings. |
 | `OMGS_TEST_RESOLVE`, `OMGS_TEST_CLONE_DEADLINE_MS` | Debug builds only: a fixed `host=address` resolution and a shorter clone deadline for tests. Release builds ignore them. |
 | `OMGS_TEST_PUBLICATION_DIR`, `OMGS_OWNER_TEST_DIR`, `OMGS_CAPTURE_CHILD`, `OMGS_SHUTDOWN_MARKER_CHILD`, `OMGS_TEST_PROBE_JSON` | Regression child-process hooks, with no installer authority or production signature bypass. |
 
@@ -521,8 +522,10 @@ Unidentified standalone legacy runs remain chargeable, but cannot start a linked
 If a script uses this exit code to decide whether to merge, add `--require-no-limits` to
 keep the previous exit status of 1 in these cases. Run `omgs critic --run DIR --require-no-limits`
 before `omgs gate`. Read the limits in REPORT.md, REPORT.html or HANDOFF.md. Both modes disclose
-unavailable scanners and scanner gaps without ledger units. Scanner hits and seeded omissions
-still require review.
+unavailable scanners and complete failures of other scanners without ledger units.
+A failed Semgrep scan blocks both modes, even when setup fails before the first batch.
+Files over Semgrep's 1,000,000 byte limit count as skipped input. Both modes require
+review of that ledger unit even though the report also lists the size limit.
 
 For evaluations saved before this version, rerun the evaluator or use `--require-no-limits`.
 Older evaluations may record incomplete sampling only in `gaps`, which the default critic
