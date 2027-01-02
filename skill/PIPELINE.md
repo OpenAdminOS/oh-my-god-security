@@ -55,16 +55,18 @@ a 120 second deadline and 4 MiB output cap. See README for the teardown margin.
 
 TruffleHog uses `--no-verification --no-update --no-ignore-tag`. OSV-Scanner uses
 `--offline-vulnerabilities --offline --no-call-analysis --no-resolve --no-ignore` and an OMGS-owned
-empty `--config`, bypassing repository suppression files. Semgrep requires local
-`OMGS_SEMGREP_CONFIG` rules; registry fetching is disabled. The copied `.semgrepignore` and
-`.gitleaksignore` files are removed in any letter case, `.gitignore` and inline `nosemgrep` are
-disabled. Tool-reported skipped input and
-diagnostics remain gaps.
+empty `--config`, bypassing repository suppression files. Semgrep uses managed security rules
+unless `OMGS_SEMGREP_CONFIG` selects a local file or directory. Registry fetching is disabled.
+The copied `.semgrepignore` and `.gitleaksignore` files are removed in any letter case.
+`.gitignore` and inline `nosemgrep` are disabled. Tool-reported skipped input and diagnostics
+remain gaps.
 
-A missing `OMGS_OSV_DB` cache (default `<OMGS data dir>/osv-db`) is a gap, never permission to
-fetch. Database download remains a separate explicit network opt-in using the README command,
-outside MXC only because this is a network fetch the user has opted into. OMGS never runs it
-automatically.
+OSV uses the cache selected by `OMGS_OSV_DB`, then the default
+`<OMGS data dir>/osv-db` if it contains an archive, otherwise the managed
+database. Missing data is a coverage gap. Scans never fetch it. Users can run
+`omgs setup --scanners` separately to install tools and rules or refresh
+individual OSV ecosystems. OMGS never runs it automatically. Each component needs fresh
+terminal consent.
 
 Read `sensor-hits.json` and `sensors.json` during mapping. Raw secret values are not retained. Each
 code-class hit seeds a `sensor:<tool>:<fingerprint>` candidate unit. OSV package name, version and

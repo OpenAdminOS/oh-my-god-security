@@ -340,12 +340,12 @@ owner-private artifact policy; it is never copied into the workspace.
 
 `audit init` and `check` look first in `<OMGS data dir>/scanners/` for
 `gitleaks`, `semgrep`, `trufflehog` and `osv-scanner` (add `.exe` on Windows).
-The operator supplies and verifies these executables. OMGS installs nothing.
+These top-level entries belong to the operator and take precedence over managed copies.
 Use an owner-private directory and regular, single-link files owned by the
 current user. On Unix use mode 0700 for the directory and executables.
 Group or world write access and set-ID bits on executables are refused.
 
-An absent entry permits a PATH lookup with native PATHEXT extensions on
+An absent entry permits a lookup under `scanners/managed/<name>/`, then a PATH lookup with native PATHEXT extensions on
 Windows. An unsafe directory or invalid entry produces a gap and blocks
 PATH substitution. `omgs doctor` reports the selected path, its source and
 missing local prerequisites without launching any scanner. Sensor inputs
@@ -361,9 +361,8 @@ supported OS. Offline flags do not substitute for this enforcement.
 - Gitleaks detects credentials without git history. OMGS requires Gitleaks
   8.23.0 or newer, supplies its own default-rule config and disables inline
   allow comments.
-- Semgrep requires an existing local `OMGS_SEMGREP_CONFIG` rules file or
-  directory. Registry shorthand and `OMGS_SEMGREP_ALLOW_REGISTRY` no longer
-  enable fetching. Download rules separately before scanning. The disposable
+- Semgrep uses managed security rules unless `OMGS_SEMGREP_CONFIG` selects a local file or directory. Registry shorthand and `OMGS_SEMGREP_ALLOW_REGISTRY` no longer
+  enable fetching. The disposable
   copy removes every `.semgrepignore` in any letter case (and every
   `.gitleaksignore` for Gitleaks), and `--no-git-ignore --disable-nosem`
   disables repository ignores and inline `nosemgrep` comments. Scanner defaults
@@ -410,7 +409,7 @@ supported OS. Offline flags do not substitute for this enforcement.
   --no-resolve --no-ignore` and an OMGS-owned empty `--config`. Repository
   `osv-scanner.toml` overrides and `.gitignore` cannot suppress results. Set
   `OMGS_OSV_DB` to an existing cache root with
-  `osv-scalibr/<ecosystem>/all.zip` or `osv-scanner/<ecosystem>/all.zip`; the default is `<OMGS data dir>/osv-db`.
+  `osv-scalibr/<ecosystem>/all.zip` or `osv-scanner/<ecosystem>/all.zip`; the default is `<OMGS data dir>/osv-db` if it contains a nonempty archive, otherwise `scanners/managed/osv-db` below the data directory.
   Missing or corrupt databases remain gaps. On exit 127, a recognized missing
   offline database diagnostic blocks verification while preserving validated
   results for other ecosystems. Only known ecosystem names are displayed.
@@ -444,7 +443,7 @@ supported OS. Offline flags do not substitute for this enforcement.
   No dependency resolution, target builds, tests or package scripts are
   requested.
 
-OSV database downloads remain a separate explicit network opt-in. The download
+Use `omgs setup --scanners` to install or refresh individual ecosystems. Manual preparation also works. The download
 runs outside MXC only because it is a network fetch the user has opted into.
 After approving that network access, run the following command
 with your already installed OSV-Scanner outside an OMGS audit. Replace CACHE
@@ -797,7 +796,69 @@ a live MXC deny test and an optional repository policy with gate or advisory
 mode. It installs the pack as `omgs-security-review`, the same name used by the
 Skills CLI. It detects existing `.claude`, `.codex`, `.agents`, `.cursor`,
 `.gemini`, `.copilot`, `.config/opencode` and `.codeium/windsurf` directories in
-your home. It leaves absent roots alone. No agent or tool is downloaded.
+your home. It leaves absent roots alone. The final optional step opens
+`omgs setup --scanners`. A dry run lists the plan without contacting a server.
+The scanner step accepts only fresh terminal answers, including for removal.
+It skips existing tools. Doctor never runs them to guess a version. Each
+component requires its own `yes`. The Semgrep question covers its Python build,
+Semgrep and all dependencies. `list` prints file details and repeats the
+question. OSV databases matching the current folder come first. Type `more`
+to see the others. Each ecosystem needs its own approval.
+
+Setup starts curl from a fixed system directory, disables configuration files,
+clears the environment and streams into private staging. Windows restores
+only `SystemRoot` and `WINDIR` from the system directory. Each file gets
+60 seconds plus its pinned size or cap at 1 Mbit/s, up to one hour across
+both hops. Curl also has a 15-second connection timeout and a low-speed cutoff of
+1,024 bytes per second for 20 seconds. Only the GitHub release asset redirect
+is followed, after checking its exact host. At the next interactive setup,
+OMGS checks private `.omgs-stage-*` directories under the setup lock. It
+removes only those with a matching nonce and an available lease lock.
+Doctor compares managed programs and rules with the SHA-256 digests in their
+receipts. Scans do not run this additional diagnostic.
+
+The release table in `src/scanner_setup/releases.tsv` records official asset
+URLs, versions, licences, sizes and SHA-256 values. Update the relevant rows
+together. Resolve Semgrep wheels for the pinned Python and platform, then
+verify each file against the publisher's PyPI metadata. Setup extracts wheels
+directly into private site-packages and launches the Python console entry point.
+It never runs a package resolver, build script or post-install hook. Only
+Apple Silicon has a verified Python set. Paths containing whitespace or too
+long for a shebang require a user installation.
+
+Semgrep 1.190.0 pins dependencies with published advisories. The affected
+`mcp` 1.29.0 client and server paths require an MCP session or service.
+OMGS invokes local scan mode, starts no MCP service and denies network
+access. The `wcmatch` 8.5.2 wildcard matching advisories
+(GHSA-53pm-wgxf-c6qf and GHSA-5fhc-4v76-7q52) concern excessive CPU use
+on crafted filenames or paths. Offline scans can still encounter such
+input. The scanner deadline limits exposure and timeouts leave a gap.
+Recheck both dependencies when updating the pinned wheels.
+
+Rules come separately from the pinned Semgrep Rules repository archive under
+the Semgrep Rules License v1.0 for internal business purposes only. Setup
+stores the upstream LICENSE beside the security directory. No rules ship in OMGS. The selector recognizes
+only the pinned repository's format, skips YAML test fixtures and requires one
+explicit `category: security` per rule. It skips mixed or ambiguous files and
+Apex rules that need a separate plugin. It installs the original bytes. When
+updating the archive, compare the selected files against an independent YAML
+parse. The managed launcher uses Semgrep's scan-time rule validation for this
+directory to avoid starting a validation process per file. User configurations
+keep the upstream default pre-validation.
+
+For commit `58d30412abfcfc47500ad2c6ffd5915741b18916`, an independent YAML
+parse selected the same 1,677 files (1,694 rules), with identical bytes.
+On Apple Silicon, Semgrep 1.190.0 scanned five synthetic Python files, five
+JavaScript files and a Cargo lockfile with one job. Six runs per set took a
+median 7.951 seconds for the security files and 9.802 seconds for all 2,153
+rules, excluding setup and sandbox startup. Both used scan-time validation.
+The full set reported 19 missing-plugin diagnostics. The security set had none.
+
+OSV archives come from `osv-vulnerabilities.storage.googleapis.com`. Each
+ecosystem has a separate prompt and a 384 MiB download cap. Setup reads each
+JSON record and checks its ID before publishing the archive. Its modification
+time records the local download date. OSV data changes daily and has no
+pinned checksum. Missing ecosystems can still produce gaps.
 
 ```sh
 omgs setup --dry-run
@@ -809,7 +870,7 @@ omgs setup --install-skills --verify-mxc --write-policy /path/to/repo --mode gat
 ```
 
 `--yes` installs skills and runs `doctor --live` without prompts. Explicit step
-flags perform only the selected steps without prompts. `--dry-run` performs no
+flags select individual steps. Scanner setup always asks before downloading or removing files. `--dry-run` performs no
 writes or live test and lists only detected destinations. Noninteractive setup
 without step flags or `--yes` is also a dry run. The live test has the same
 fail-closed exit behavior as `doctor --live`, including exit 3 when MXC cannot

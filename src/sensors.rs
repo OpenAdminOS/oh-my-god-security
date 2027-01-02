@@ -747,7 +747,13 @@ fn absent(error: &std::io::Error) -> bool {
 }
 
 fn semgrep_config() -> Result<Option<std::path::PathBuf>, &'static str> {
-    let Some(config) = std::env::var_os("OMGS_SEMGREP_CONFIG") else {
+    let config = match std::env::var_os("OMGS_SEMGREP_CONFIG") {
+        Some(v) => Some(v),
+        None => crate::scanner_setup::managed("rules")
+            .map_err(|_| "invalid managed rules")?
+            .map(|dir| dir.join("security").into_os_string()),
+    };
+    let Some(config) = config else {
         return Ok(None);
     };
     let resolved = std::fs::canonicalize(config).and_then(|path| {
@@ -788,12 +794,19 @@ fn semgrep_path_obstructed() -> Option<String> {
 fn osv_database() -> Option<std::path::PathBuf> {
     let root = std::env::var_os("OMGS_OSV_DB")
         .map(std::path::PathBuf::from)
-        .or_else(|| crate::platform::data_dir().map(|d| d.join("osv-db")))?;
+        .or_else(|| {
+            let existing = crate::platform::data_dir()?.join("osv-db");
+            if has_osv_archive(&existing) {
+                Some(existing)
+            } else {
+                Some(crate::scanner_setup::root()?.join("osv-db"))
+            }
+        })?;
     let root = std::fs::canonicalize(root).ok()?;
     has_osv_archive(&root).then_some(root)
 }
 
-fn has_osv_archive(root: &Path) -> bool {
+pub(crate) fn has_osv_archive(root: &Path) -> bool {
     // Require an existing nonempty ecosystem archive. The scanner validates its
     // contents and fails closed for missing ecosystems or a corrupt archive.
     ["osv-scalibr", "osv-scanner"]

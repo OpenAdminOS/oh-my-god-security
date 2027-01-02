@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Preview optional scanner downloads with `omgs setup --scanners --dry-run`.
+  Interactive setup asks once per component. Type `list` for file details.
+  Setup offers offline OSV data for the current project first.
+  Doctor checks managed programs for changes and reports sources and database age. Use `--scanners --remove` in setup
+  to remove unchanged managed copies after confirmation.
 - Semgrep keeps validated hits when unfamiliar diagnostics identify staged files
   and records those files as incomplete. OSV-Scanner distinguishes missing
   package sources from extraction failures and reports missing offline databases

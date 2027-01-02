@@ -1,4 +1,4 @@
-//! Operator-installed executables. Only registry names can become path components.
+//! Operator-installed and managed executables. Only registry names can become path components.
 use crate::platform;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -29,7 +29,7 @@ impl Scanner {
         match self.0 {
             "semgrep" => match super::semgrep_config() {
                 Ok(Some(_)) => None,
-                Ok(None) => Some("local rules in OMGS_SEMGREP_CONFIG"),
+                Ok(None) => Some("local rules (setup or OMGS_SEMGREP_CONFIG)"),
                 Err(reason) => Some(reason),
             },
             "osv-scanner" if super::osv_database().is_none() => {
@@ -43,8 +43,12 @@ impl Scanner {
         let home = platform::data_dir().ok_or("OMGS data directory unavailable")?;
         match self.bundled(&home) {
             Ok(Some(path)) => Ok(Some(Installation {
+                source: if path.parent() == Some(home.join("scanners").as_path()) {
+                    "bundled"
+                } else {
+                    "OMGS"
+                },
                 path,
-                source: "bundled",
             })),
             Ok(None) => Ok(platform::which(self.0).map(|path| Installation {
                 path,
@@ -56,7 +60,7 @@ impl Scanner {
         }
     }
 
-    fn bundled(self, home: &Path) -> io::Result<Option<PathBuf>> {
+    pub(crate) fn bundled(self, home: &Path) -> io::Result<Option<PathBuf>> {
         // Only absence permits PATH lookup. Inspect links before opening, even
         // when they have no destination. The operator owns the private tree.
         let dir = home.join("scanners");
@@ -67,9 +71,17 @@ impl Scanner {
             };
             platform::check_private_dir(parent)?;
         }
-        let path = dir.join(format!("{}{}", self.0, std::env::consts::EXE_SUFFIX));
+        let filename = format!("{}{}", self.0, std::env::consts::EXE_SUFFIX);
+        let mut path = dir.join(&filename);
+        if matches!(std::fs::symlink_metadata(&path),Err(e) if e.kind()==io::ErrorKind::NotFound) {
+            if let Some(managed) = crate::scanner_setup::managed(self.0)? {
+                path = managed.join(filename);
+            }
+        }
         let meta = match std::fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && path.parent() == Some(&dir) => {
+                return Ok(None)
+            }
             result => result?,
         };
         if !meta.is_file() || platform::is_link(&meta) {

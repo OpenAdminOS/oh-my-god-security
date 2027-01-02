@@ -40,6 +40,7 @@ pub mod route;
 pub mod run_artifact;
 pub mod runmeta;
 pub mod sandbox;
+pub mod scanner_setup;
 pub mod scratch;
 pub mod screenshot;
 pub mod sensors;
