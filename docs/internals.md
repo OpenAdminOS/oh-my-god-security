@@ -377,19 +377,20 @@ supported OS. Offline flags do not substitute for this enforcement.
   Legacy hits still load. Verification refuses legacy and opaque originals,
   opaque matches in the affected file and new opaque matches elsewhere that
   could indicate a relocated issue.
-  Strict exit 2 or 3 retains validated hits only when every diagnostic is a per-file
-  warning with code 3 and type `Syntax error`, `Lexical error` or structured
-  `PartialParsing`, or code 2 and type `Other syntax error` or `AST builder error`.
-  Code 2 also accepts `Timeout`, `Out of memory`, `Stack overflow` and
-  `Internal matching error` at level `warn` for a file in that batch, with a
-  nonempty, unambiguous rule ID when supplied. Configuration, rule and
-  unknown errors invalidate the whole batch on exits 2 and 3. On exits 0 and 1,
-  diagnostic and skipped-rule lists retain valid hits but block coverage.
+  On strict exit 2 or 3, each diagnostic must identify an exact staged file
+  in that batch, except that a safe relative parse-error path containing U+FFFD
+  is omitted with a counted blocking gap while validated hits are kept.
+  Recognized parse errors record a parsing gap. Timeouts, memory
+  and stack exhaustion, and internal matching errors mark the named file
+  incomplete. Other diagnostic kinds mark the entire batch incomplete while
+  retaining validated hits. Unattributed
+  errors, inconsistent paths and skipped rules invalidate the batch. On exits
+  0 and 1, diagnostic and skipped-rule lists retain valid hits but block coverage.
   At least one code must match the exit. The gap counts distinct paths and shows up to 128 escaped
   names within a 4096-byte path budget. A changed set requires fresh ledger
   review, including when names are omitted. Only Semgrep fixes are blocked by
   this gap. Replacement characters in source are tolerated. Ambiguous result
-  paths, rule IDs or warning paths are omitted with a counted blocking gap. Malformed JSON and
+  paths and rule IDs are omitted with a counted blocking gap. Malformed JSON and
   captures exceeding 4 MiB still fail closed. Messages and source are discarded. Inside MXC,
   Semgrep can read its whole site-packages directory, including unrelated
   packages and anything stored there; install it in a dedicated virtual
@@ -409,8 +410,11 @@ supported OS. Offline flags do not substitute for this enforcement.
   `osv-scanner.toml` overrides and `.gitignore` cannot suppress results. Set
   `OMGS_OSV_DB` to an existing cache root with
   `osv-scalibr/<ecosystem>/all.zip` or `osv-scanner/<ecosystem>/all.zip`; the default is `<OMGS data dir>/osv-db` if it contains a nonempty archive, otherwise `scanners/managed/osv-db` below the data directory.
-  Missing or corrupt databases remain gaps. Exit 128 records OSV-Scanner in
-  `tools_run` with a coverage gap because no packages were extracted and no
+  Missing or corrupt databases remain gaps. On exit 127, a recognized missing
+  offline database diagnostic blocks verification while preserving validated
+  results for other ecosystems. Only known ecosystem names are displayed.
+  Exit 128 records OSV-Scanner in
+  `tools_run` with a coverage gap because no package sources were found and no
   dependencies were checked. Dependency files may be absent, empty, unsupported
   or unreadable. Extraction errors on this exit are failures instead. On
   exits 0 and 1, extraction diagnostics preserve validated hits but mark

@@ -7,6 +7,10 @@
   Setup offers offline OSV data for the current project first.
   Doctor checks managed programs for changes and reports sources and database age. Use `--scanners --remove` in setup
   to remove unchanged managed copies after confirmation.
+- Semgrep keeps validated hits when unfamiliar diagnostics identify staged files
+  and records those files as incomplete. OSV-Scanner distinguishes missing
+  package sources from extraction failures and reports missing offline databases
+  while retaining usable results.
 
 - `omgs critic` now exits 0 when only evaluator gaps or architecture omissions remain.
   Scripts that use its exit code to decide whether to merge must add `--require-no-limits`
