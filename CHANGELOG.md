@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- On macOS and Linux, Semgrep now runs its own `pysemgrep` helper inside MXC.
+  A missing or unsafe helper leaves a coverage gap.
+
 - `omgs critic` now exits 0 when only evaluator gaps or architecture omissions remain.
   Scripts that use its exit code to decide whether to merge must add `--require-no-limits`
   to keep the previous exit status of 1 in these cases. Reports and handoff retain these

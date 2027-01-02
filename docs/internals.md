@@ -395,6 +395,11 @@ supported OS. Offline flags do not substitute for this enforcement.
   Semgrep can read its whole site-packages directory, including unrelated
   packages and anything stored there; install it in a dedicated virtual
   environment.
+  On macOS and Linux, the installation must include an executable `pysemgrep`
+  beside the resolved Semgrep launcher. If a copied launcher has no sibling
+  helper, OMGS checks `bin/pysemgrep` in its Python interpreter’s virtual
+  environment. An unsafe sibling blocks this fallback. OMGS grants access
+  to the helper file and sets Semgrep’s sandbox PATH to its directory alone.
   On macOS, use a self-contained interpreter such as uv-managed CPython 3.13.
   MXC discovery runs with `-I -S`. For a canonical `bin/python3.X` under a
   dedicated versioned CPython or framework prefix, discovery can read that
