@@ -41,6 +41,7 @@
 - Keep scans running when temporary files disappear during scratch usage checks.
 - Added a reminder to check for Gitleaks 8.23.0 or newer when scans fail
   or return malformed output. Removed duplicate storage migration hints.
+- Keep macOS commands starting when another launchd job disappears during recovery.
 - Fixed `scope read` to preserve line breaks and tabs while still escaping
   unsafe terminal controls.
 - Preserve proof and replay verdicts when output readers close. Refuse tier 2
