@@ -1463,7 +1463,12 @@ fn sensors_execute_resolved_paths_even_with_a_poisoned_current_directory() {
         };
         let script = format!(
             "#!/bin/sh\n[ \"$0\" = '{}' ] || exit 77\nprintf '%s' '{}'\n",
-            safe.join(tool).display(),
+            if tool == "semgrep" {
+                d.join("venv/bin/pysemgrep")
+            } else {
+                safe.join(tool)
+            }
+            .display(),
             output
         );
         std::fs::write(safe.join(tool), script).unwrap();
@@ -1479,6 +1484,26 @@ fn sensors_execute_resolved_paths_even_with_a_poisoned_current_directory() {
         std::fs::set_permissions(poisoned.join(tool), std::fs::Permissions::from_mode(0o755))
             .unwrap();
     }
+    let install = d.join("venv/bin");
+    std::fs::create_dir_all(&install).unwrap();
+    std::fs::rename(safe.join("semgrep"), install.join("pysemgrep")).unwrap();
+    std::fs::set_permissions(
+        install.join("pysemgrep"),
+        std::fs::Permissions::from_mode(0o775),
+    )
+    .unwrap();
+    let launcher = format!(
+        "#!/bin/sh\n[ \"$PATH\" = '{}:/usr/bin:/bin:/usr/sbin:/sbin' ] || exit 78\nexec pysemgrep\n",
+        install.display()
+    );
+    std::fs::write(install.join("semgrep"), launcher).unwrap();
+    std::fs::set_permissions(
+        install.join("semgrep"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(install.join("semgrep"), safe.join("semgrep")).unwrap();
+    std::fs::copy(poisoned.join("semgrep"), safe.join("pysemgrep")).unwrap();
     let rules = d.join("rules.yaml");
     std::fs::write(&rules, "rules: []").unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"))

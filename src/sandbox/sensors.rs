@@ -112,6 +112,17 @@ fn scan(
     let executable = std::fs::canonicalize(req.executable).map_err(|_| "cannot resolve scanner")?;
     let runtime = scanner_runtime_roots(&executable, req.semgrep)?;
     let mut readonly = runtime.roots;
+    #[cfg(unix)]
+    if req.semgrep {
+        let venv = runtime.python.as_ref().and_then(|p| p.venv.as_deref());
+        let helper = semgrep_helper(&executable, venv)?;
+        // Semgrep re-execs pysemgrep by name. Keep system tools available to MXC.
+        let bin = helper.parent().unwrap().display();
+        req.env.retain(|s| !s.starts_with("PATH="));
+        req.env
+            .push(format!("PATH={bin}:/usr/bin:/bin:/usr/sbin:/sbin"));
+        readonly.push(helper);
+    }
     if let Some(python) = runtime.python {
         let python_grants = python_runtime_grants(scope, &req, &python)?;
         let sites: Vec<_> = python_grants
@@ -159,7 +170,11 @@ fn scan(
         Ok(())
     })?;
     let root = scratch.path();
-    req.readonly = readonly;
+    let req = SensorRequest {
+        executable: &executable,
+        readonly,
+        ..req
+    };
     let batched = matches!(delivery, Delivery::Batches(_));
     let result = run_in_scratch(scope, req, &located, &root, list_parents, gaps, delivery);
     finish_scan(result, scratch.cleanup(), gaps, batched)
@@ -428,7 +443,7 @@ fn run_one(
     let target = root.join("target");
     let work = root.join("scratch");
     platform::create_private_dir_new(&work).map_err(|_| "cannot create sensor home")?;
-    let executable = std::fs::canonicalize(req.executable).map_err(|_| "cannot resolve scanner")?;
+    let executable = req.executable;
     let mut readonly = req.readonly;
     if overlapping_root(root, &readonly).is_some() {
         // The private workspace is intentionally within root, but no granted
@@ -447,7 +462,7 @@ fn run_one(
     let config_file = root.join("empty.toml");
     std::fs::write(&config_file, req.config).map_err(|_| "cannot write empty sensor config")?;
     readonly.push(config_file.clone());
-    let mut args = vec![quote(&mxc_path(&executable))?];
+    let mut args = vec![quote(&mxc_path(executable))?];
     let osv = req
         .args
         .iter()
@@ -500,6 +515,10 @@ fn run_one(
     // remain read-only even when the scanner tries to create sidecar files.
     config["filesystem"]["readwritePaths"] = serde_json::json!([mxc_path(&work)]);
     let env = config["process"]["env"].as_array_mut().unwrap();
+    #[cfg(unix)]
+    if req.semgrep {
+        env.retain(|v| !v.as_str().is_some_and(|s| s.starts_with("PATH=")));
+    }
     env.extend(req.env.into_iter().map(serde_json::Value::String));
     #[cfg(target_os = "macos")]
     crate::tcc::admit_config(&config).map_err(|e| {
@@ -992,6 +1011,37 @@ struct PythonRuntime {
     interpreter: PathBuf,
     venv: Option<PathBuf>,
 }
+
+#[cfg(unix)]
+fn semgrep_helper(executable: &Path, venv: Option<&Path>) -> Result<PathBuf, String> {
+    let unsafe_helper = "unsafe pysemgrep helper; sensor not run";
+    let missing = "missing pysemgrep helper; sensor not run";
+    let check = |helper: PathBuf| match helper.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(meta)
+            if meta.is_file()
+                && helper.to_str().is_some_and(|s| !s.contains(':'))
+                && platform::is_executable(&helper) =>
+        {
+            Ok(Some(helper))
+        }
+        _ => Err(unsafe_helper),
+    };
+    if let Some(helper) = check(executable.with_file_name("pysemgrep"))? {
+        return Ok(helper);
+    }
+    // Only the interpreter's venv prefix may be an alias.
+    let prefix = venv
+        .ok_or(missing)?
+        .canonicalize()
+        .map_err(|_| unsafe_helper)?;
+    let bin = prefix.join("bin");
+    if !bin.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Err(unsafe_helper.into());
+    }
+    check(bin.join("pysemgrep"))?.ok_or_else(|| missing.into())
+}
+
 fn scanner_runtime_roots(executable: &Path, semgrep: bool) -> Result<ScannerRuntime, String> {
     use std::io::Read;
     let mut roots = vec![executable.to_path_buf()];
@@ -1562,6 +1612,59 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copied_launcher_uses_only_its_interpreters_venv_when_sibling_is_absent() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = std::env::temp_dir().join(platform::random_nonce().unwrap());
+        let _cleanup = Scratch(root.clone());
+        std::fs::create_dir_all(root.join("venv/bin")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let prefix = root.join("venv");
+        let scanner = root.join("semgrep");
+        let alias = root.join("alias");
+        symlink(&prefix, &alias).unwrap();
+        let python = alias.join("bin/python");
+        std::fs::write(&python, "").unwrap();
+        std::fs::write(prefix.join("pyvenv.cfg"), "version = 3.13.2").unwrap();
+        std::fs::write(&scanner, format!("#!{}\n", python.display())).unwrap();
+        let runtime = scanner_runtime_roots(&scanner, true)
+            .unwrap()
+            .python
+            .unwrap();
+        let resolve = || semgrep_helper(&scanner, runtime.venv.as_deref());
+        assert_eq!(
+            resolve().unwrap_err(),
+            "missing pysemgrep helper; sensor not run"
+        );
+        let helper = prefix.join("bin/pysemgrep");
+        let decoy = root.join("decoy");
+        std::fs::copy(&python, &decoy).unwrap();
+        std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let unsafe_helper = "unsafe pysemgrep helper; sensor not run";
+        symlink(&decoy, &helper).unwrap();
+        assert_eq!(resolve().unwrap_err(), unsafe_helper);
+        std::fs::remove_file(&helper).unwrap();
+        std::fs::copy(&decoy, &helper).unwrap();
+        assert_eq!(resolve().unwrap(), helper);
+
+        let sibling = root.join("pysemgrep");
+        symlink(&decoy, &sibling).unwrap();
+        assert_eq!(resolve().unwrap_err(), unsafe_helper);
+        std::fs::remove_file(decoy).unwrap();
+        assert_eq!(resolve().unwrap_err(), unsafe_helper);
+        std::fs::remove_file(&sibling).unwrap();
+
+        let outside = root.join("outside");
+        std::fs::rename(prefix.join("bin"), &outside).unwrap();
+        symlink(&outside, prefix.join("bin")).unwrap();
+        assert_eq!(resolve().unwrap_err(), unsafe_helper);
+        std::fs::remove_file(alias).unwrap();
+        assert_eq!(resolve().unwrap_err(), unsafe_helper);
+        std::fs::copy(outside.join("pysemgrep"), &sibling).unwrap();
+        assert_eq!(resolve().unwrap(), sibling);
     }
 
     #[cfg(unix)]

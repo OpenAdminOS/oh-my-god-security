@@ -138,6 +138,10 @@ impl Fixture {
             tool.into()
         });
         std::fs::copy(launcher, path).unwrap();
+        #[cfg(unix)]
+        if tool == "semgrep" {
+            std::fs::copy(launcher, self.bin.join("pysemgrep")).unwrap();
+        }
         std::fs::write(data.join(format!("{tool}.json")), output).unwrap();
         std::fs::write(data.join(format!("{tool}.mode")), exit.to_string()).unwrap();
     }
@@ -1111,6 +1115,7 @@ fn python_user_install_cannot_expose_shared_private_data() {
     let python = bin.join("python3");
     std::fs::write(&python, "#!/bin/sh\nexit 77\n").unwrap();
     std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::copy(&python, bin.join("pysemgrep")).unwrap();
     let scanner = bin.join("semgrep");
     std::fs::write(
         &scanner,
@@ -1755,6 +1760,7 @@ fn dedicated_python_bootstrap_limits_reads_and_classifies_empty_import_failure()
     let python = base.join("bin/python3.13");
     f.tool("python3.13", "", 0);
     std::fs::copy(f.bin.join("python3.13"), &python).unwrap();
+    std::fs::copy(&python, f.bin.join("pysemgrep")).unwrap();
     let scanner = f.bin.join("semgrep");
     std::fs::write(&scanner, format!("#!{}\n", python.display())).unwrap();
     std::fs::set_permissions(scanner, std::fs::Permissions::from_mode(0o755)).unwrap();
