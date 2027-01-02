@@ -5439,10 +5439,13 @@ mod cli_tests {
 mod inventory_regressions {
     #[test]
     fn every_saved_inventory_description_requires_its_own_unit() {
-        let dir = omgs::platform::temp_root()
-            .unwrap()
-            .join(omgs::platform::random_nonce().unwrap());
-        omgs::platform::create_private_dir(&dir).unwrap();
+        let parent = omgs::platform::temp_root().unwrap().join(format!(
+            "omgs-inv-{}",
+            &omgs::platform::random_nonce().unwrap()[..16]
+        ));
+        omgs::platform::create_private_dir_new(&parent).unwrap();
+        let dir = parent.join("run");
+        omgs::platform::create_private_dir_new(&dir).unwrap();
         let write = |name: &str, value: serde_json::Value| {
             omgs::runmeta::write_atomic(&dir.join(name), &value.to_string()).unwrap()
         };
@@ -5479,7 +5482,7 @@ mod inventory_regressions {
                 "{report:?}"
             );
         }
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]
