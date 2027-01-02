@@ -204,6 +204,12 @@ fn main() {
     if tool == "osv-scanner" && target.join("filtered").exists() {
         eprintln!("Filtered 1 local/unscannable package/s from the scan.");
     }
+    if tool == "osv-scanner" && mode == "127" {
+        for name in ["SwiftURL","npm","discard-this-diagnostic","npm"] {
+            eprintln!("could not load db for {name} ecosystem: unable to fetch OSV database: no offline version of the OSV database is available");
+        }
+        eprintln!("discard-this-diagnostic");
+    }
     if mode == "extract-error" {
         eprintln!("Error running javascript/packagelockjson extractor: raw-secret-must-never-be-stored\nNo package sources found, --help for usage information.\n: could not extract");
         std::process::exit(128);

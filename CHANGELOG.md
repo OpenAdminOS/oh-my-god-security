@@ -4,6 +4,10 @@
 
 - On macOS and Linux, Semgrep now runs its own `pysemgrep` helper inside MXC.
   A missing or unsafe helper leaves a coverage gap.
+- Semgrep keeps validated hits when unfamiliar diagnostics identify staged files
+  and records those files as incomplete. OSV-Scanner distinguishes missing
+  package sources from extraction failures and reports missing offline databases
+  while retaining usable results.
 
 - `omgs critic` now exits 0 when only evaluator gaps or architecture omissions remain.
   Scripts that use its exit code to decide whether to merge must add `--require-no-limits`

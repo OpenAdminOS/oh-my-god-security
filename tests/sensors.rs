@@ -1699,10 +1699,23 @@ fn osv_empty_and_failed_extraction_are_distinct() {
     }
     let f = Fixture::new();
     f.database();
+    f.tool("osv-scanner", &osv().to_string(), 127);
+    let partial = omgs::sensors::read_report(&f.init("missing-db"))
+        .unwrap()
+        .unwrap();
+    assert!(partial.osv_partial());
+    assert!(!partial.hits.is_empty());
+    assert!(partial
+        .gaps
+        .join(" ")
+        .contains("missing offline database for SwiftURL, npm, unknown ecosystem"));
+    assert!(!partial.gaps.join(" ").contains("discard-this-diagnostic"));
     f.tool("osv-scanner", "", 128);
     let report = read(&f.init("no-packages").join("sensors.json"));
     assert_eq!(report["tools_run"], json!(["osv-scanner"]), "{report}");
-    assert!(report["gaps"].to_string().contains("no packages extracted"));
+    assert!(report["gaps"]
+        .to_string()
+        .contains("no package sources found"));
     std::fs::write(
         f.target.join(".sensor-fixture/osv-scanner.mode"),
         "extract-error",
@@ -1986,12 +1999,20 @@ fn semgrep_keeps_unambiguous_hits_and_blocks_incomplete_coverage() {
         return;
     }
     let f = Fixture::new();
+    std::fs::write(f.target.join("helm.yaml"), "fixture").unwrap();
+    std::fs::write(f.target.join("broken.js"), "fixture").unwrap();
     let good = json!({"check_id":"rule","path":"src/main.rs","start":{"line":1}});
     let yaml = json!({"code":2,"level":"warn","type":"Other syntax error","path":"helm.yaml","message":"discard"});
     let js = json!({"code":3,"level":"warn","type":"Syntax error","path":"broken.js","message":"discard"});
     for (name, code, errors, results) in [
         ("yaml", 2, json!([yaml]), json!([good])),
         ("mixed", 3, json!([yaml, js]), json!([good])),
+        (
+            "ambiguous-warning",
+            3,
+            json!([{"code":3,"level":"warn","type":"Syntax error","path":"bad�.js","message":"discard"}]),
+            json!([good]),
+        ),
         (
             "badname",
             0,
@@ -2008,6 +2029,15 @@ fn semgrep_keeps_unambiguous_hits_and_blocks_incomplete_coverage() {
         let report = omgs::sensors::read_report(&run).unwrap().unwrap();
         assert_eq!(report.hits.len(), 1);
         assert!(report.semgrep_partial());
+        if name == "ambiguous-warning" {
+            assert!(report
+                .gaps
+                .join(" ")
+                .contains("1 entry/entries omitted due to ambiguous identifiers"));
+            assert!(!std::fs::read_to_string(run.join("sensors.json"))
+                .unwrap()
+                .contains("bad�.js"));
+        }
         assert!(read(&run.join("coverage-ledger.json"))["units"]
             .as_array()
             .unwrap()
@@ -2270,6 +2300,7 @@ fn semgrep_matching_warnings_only_salvage_target_failures() {
         return;
     }
     let f = Fixture::new();
+    std::fs::write(f.target.join("broken.swift"), "fixture").unwrap();
     let hit = json!({"check_id":"kept","path":"src/main.rs","start":{"line":1}});
     let mut errors:Vec<_>=["Timeout","Out of memory","Stack overflow","Internal matching error"].iter().map(|kind|json!({"code":2,"level":"warn","message":"discard","path":"tests/example.rs","type":kind,"rule_id":"fixture"})).collect();
     errors[0].as_object_mut().unwrap().remove("rule_id");
@@ -2304,12 +2335,16 @@ fn semgrep_matching_warnings_only_salvage_target_failures() {
             &json!({"results":[hit],"errors":errors}).to_string(),
             3,
         );
-        let rejected = omgs::sensors::read_report(&f.init(&format!("rejected-{i}")))
+        let partial = omgs::sensors::read_report(&f.init(&format!("partial-{i}")))
             .unwrap()
             .unwrap();
         assert!(
-            rejected.hits.is_empty() && rejected.tools_run.is_empty() && rejected.semgrep_partial(),
-            "{rejected:?}"
+            partial.hits.len() == 1
+                && partial.tools_run == ["semgrep"]
+                && partial.semgrep_partial()
+                && partial.gaps.join(" ").contains("whole batch")
+                && partial.gaps.join(" ").contains("src/main.rs"),
+            "{partial:?}"
         );
     }
 }
