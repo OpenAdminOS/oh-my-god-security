@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Preview optional scanner downloads with `omgs setup --scanners --dry-run`.
+  Interactive setup asks once per component. Type `list` for file details.
+  Setup offers offline OSV data for the current project first.
+  Doctor checks managed programs for changes and reports sources and database age. Use `--scanners --remove` in setup
+  to remove unchanged managed copies after confirmation.
+
 - `omgs critic` now exits 0 when only evaluator gaps or architecture omissions remain.
   Scripts that use its exit code to decide whether to merge must add `--require-no-limits`
   to keep the previous exit status of 1 in these cases. Reports and handoff retain these

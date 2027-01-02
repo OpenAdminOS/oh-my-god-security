@@ -12,6 +12,8 @@ use std::process::ExitCode;
 fn boolean_option(name: &str) -> bool {
     [
         "--yes",
+        "--scanners",
+        "--remove",
         "--dry-run",
         "--install-skills",
         "--replace",
@@ -125,7 +127,7 @@ fn command_help(cmd: &str, args: &[String]) {
 
 fn option_spec(cmd: &str, args: &[String]) -> Result<(&'static str, bool), String> {
     let (allowed, positional): (&str, bool) = match cmd {
-        "setup" => ("--yes --from --dry-run --install-skills --replace --verify-mxc --write-policy --mode", false),
+        "setup" => ("--scanners --remove --yes --from --dry-run --install-skills --replace --verify-mxc --write-policy --mode", false),
         "coalition-anchor" => ("--directory", false),
         "install-self" => ("--to --staging --binary --binary-sha256 --mxc --mxc-sha256 --license --license-sha256", false),
         "identity" => ("--skill-dir", false),
@@ -1626,20 +1628,47 @@ fn doctor_sensors() {
     let mut on_path = Vec::new();
     for scanner in omgs::sensors::SCANNERS {
         let name = scanner.name();
+        if let Some(problem) = omgs::scanner_setup::damage(scanner) {
+            omgs::out::line(&format!("sensor {name}: {problem}"));
+            continue;
+        }
         let state = match scanner.resolve() {
             Ok(Some(installed)) => {
                 if installed.source == "PATH" {
                     on_path.push(name);
                 }
-                format!("{} ({})", installed.path.display(), installed.source)
+                if installed.source == "OMGS" {
+                    format!(
+                        "OMGS {}",
+                        omgs::scanner_setup::version(name).unwrap_or_default()
+                    )
+                } else {
+                    format!(
+                        "{} ({}) your copy, version unknown",
+                        installed.path.display(),
+                        installed.source
+                    )
+                }
             }
             Ok(None) => "not installed".into(),
             Err(reason) => reason.into(),
         };
-        omgs::out::line(&format!("sensor {name}: {state}"));
-        if let Some(missing) = scanner.missing_prerequisite() {
-            omgs::out::line(&format!("  missing: {missing}"));
-        }
+        let next = if let Some(missing) = scanner.missing_prerequisite() {
+            format!("missing: {missing}, run omgs setup --scanners")
+        } else if state == "not installed" {
+            "run omgs setup --scanners".into()
+        } else if state.starts_with("invalid") {
+            "check private storage".into()
+        } else {
+            "ready for offline checks".into()
+        };
+        omgs::out::line(&format!("sensor {name}: {state}, {next}"));
+    }
+    if let Some(problem) = omgs::scanner_setup::rules_damage() {
+        omgs::out::line(&format!("Semgrep rules: {problem}"));
+    }
+    for age in omgs::scanner_setup::ages() {
+        omgs::out::line(&format!("OSV {age}, refresh with omgs setup --scanners"));
     }
     let summary = if on_path.is_empty() {
         "none".into()
@@ -3450,6 +3479,18 @@ fn cmd_setup(args: &[String]) -> Result<(), String> {
     if has(args, "--yes") && has(args, "--dry-run") {
         return Err("choose --yes or --dry-run".into());
     }
+    if has(args, "--scanners") {
+        if args
+            .iter()
+            .any(|s| !matches!(s.as_str(), "--scanners" | "--dry-run" | "--remove"))
+        {
+            return Err("use --scanners alone or with --dry-run or --remove".into());
+        }
+        return omgs::scanner_setup::run(has(args, "--dry-run"), has(args, "--remove"));
+    }
+    if has(args, "--remove") {
+        return Err("--remove requires --scanners".into());
+    }
     let targets = omgs::setup::detected(&home());
     let mut preview: Vec<_> = targets
         .iter()
@@ -3520,6 +3561,17 @@ fn cmd_setup(args: &[String]) -> Result<(), String> {
     }
     if verify {
         cmd_doctor(&["--live".into()])?;
+    }
+    if wizard {
+        let mut terminal = omgs::approval::Terminal::open()?;
+        if setup_prompt(
+            &mut terminal,
+            "Review optional scanner downloads? yes/no",
+            "no",
+        )? == "yes"
+        {
+            omgs::scanner_setup::run(false, false)?;
+        }
     }
     Ok(())
 }

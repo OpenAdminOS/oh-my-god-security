@@ -95,17 +95,15 @@ Network use is specific: `review` and `batch init` use `git clone` over HTTPS;
 credentials or telemetry and has a short deadline and output cap. `watch` serves
 only loopback HTTP, and its status needs a per-run token in the printed URL; keep that URL to
 yourself. The installer downloads release assets over
-HTTPS after consent. Sensors use local tools and local data inside MXC with the
-network denied. `omgs doctor` shows [operator-installed sensors](docs/internals.md#optional-local-sensors),
+HTTPS after consent. Interactive [scanner setup](#optional-local-sensors) can also download individual tools and data after consent. Sensors use local tools and local data inside MXC with the
+network denied. `omgs doctor` shows [local sensors](docs/internals.md#optional-local-sensors),
 their paths and missing prerequisites. A private `<OMGS data dir>/scanners/`
 entry takes precedence over PATH. Invalid entries block substitution.
-Semgrep requires an existing local rules file or directory in
+Semgrep uses managed security rules or a local override in
 `OMGS_SEMGREP_CONFIG`; registry shorthand and URL values do not enable fetching.
 Missing rules or a missing executable count as unavailable, while inaccessible
 rules, an unusable installation or a failed scan block both critic modes.
-Download rules separately before scanning if needed. OSV database preparation is
-opt-in and separate from proof execution. At this revision the binary only detects
-OSV availability and never downloads its database. Proofs never download target
+OSV database preparation is opt-in and separate from proof execution. Proofs never download target
 dependencies or access the external network. Review clones resolve the repository
 host once, refuse it when any address is loopback, private, link-local or otherwise
 not publicly routable (and refuse local names such as `*.localhost`, `*.local` and
@@ -440,12 +438,12 @@ secrets are listed separately in [SECURITY.md](SECURITY.md#release-owner-configu
 | `OMGS_HOME` | Absolute per-user data/install root; defaults to `<home>/.local/share/omgs`. |
 | `OMGS_RELEASE_BASE` | Installer only: HTTPS release asset base or absolute offline bundle directory; defaults to the tag from `skill/VERSION`. A custom source still requires checksums, signatures and pins. |
 | `OMGS_UPDATE_REMOTE` | Update-check tag source; defaults to `https://github.com/OpenAdminOS/oh-my-god-security.git`. Supports HTTPS mirrors and local Git repositories, passed as one argument without a shell. Other Git transports are disabled. Empty or failed lookups are silent. |
-| `OMGS_OSV_DB` | Existing offline OSV cache root, containing `osv-scalibr/<ecosystem>/all.zip` or `osv-scanner/<ecosystem>/all.zip`; defaults to `<OMGS data dir>/osv-db`. |
+| `OMGS_OSV_DB` | Existing offline OSV cache root, containing `osv-scalibr/<ecosystem>/all.zip` or `osv-scanner/<ecosystem>/all.zip`; defaults to `<OMGS data dir>/osv-db` if it contains a nonempty archive, then the managed cache. |
 | `OMGS_SANDBOX_BACKEND` | Unset, empty, `auto` and `mxc` select pinned MXC. Any other value blocks proofs and sensors. Run `omgs doctor` for the availability code and guidance. |
 | `OMGS_MXC_EXEC` | Explicit executor path, authoritative and SHA-256 pinned; otherwise data directory then PATH. |
 | `OMGS_BROWSER` | Absolute path of the headless browser `prove --screenshots` uses; its directory becomes a read-only grant. Defaults to Chrome, Edge or Chromium install locations on Linux; required on macOS; screenshots are unavailable on Windows. |
 | `OMGS_SCREENSHOT` | Set inside `prove --screenshots` workloads to the capture helper in scratch. |
-| `OMGS_SEMGREP_CONFIG` | Existing local Semgrep rules file or directory. Registry shorthand and URL values do not enable fetching; download rules separately before scanning if needed. |
+| `OMGS_SEMGREP_CONFIG` | Existing local Semgrep rules file or directory. Registry shorthand and URL values do not enable fetching; overrides managed rules. |
 | `HOME`, `USERPROFILE` | Host home discovery; HOME wins, then USERPROFILE on Windows. Sandboxed values point to scratch. |
 | `HOME`, `USERPROFILE`, `USER`, `LOGNAME`, `TMP`, `TEMP`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `APPDATA`, `LOCALAPPDATA`, `SystemRoot` | External CLI process environment alongside PATH. Windows hardware utilities also receive SystemRoot. |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR` | Existing sign-in and configuration directories for explicitly selected coding CLIs. OMGS never forwards API key or token variables. |
@@ -504,6 +502,28 @@ cargo build --release
 Offline benchmark scoring: `omgs bench score --cases <manifest> --runs <run-dir>` reads saved artifacts and emits JSON plus Markdown. See the [benchmark guide](benchmark/README.md#score-saved-runs-offline) and [corpus admission guidance](benchmark/corpus/README.md).
 
 ## Optional local sensors
+
+Run `omgs setup --scanners --dry-run` for an offline plan. Run `omgs setup --scanners`
+from your project folder to install missing tools or refresh OSV databases.
+Setup uses system curl. Each component has its own question. Type `list` to see
+every file and its licence, `yes` to download that component, or press Enter to
+skip it. Piped answers and `--yes` cannot approve downloads. The normal setup
+wizard offers this step last and defaults to skipping it.
+
+* Gitleaks and TruffleHog look for secrets. OSV-Scanner checks dependencies.
+  Setup checks for lockfiles in the current folder and offers matching OSV
+  databases first. Type `more` to see other ecosystems. Each daily archive has
+  a separate question and no fixed checksum. Check its age with `omgs doctor`.
+* On Apple Silicon one Semgrep question covers private Python, Semgrep and
+  its dependencies. Elsewhere, install Semgrep in a dedicated Python environment
+  and put its launcher on PATH. Semgrep needs local rules. Setup offers security
+  rules separately for internal business purposes only under the
+  [Semgrep Rules License v1.0](https://semgrep.dev/legal/rules-license).
+* Files stay in `<OMGS data dir>/scanners/managed`. Nothing changes your shell
+  or PATH. Existing tools stay in place. `omgs setup --scanners --remove` asks
+  before removing each unchanged managed installation. `omgs doctor` checks
+  managed programs for changes and identifies the folder to inspect if a
+  copy is damaged.
 
 `audit init` and `check` look for installed sensors on PATH (PATH plus native
 PATHEXT extensions on Windows). They read source and dependency files as data,
@@ -601,7 +621,7 @@ suppressions, test registration and exit semantics, and the
 
 `omgs setup` at a terminal offers skill installation into detected agent roots,
 a live MXC deny test and an optional repository policy with gate or advisory
-mode. See [setup flags and replacement behavior](docs/internals.md#setup-wizard-and-scripts).
+mode, followed by optional scanner setup. See [setup flags and replacement behavior](docs/internals.md#setup-wizard-and-scripts).
 
 ### Gate and sensor scratch limits and recovery
 

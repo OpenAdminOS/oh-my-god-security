@@ -161,3 +161,22 @@ copies before exact-path atomic replacement. Windows replacements retain the
 fresh owner-only DACL, and locked-file failures preserve the locked destination
 and clean temporary siblings. See DECISIONS.md for ancestor-specific Windows
 rights and the Unix sticky-ancestor exception.
+
+## Optional scanner downloads
+
+Only interactive scanner setup fetches scanner files. Each component needs a
+fresh `yes` on the controlling terminal. Use `list` to inspect its files first.
+Semgrep includes the Python runtime and all pinned wheels. Rules and each OSV
+ecosystem require separate approvals. Setup runs system curl by absolute path
+with `-q` and a cleared environment. Windows restores only `SystemRoot` and
+`WINDIR` from the system directory. HTTPS requests use no proxies, cookies or
+credentials. Only GitHub release links may redirect,
+once to `release-assets.githubusercontent.com`. Each request has a deadline,
+and file sizes are bounded. Setup verifies fixed SHA-256 pins before extracting
+regular files into private staging. It ignores Python link aliases.
+
+Daily OSV databases are a separate trust decision. OMGS checks HTTPS, size,
+ZIP structure, duplicate names and JSON records. It cannot authenticate the contents against a
+fixed digest. Receipts protect against accidental removal of changed files,
+not a hostile process running under the same account. Scanners and proofs keep
+their existing sandbox restrictions and cannot fetch updates.

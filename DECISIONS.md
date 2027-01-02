@@ -447,3 +447,16 @@ local change alone does not establish that a fix has passed a retest.
 
 Desktop patch previews, local apply and draft pull requests do not yet enforce
 a run’s recorded target scope. Enforce it before writing patches to `fixes/`.
+
+## 2027-01-02 — Guided scanner setup
+
+Allow the binary to download optional scanner files only through the explicit
+scanner setup flow. One approval covers one component. The `list` answer shows
+each file before repeating the question. `--yes` cannot authorize a download.
+Use system curl to avoid embedding a second TLS stack. Select complete rule
+files from a pinned archive to avoid a runtime YAML parser.
+The release table pins official assets. A dedicated Python distribution and
+hash-pinned wheels avoid package-manager network access and global installs.
+Install security rules separately under their own licence. Daily OSV data
+has no fixed pin, so ask per ecosystem and show its local age. Keep user-owned
+tools and overrides separate. Scans and proofs remain offline.

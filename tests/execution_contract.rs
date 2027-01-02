@@ -1703,7 +1703,21 @@ fn approve_requires_visible_consent_even_with_a_controlling_terminal() {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::process::CommandExt;
 
-    fn expect(master: &mut std::fs::File, text: &str) -> String {
+    use std::time::{Duration, Instant};
+
+    struct Reap(std::process::Child, Option<std::fs::File>);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            // macOS may hold the exiting child until pending PTY output drains.
+            drop(self.1.take());
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    fn expect(master: &mut std::fs::File, text: &str, deadline: Instant) -> String {
         let mut shown = Vec::new();
         let mut fd = libc::pollfd {
             fd: master.as_raw_fd(),
@@ -1711,10 +1725,21 @@ fn approve_requires_visible_consent_even_with_a_controlling_terminal() {
             revents: 0,
         };
         while !shown.windows(text.len()).any(|w| w == text.as_bytes()) {
+            let ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as i32;
+            assert!(ms > 0, "consent PTY deadline waiting for {text:?}");
             // SAFETY: fd holds one valid poll entry for the live master.
-            assert_eq!(unsafe { libc::poll(&mut fd, 1, 10000) }, 1, "{shown:?}");
+            assert_eq!(
+                unsafe { libc::poll(&mut fd, 1, ms) },
+                1,
+                "consent PTY timeout or poll error waiting for {text:?}, received {shown:?}"
+            );
             let mut buf = [0; 4096];
-            let n = master.read(&mut buf).unwrap();
+            let n = match master.read(&mut buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                result => result.unwrap(),
+            };
             assert_ne!(n, 0);
             shown.extend_from_slice(&buf[..n]);
         }
@@ -1750,6 +1775,18 @@ fn approve_requires_visible_consent_even_with_a_controlling_terminal() {
                 std::fs::File::from_raw_fd(slave),
             )
         };
+        // Avoid leaking either end to exec'd children. A stale readiness
+        // notification must never turn into an unbounded blocking read.
+        // SAFETY: both descriptors remain open and are owned by this test.
+        unsafe {
+            for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+                assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+            }
+            assert_eq!(
+                libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK),
+                0
+            );
+        }
         #[cfg(target_os = "linux")]
         let (mut command, preview, question, answer, saved) = {
             let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_omgs"));
@@ -1797,9 +1834,11 @@ fn approve_requires_visible_consent_even_with_a_controlling_terminal() {
         if closed >= 1 {
             command.stdout(writer);
         }
-        let mut child = command.spawn().unwrap();
+        let mut child = Reap(command.spawn().unwrap(), Some(master));
+        let master = child.1.as_mut().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
         drop(command);
-        let shown = expect(&mut master, &format!("{question}\r\n"));
+        let shown = expect(master, &format!("{question}\r\n"), deadline);
         assert!(shown.contains(&preview), "{shown}");
         std::thread::sleep(std::time::Duration::from_millis(150));
         assert!(!shown.contains(saved), "accepted queued input: {shown}");
@@ -1815,11 +1854,33 @@ fn approve_requires_visible_consent_even_with_a_controlling_terminal() {
             0,
             "unexpected terminal output after prompt"
         );
-        assert!(child.try_wait().unwrap().is_none(), "accepted queued input");
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "accepted queued input"
+        );
         assert!(!home.join("tier2-approvals.json").exists());
         master.write_all(answer.as_bytes()).unwrap();
-        expect(&mut master, saved);
-        assert!(child.wait().unwrap().success());
+        expect(master, saved, deadline);
+        loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                assert!(status.success(), "consent child exited with {status}");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "consent child did not exit after saving"
+            );
+            // The final confirmation and its newline may be separate writes.
+            match master.read(&mut [0; 4096]) {
+                Ok(1..) => continue,
+                Ok(0) => {}
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.raw_os_error() == Some(libc::EIO) => {}
+                Err(e) => panic!("draining consent PTY: {e}"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         #[cfg(target_os = "linux")]
         assert!(omgs::approval::is_approved(&home, &r.1.join("target")).unwrap());
     }

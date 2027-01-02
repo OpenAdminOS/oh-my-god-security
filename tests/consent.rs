@@ -8,9 +8,13 @@ fn consent_follows_the_controlling_terminal() {
 import fcntl, json, os, pathlib, pty, select, subprocess, sys, tempfile, termios
 
 def exercise(root, mode, setup):
-    home = root / mode
+    home = root.resolve() / mode
     home.mkdir(mode=0o700)
     env = dict(os.environ, HOME=str(home), OMGS_HOME=str(home))
+    if setup:
+        env["PATH"]=str(home)
+        env.pop("OMGS_SEMGREP_CONFIG",None)
+        env.pop("OMGS_OSV_DB",None)
     args = [sys.argv[1]] + (['setup'] if setup else ['approve', '--target', str(root)])
     store = home / 'tier2-approvals.json'
     if mode == 'detached':
@@ -55,7 +59,37 @@ def exercise(root, mode, setup):
             os.write(master, b'no\n\n')
             expect(b'Repository for a new default policy (blank skips) []:')
             assert not select.select([master], [], [], .15)[0] and child.poll() is None, shown
-            os.write(master, b'\n')
+            os.write(master, b'\nyes\n')
+            expect(b'Review optional scanner downloads? yes/no [no]:')
+            assert not select.select([master], [], [], .15)[0] and child.poll() is None, shown
+            os.write(master,b'yes\n')
+            expect(b'Download? Type yes, list for file details, or press Enter to skip.')
+            assert b'Licence:' in shown and b'Folder:' in shown
+            assert not select.select([master], [], [], .1)[0]
+            shown = b''
+            os.write(master,b'list\nyes\n')
+            expect(b'Download? Type yes, list for file details, or press Enter to skip.')
+            assert b'github.com' in shown and b'gitleaks_' in shown, shown
+            assert not select.select([master], [], [], .1)[0]
+            shown=b''
+            os.write(master,b'no\nyes\n')
+            expect(b'Download? Type yes, list for file details, or press Enter to skip.')
+            assert not select.select([master], [], [], .2)[0] and child.poll() is None
+            assert not (home / 'scanners').exists()
+            # Decline every remaining item, waiting for each fresh question.
+            while True:
+                # The terminal flush follows the last output write.
+                assert not select.select([master], [], [], .1)[0]
+                os.write(master,b'\n')
+                shown = b''
+                while b'press Enter to skip.\r\n' not in shown:
+                    assert select.select([master], [], [], 10)[0]
+                    try: part = os.read(master,4096)
+                    except OSError: part = b''
+                    if not part: break
+                    shown += part
+                if not part: break
+            assert not (home / 'scanners').exists()
         else:
             assert not select.select([master], [], [], .1)[0]
             os.write(master, b'repo\n')
@@ -251,4 +285,188 @@ mod windows {
             "console child exited successfully without completing the test; --exact may have matched no tests"
         );
     }
+}
+
+#[test]
+fn scanner_plan_is_offline_and_pipes_cannot_consent() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let home = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(omgs::platform::random_nonce().unwrap());
+    for flag in [None, Some("--yes"), Some("--dry-run"), Some("--remove")] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_omgs"))
+            .args(["setup", "--scanners"])
+            .args(flag)
+            .env("OMGS_HOME", &home)
+            .env_remove("OMGS_SEMGREP_CONFIG")
+            .env_remove("OMGS_OSV_DB")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(b"yes\nyes\n");
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.success(), flag == Some("--dry-run"));
+        if out.status.success() {
+            assert!(String::from_utf8_lossy(&out.stdout).contains("Semgrep Rules License"));
+        }
+        assert!(!home.exists());
+    }
+}
+
+#[test]
+fn scanner_plan_preserves_operator_tools_and_data() {
+    use std::{fs, process::Command};
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(omgs::platform::random_nonce().unwrap());
+    omgs::platform::create_private_dir_new(&root).unwrap();
+    let bin = root.join("scanners");
+    omgs::platform::create_private_dir_new(&bin).unwrap();
+    let tool = bin.join(format!("gitleaks{}", std::env::consts::EXE_SUFFIX));
+    omgs::platform::write_private_new(&tool, b"operator").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    for remove in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_omgs"));
+        cmd.args(["setup", "--scanners", "--dry-run"])
+            .env("OMGS_HOME", &root)
+            .env("OMGS_OSV_DB", &root)
+            .env("OMGS_SEMGREP_CONFIG", &root);
+        if remove {
+            cmd.arg("--remove");
+        }
+        let result = cmd.output().unwrap();
+        assert!(result.status.success());
+        let plan = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            plan.contains("gitleaks | your copy (bundled), ready | skip"),
+            "{plan}"
+        );
+        assert!(plan.contains("rules | your configuration | skip"));
+        assert!(plan.contains("Go | your database selected | skip"));
+        assert_eq!(fs::read(&tool).unwrap(), b"operator");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn scanner_plan_ignores_empty_cache_and_flags_changed_managed_program() {
+    use std::{fs, process::Command};
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(omgs::platform::random_nonce().unwrap());
+    omgs::platform::create_private_dir_new(&root).unwrap();
+    omgs::platform::create_private_dir_new(&root.join("osv-db")).unwrap();
+    let dir = root.join("scanners/managed/gitleaks");
+    omgs::platform::create_private_tree(&dir).unwrap();
+    let tool = dir.join(format!("gitleaks{}", std::env::consts::EXE_SUFFIX));
+    omgs::platform::write_private_new(&tool, b"changed").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    omgs::platform::write_private_new(
+        &dir.join(".receipt"),
+        br#"{"name":"gitleaks","version":"v1","installed":1,"digest":"different"}"#,
+    )
+    .unwrap();
+    for args in [vec!["doctor"], vec!["setup", "--scanners", "--dry-run"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_omgs"))
+            .args(&args)
+            .env("OMGS_HOME", &root)
+            .env_remove("OMGS_OSV_DB")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains(&format!("delete {} by hand", dir.display())),
+            "{text}"
+        );
+        if args[0] == "setup" {
+            assert!(
+                text.contains("npm | missing | daily OSV database"),
+                "{text}"
+            );
+        }
+        assert_eq!(fs::read(&tool).unwrap(), b"changed");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn doctor_and_setup_distinguish_operator_errors_from_managed_damage() {
+    use omgs::{platform, sha256};
+    use std::{fs, process::Command};
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(platform::random_nonce().unwrap());
+    let scanners = root.join("scanners");
+    let managed = scanners.join("managed/gitleaks");
+    let rules = scanners.join("managed/rules");
+    platform::create_private_tree(&managed).unwrap();
+    platform::create_private_tree(&rules.join("security")).unwrap();
+    let filename = format!("gitleaks{}", std::env::consts::EXE_SUFFIX);
+    let operator = scanners.join(&filename);
+    platform::create_private_dir_new(&operator).unwrap();
+    platform::write_private_new(&managed.join(&filename), b"healthy").unwrap();
+    let digest =
+        sha256::digest(&serde_json::to_vec(&[(&filename, sha256::digest(b"healthy"))]).unwrap());
+    for (dir, name, hash) in [
+        (&managed, "gitleaks", digest.as_str()),
+        (&rules, "rules", "wrong"),
+    ] {
+        let record = serde_json::json!({"name":name,"version":"1","installed":1,"digest":hash});
+        platform::write_private_new(&dir.join(".receipt"), &serde_json::to_vec(&record).unwrap())
+            .unwrap();
+    }
+    for args in [vec!["doctor"], vec!["setup", "--scanners", "--dry-run"]] {
+        let check = || {
+            let out = Command::new(env!("CARGO_BIN_EXE_omgs"))
+                .args(&args)
+                .env("OMGS_HOME", &root)
+                .env_remove("OMGS_SEMGREP_CONFIG")
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let text = check();
+        assert!(
+            text.contains(&format!("invalid bundled scanner {}", operator.display())),
+            "{text}"
+        );
+        assert!(
+            !text.contains(&format!("delete {}", managed.display())),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("delete {} by hand", rules.display())),
+            "{text}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&scanners, fs::Permissions::from_mode(0o755)).unwrap();
+            let text = check();
+            fs::set_permissions(&scanners, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                text.contains(&format!("check private folder {}", scanners.display())),
+                "{text}"
+            );
+            assert!(!text.contains("delete "), "{text}");
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
 }
