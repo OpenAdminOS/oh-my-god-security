@@ -613,7 +613,37 @@ Budget guarantees require owner-private run storage that cannot change concurren
 Inventory refuses symlink and reparse traversal and stops below depth 12. Skipped links, depth truncation, directory/entry read failures and the file limit produce blocked inventory units, architecture gaps and report coverage notes. Each records a reason, an omitted entry/subtree event count (not a file total) and at most 20 sorted path samples. Resolve every inventory gap explicitly before the critic can pass.
 Both critic modes fail if an omission saved by `audit init` lacks its original ledger unit.
 Restore it with `omgs ledger add --unit inventory:<reason> --ledger RUN/coverage-ledger.json --surface .`
-using the reported reason (`scope`, `depth`, `symlink`, `read` or `limit`), then review the unit.
+using the reported reason (`scope`, `depth`, `symlink`, `read`, `azure` or `limit`), then review the unit.
+
+The `stack:powershell` checklist points to `skill/packs/powershell.md`. For Azure,
+`stack:iac` points to `skill/packs/azure.md`. Bicep and Terraform retain their existing unit.
+Bicep, Bicep parameter files and Terraform already seed infrastructure coverage. Skip Azure
+document inspection in those project roots and stop after the first document match elsewhere.
+Parsed JSON or JSONC counts with a top-level Azure deployment or parameter `$schema`,
+or a top-level `contentVersion` alongside `resources` or `parameters`. A filename or a URL
+elsewhere is insufficient. Functions require a trigger binding in `function.json` or
+version 2.0 in `host.json`. API Management XML requires an inbound policy or an
+attribute-free fragment starting with a known policy, including legacy `azure-openai-*`
+policies. Skip vendored trees. In `test`, `tests`, `__tests__`, `spec` and `specs` directories
+(case-insensitive), only the deployment or parameter schema counts.
+
+Inventory accepts UTF-8, BOM-marked UTF-16, comments and multiline ARM strings.
+Inspect likely names (`azuredeploy*`, `mainTemplate*`, parameter files, Functions names
+and policy XML) before neighboring files and other candidates. The 1 KiB prefix filter
+can miss late markers after unrelated data. Leading comments or whitespace stay eligible.
+
+The 100,000-path cap bounds prefix reads to under 98 MiB. Full documents share 4,096 slots
+and 128 MiB, counting prefixes in document sizes. This covers 4,096 files of 32 KiB each
+or 128 at the 1 MiB per-document limit. A 64 MiB trial left 952 of 3,000 such 32 KiB
+candidates unchecked. An unreadable, malformed, oversized or budget-limited JSON or JSONC file
+creates a blocked `inventory:azure` gap only if its name starts with `azuredeploy` or its
+readable top-level `$schema` identifies an Azure deployment or parameter file. XML and
+`mainTemplate*` names never establish a gap. Suppress these gaps for any project with
+`stack:iac`, regardless of discovery order.
+
+Guide selection uses admitted full source locally. Source snippets contain only the path and
+redacted excerpt. Specialist guidance remains in place. Apply Azure guidance only to Azure
+surfaces, including azurerm and azuread. These guides add no scanner rules or live checks.
 
 Role contracts live under `skill/agents/`: red-hunter, blue-verifier, evaluator and green-fixer. The host passes each brief verbatim with its scope. The identity-binding and fail-closed-semantics packs add reusable intent questions and minimal proof shapes.
 

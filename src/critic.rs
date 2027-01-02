@@ -451,6 +451,8 @@ fn critique_dir_inner(
                 (SYMLINK, "inventory:symlink"),
                 (READ, "inventory:read"),
                 (LIMIT, "inventory:limit"),
+                (AZURE, "inventory:azure"),
+                (LEGACY_AZURE, "inventory:azure"),
             ]
             .into_iter()
             .find(|(prefix, _)| description.starts_with(prefix)) else {

@@ -250,6 +250,13 @@ fn t52_t68_registry_covers_seeds_packs_and_native_intent() {
             assert!(omgs::classes::known(class), "{class}");
         }
     }
+    // Schema validation and per-record authorization are technical checks.
+    // No separate owner decision is needed for deserialization itself.
+    let unanswered: Vec<_> = omgs::stack_attack_classes("powershell")
+        .into_iter()
+        .filter(|class| omgs::intent::list(Some("powershell"), Some(class)).is_empty())
+        .collect();
+    assert_eq!(unanswered, ["download_and_execute", "deserialization"]);
     for class in omgs::stack_attack_classes("iac") {
         assert!(!omgs::intent::list(Some("iac"), Some(class)).is_empty());
     }

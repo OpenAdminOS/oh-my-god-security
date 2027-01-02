@@ -1,0 +1,13 @@
+{
+  "systemSource": "protected CLIXML, authorize each operation",
+  "evaluation": "fixed command with bound data",
+  "launch": "pin digest of consumed bytes from protected manifest",
+  "tls": "validate host and chain",
+  "transcript": "shared: [redacted]",
+  "backend": "gateway only, authenticate gateway and validate caller independently",
+  "gatewayRoute": "private",
+  "container": "private",
+  "vaultSecretReaders": ["reader"],
+  "sharedState": "vault reference",
+  "recordedEvents": ["success", "denial"]
+}

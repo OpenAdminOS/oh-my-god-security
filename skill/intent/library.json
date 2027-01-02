@@ -123,6 +123,22 @@
       "answers": ["never", "only with an explicit rollback action"]
     },
     {
+      "id": "iac.allowed-callers",
+      "stacks": ["iac"],
+      "attack_classes": ["identity_binding"],
+      "question": "Which callers may reach this operation directly, and which must go through the gateway?",
+      "why": "A direct route can be intentional when the backend enforces its own caller policy.",
+      "answers": ["gateway only", "also independently authorized callers", "public operation"]
+    },
+    {
+      "id": "iac.workload-scope",
+      "stacks": ["iac"],
+      "attack_classes": ["identity_binding"],
+      "question": "Which operations and resources must this workload identity support across all its consumers?",
+      "why": "A shared identity may serve more than one approved operation.",
+      "answers": ["only the mapped operations", "additional documented consumers"]
+    },
+    {
       "id": "iac.secret-handling",
       "stacks": ["iac"],
       "attack_classes": ["secret_disclosure"],

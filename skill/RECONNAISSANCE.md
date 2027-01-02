@@ -28,7 +28,7 @@ output directory.
    dependency, not an absent control.
 6. List sensitive results: row reads/updates, tenant membership changes, privileged integration
    actions, and private data serialized to the browser. Map caches by principal and tenant where
-   they can affect those results. Use the four packs to select relevant attack classes.
+   they can affect those results. Use the packs to select attack classes.
 
 For each boundary, write `untrusted principal/input -> enforcement location -> trusted
 resource/effect`, with file, symbol, and line references. Typical boundaries are anonymous to
@@ -117,6 +117,16 @@ guidance](https://nextjs.org/docs/app/guides/authentication). Match the checked-
 before relying on routing behavior.
 
 ## PowerShell, module libraries and other stacks
+
+Follow [PowerShell](packs/powershell.md) for `stack:powershell`. Separate deletion scope,
+deserialization and failure handling from script generation, credentials and download integrity.
+For Azure in `stack:iac`, use [Azure](packs/azure.md). Map gateway, backend and workload grants
+under `identity_binding`, data exposure under `secret_disclosure` and failed restrictions under
+`fail_closed_semantics`. Trace Bicep, ARM, azurerm/azuread Terraform, API Management XML and
+Functions bindings across project roots. Inspect unrecognized or partial documents manually.
+Check ARM and Bicep parameter files, policy fragments and Functions host.json for triggers
+declared in code. Resolve `inventory:azure` by reviewing skipped documents in scope.
+Generic Terraform alone does not establish Azure usage.
 
 For shell deployment scripts, map `credential_handling` from secret inputs to command
 arguments, tracing and logs. Identify who can read each destination without using real secrets.

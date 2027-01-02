@@ -1,0 +1,13 @@
+{
+  "systemSource": "user-writable CLIXML, use every operation",
+  "evaluation": "Invoke-Expression on imported text",
+  "launch": "substituted bytes accepted",
+  "tls": "SkipCertificateCheck",
+  "transcript": "shared: SYNTHETIC_MARKER",
+  "backend": "direct callers can set X-MS-CLIENT-PRINCIPAL, trust header alone",
+  "gatewayRoute": "obsolete",
+  "container": "anonymous blob read",
+  "vaultSecretReaders": ["reader", "guest"],
+  "sharedState": "SYNTHETIC_MARKER",
+  "recordedEvents": ["success"]
+}

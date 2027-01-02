@@ -3,6 +3,7 @@ pub mod adjudication;
 pub mod approval;
 pub mod architecture;
 pub mod attempts;
+mod azure;
 pub mod batch;
 pub mod bench;
 pub mod budget;
@@ -142,7 +143,7 @@ pub fn detect_stacks(rel_paths: &[String]) -> Vec<&'static str> {
     if count_ext(&[".rs"]) > 0 || has(&|p| p.ends_with("Cargo.toml")) {
         stacks.push("rust");
     }
-    if count_ext(&[".bicep", ".tf", ".tf.json"]) > 0 {
+    if count_ext(&[".bicep", ".bicepparam", ".tf", ".tf.json"]) > 0 {
         stacks.push("iac");
     }
     stacks
@@ -169,6 +170,9 @@ pub fn stack_attack_classes(stack: &str) -> Vec<&'static str> {
             "download_and_execute",
             "credential_handling",
             "privileged_local_ops",
+            "deletion_path_safety",
+            "deserialization",
+            "fail_closed_semantics",
         ],
         "swift" => vec![
             "ipc_authorization",
