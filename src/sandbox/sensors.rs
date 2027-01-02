@@ -1194,7 +1194,8 @@ fn windows_python_bootstrap(exe: &Path, config: Option<&[u8]>) -> Option<(PathBu
             return None;
         }
     }
-    let canonical = std::fs::canonicalize(base).ok()?;
+    // Check the Win32 spelling MXC receives, including its trailing-dot normalization.
+    let canonical = std::fs::canonicalize(mxc_path(base)).ok()?;
     let normalized = |path: &Path| {
         mxc_path(path)
             .replace('/', "\\")
@@ -1601,6 +1602,17 @@ mod tests {
             ] {
                 assert!(bootstrap(&format!("home = {unc}\nversion = 3.14")).is_none());
             }
+            let home =
+                |path: &Path| bootstrap(&format!("home = {}\nversion = 3.14", path.display()));
+            assert_eq!(home(&base), expected);
+            // The verbatim parent exists literally, but MXC receives an ordinary Win32 path.
+            let dotted = root.join("repo.").join("Python314");
+            fs::create_dir(dotted.parent().unwrap()).unwrap();
+            fs::rename(&base, &dotted).unwrap();
+            assert!(dotted.join("python.exe").is_file());
+            assert!(home(&dotted).is_none());
+            assert!(windows_python_bootstrap(&dotted.join("python.exe"), None).is_none());
+            fs::rename(&dotted, &base).unwrap();
             let spelling = mxc_path(&base).to_ascii_lowercase().replace('\\', "/");
             assert_eq!(
                 bootstrap(&format!("home = {spelling}/\nversion = 3.14")),
