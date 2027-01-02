@@ -1624,7 +1624,7 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
 
 fn doctor_sensors() {
     if omgs::sensors::windows_background_session() {
-        omgs::out::line("Warning: Some scanners cannot run in Windows background session 0. Run omgs from a signed-in desktop session. See https://github.com/microsoft/mxc/issues/1465");
+        omgs::out::line("Warning: Some scanners and toolchains cannot run in Windows background session 0. Run omgs from a signed-in desktop session. See https://github.com/microsoft/mxc/issues/1465");
     }
     let mut on_path = Vec::new();
     for scanner in omgs::sensors::SCANNERS {

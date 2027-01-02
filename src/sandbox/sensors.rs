@@ -36,24 +36,25 @@ fn quote(arg: &str) -> Result<String, String> {
 
 pub fn run_sensor(req: SensorRequest<'_>) -> Result<(String, i32, Vec<String>), String> {
     let scope = Scope::whole(req.target)?;
-    run_scoped_sensor(&scope, req)
+    run_scoped_sensor(&scope, req).map(|((output, code, _), gaps)| (output, code, gaps))
 }
 
 // Consume each bounded capture before starting the next scanner.
-type Output = Result<(String, i32), String>;
+type Capture = (String, i32, &'static str);
+type Output = Result<Capture, String>;
 type Consumer<'a> = dyn FnMut(&[PathBuf], &BTreeSet<PathBuf>, Output) + 'a;
 
 pub(crate) fn run_scoped_sensor(
     scope: &Scope,
     req: SensorRequest<'_>,
-) -> Result<(String, i32, Vec<String>), String> {
+) -> Result<(Capture, Vec<String>), String> {
     let mut result = Err("sensor not run".into());
     let mut gaps = Vec::new();
     if let Err(reason) = scan(scope, req, Delivery::Single(&mut result), &mut gaps) {
         result = Err(reason);
     }
     match result {
-        Ok((output, code)) => Ok((output, code, gaps)),
+        Ok(capture) => Ok((capture, gaps)),
         Err(reason) if gaps.is_empty() => Err(reason),
         Err(reason) => Err(format!(
             "{reason}; retained input coverage: {}",
@@ -452,6 +453,7 @@ fn run_one(
         .args
         .iter()
         .any(|arg| arg == "--offline-vulnerabilities");
+    let osv_or_trufflehog = osv || req.args.first().is_some_and(|arg| arg == "filesystem");
     let inventory = req.args.iter().any(|arg| arg == "--all-packages");
     for arg in req.args {
         // These placeholders are owned by OMGS, never target input.
@@ -558,7 +560,7 @@ fn run_one(
             return Err(reason);
         }
         gaps.push(reason);
-        return Ok((String::new(), 3));
+        return Ok((String::new(), 3, ""));
     }
     // Never retain executor diagnostics, scanner stderr, or survivor commands.
     if run.timed_out
@@ -652,6 +654,16 @@ fn run_one(
         .and_then(|(_, s)| s.rsplit_once(&end))
         .map(|(s, _)| s.to_owned())
         .ok_or("missing sensor output boundary")?;
+    let code = run.exit_code.ok_or("missing sensor exit status")?;
+    // Only completed captures reach here. Never forward the diagnostic itself.
+    let advice = session_advice(
+        crate::sensors::windows_background_session(),
+        osv_or_trufflehog,
+        req.semgrep,
+        code,
+        &output,
+        stderr.filter(|_| !incomplete),
+    );
     // A Python startup failure can exit 1, which also denotes findings.
     // Classify only an empty result and never retain the traceback.
     #[cfg(target_os = "macos")]
@@ -673,7 +685,38 @@ fn run_one(
         .collect::<Vec<_>>()
         .join("\n");
     let output = translate_paths(&output, &target);
-    Ok((output, run.exit_code.ok_or("missing sensor exit status")?))
+    Ok((output, code, advice))
+}
+
+fn session_advice(
+    background: bool,
+    osv_or_trufflehog: bool,
+    semgrep: bool,
+    code: i32,
+    stdout: &str,
+    stderr: Option<&str>,
+) -> &'static str {
+    if !background || !(osv_or_trufflehog || semgrep) {
+        return "";
+    }
+    const STATUS_DLL_INIT_FAILED: i32 = 0xC0000142_u32 as i32;
+    let user32 = osv_or_trufflehog
+        && code == 2
+        && stderr.is_some_and(|s| {
+            s.lines()
+                .any(|line| line.starts_with("panic: Failed to load user32"))
+        });
+    if code == STATUS_DLL_INIT_FAILED || user32 {
+        "; Windows background session cannot run this scanner. Run omgs from a signed-in desktop session."
+    } else if semgrep
+        && code == 1
+        && stdout.trim().is_empty()
+        && stderr.is_some_and(|s| s.trim().is_empty())
+    {
+        "; Windows background session may prevent Semgrep from running. Run omgs from a signed-in desktop session."
+    } else {
+        ""
+    }
 }
 
 /// Remove every staged file or directory named like one of `names`. Names
@@ -1130,7 +1173,18 @@ fn windows_python_bootstrap(exe: &Path, config: Option<&[u8]>) -> Option<(PathBu
     } else {
         exe.parent()?
     };
-    let minor = base.file_name()?.to_str()?.strip_prefix("Python3")?;
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        // Reject UNC and device paths before even probing the configured home.
+        match base.components().next()? {
+            Component::Prefix(p)
+                if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) => {}
+            _ => return None,
+        }
+    }
+    let leaf = base.file_name()?.to_str()?.to_ascii_lowercase();
+    let minor = leaf.strip_prefix("python3")?;
     if !base.is_absolute() || minor.is_empty() || !minor.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -1141,7 +1195,13 @@ fn windows_python_bootstrap(exe: &Path, config: Option<&[u8]>) -> Option<(PathBu
         }
     }
     let canonical = std::fs::canonicalize(base).ok()?;
-    if mxc_path(&canonical) != mxc_path(base) {
+    let normalized = |path: &Path| {
+        mxc_path(path)
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    if normalized(&canonical) != normalized(base) {
         return None;
     }
     let lib = canonical.join("Lib");
@@ -1226,7 +1286,7 @@ fn python_runtime_grants(
     } else {
         "Python runtime not proven: file-only MXC introspection failed; sensor not run"
     };
-    let (output, code, _) = discovered.map_err(|_| failure)?;
+    let ((output, code, _), _) = discovered.map_err(|_| failure)?;
     if code != 0 {
         return Err(failure.into());
     }
@@ -1479,6 +1539,33 @@ mod tests {
     }
 
     #[test]
+    fn session_advice_requires_specific_failure_evidence() {
+        let panic = "panic: Failed to load user32: private details";
+        let go = |code, stderr| session_advice(true, true, false, code, "", Some(stderr));
+        let semgrep = |out, err| session_advice(true, false, true, 1, out, err);
+        let definite = go(2, panic);
+        assert!(definite.contains("cannot run this scanner"));
+        assert!(!definite.contains("private details"));
+        assert_eq!(
+            session_advice(true, false, true, -1073741502, "", None),
+            definite
+        );
+        assert!(semgrep("", Some("")).contains("may prevent Semgrep"));
+        assert_eq!(session_advice(false, true, false, 2, "", Some(panic)), "");
+        assert_eq!(session_advice(false, false, true, 1, "", Some("")), "");
+        assert_eq!(
+            session_advice(true, false, false, -1073741502, "", Some(panic)),
+            ""
+        );
+        assert_eq!(session_advice(true, true, false, 2, panic, Some("")), "");
+        assert_eq!(go(2, "configuration error"), "");
+        assert_eq!(go(1, panic), "");
+        assert_eq!(semgrep("malformed", Some("")), "");
+        assert_eq!(semgrep("", Some("invalid rule")), "");
+        assert_eq!(semgrep("", None), "");
+    }
+
+    #[test]
     fn windows_bootstrap_requires_a_canonical_matching_cpython_layout() {
         use std::fs;
         let temp = std::env::temp_dir().join(platform::random_nonce().unwrap());
@@ -1506,6 +1593,20 @@ mod tests {
         let expected = Some((base.clone(), "3.14".to_owned()));
         assert_eq!(bootstrap(&config), expected);
         assert_eq!(windows_python_bootstrap(&exe, None), expected);
+        #[cfg(windows)]
+        {
+            for unc in [
+                r"\\localhost\C$\repo\Python314",
+                r"\\?\UNC\localhost\C$\repo\Python314",
+            ] {
+                assert!(bootstrap(&format!("home = {unc}\nversion = 3.14")).is_none());
+            }
+            let spelling = mxc_path(&base).to_ascii_lowercase().replace('\\', "/");
+            assert_eq!(
+                bootstrap(&format!("home = {spelling}/\nversion = 3.14")),
+                expected
+            );
+        }
         for bad in [
             "version = 3.14".into(),
             "home = Python314\nversion = 3.14".into(),
@@ -1525,13 +1626,15 @@ mod tests {
             assert!(bootstrap(&config).is_none());
             fs::remove_file(other).unwrap();
         }
-        #[cfg(unix)]
         for dir in [&lib, &encodings, &base] {
             let other = root.join("other");
             fs::rename(dir, &other).unwrap();
-            std::os::unix::fs::symlink(&other, dir).unwrap();
+            link_dir(&other, dir).unwrap();
             assert!(bootstrap(&config).is_none());
+            #[cfg(unix)]
             fs::remove_file(dir).unwrap();
+            #[cfg(windows)]
+            fs::remove_dir(dir).unwrap();
             fs::rename(other, dir).unwrap();
         }
         let shared = root.join("shared");

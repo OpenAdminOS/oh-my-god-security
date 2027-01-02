@@ -3,8 +3,8 @@
 ## Unreleased
 
 - On Windows, Semgrep can now discover a per-user CPython installation from
-  its virtual environment. In session 0, `omgs doctor` and failed scanner
-  gaps recommend running from a signed-in desktop session.
+  its virtual environment. In session 0, `omgs doctor` and gaps consistent with
+  scanner startup failures recommend running from a signed-in desktop session.
 
 - `omgs critic` now exits 0 when only evaluator gaps or architecture omissions remain.
   Scripts that use its exit code to decide whether to merge must add `--require-no-limits`
